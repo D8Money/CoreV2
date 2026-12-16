@@ -1154,6 +1154,11 @@ namespace
         // The player's AthenaRank event went (AFortGameModeAthena::SendRankStatEvent), once their place was known.
         bool bRankSent = false;
         bool bReported = false;
+        // 🟡 Core's own: a player bot (MatchBotKeyOf), reported for Core-Backend's tournament and Arena leaderboards
+        // (its "Bots count on leaderboards"). Its name, and its UniqueId where that is an account id (12.21+, CoreV2 #1129).
+        bool bBot = false;
+        FString DisplayName;
+        FString BotId;
     };
 
     struct FMatchResults
@@ -1190,6 +1195,42 @@ static FString AccountIdOf(const APlayerState* PlayerState)
     }
     const FString Id = PlayerState->UniqueId.ToString();
     return IsAccountId(Id) ? Id : FString();
+}
+
+// 🟡 Core's own: a player bot's key among the match's results, by its name (each bot of a match has its own, CoreV2
+// #446), or empty for a player or a bot without one.
+static FString MatchBotKeyOf(const APlayerState* PlayerState)
+{
+    if (!PlayerState || !PlayerState->bIsABot)
+    {
+        return FString();
+    }
+    const FString Name = PlayerState->GetPlayerName();
+    return Name.IsEmpty() ? FString() : FString::Printf(TEXT("bot:%s"), *Name);
+}
+
+// A string for a JSON body: quoted, with everything outside printable ASCII as \u escapes (UTF-16 units, as JSON reads them).
+static FString JsonString(const FString& Text)
+{
+    FString Out = TEXT("\"");
+    for (int32_t Index = 0; Index < Text.Len(); ++Index)
+    {
+        const wchar_t Character = (*Text)[Index];
+        if (Character == L'"' || Character == L'\\')
+        {
+            Out.AppendChar(L'\\');
+            Out.AppendChar(Character);
+        }
+        else if (Character >= 0x20 && Character < 0x7F)
+        {
+            Out.AppendChar(Character);
+        }
+        else
+        {
+            Out += FString::Printf(TEXT("\\u%04x"), static_cast<uint32_t>(static_cast<uint16_t>(Character)));
+        }
+    }
+    return Out + TEXT("\"");
 }
 
 // The end-of-match rewards of the players just reported who are still here, from the backend's answer to the report
@@ -1282,14 +1323,22 @@ static void NoteStayingDeath(FMatchPlayer& Player, AFortPlayerStateAthena* Athen
 static FMatchPlayer* UpdateMatchPlayer(FMatchResults& Results, AFortPlayerStateAthena* AthenaState)
 {
     const FString AccountId = AccountIdOf(AthenaState);
-    if (AccountId.IsEmpty())
+    const FString BotKey = AccountId.IsEmpty() ? MatchBotKeyOf(AthenaState) : FString();
+    if (AccountId.IsEmpty() && BotKey.IsEmpty())
     {
         return nullptr;
     }
-    FMatchPlayer& Player = Results.Players.FindOrAdd(AccountId);
+    FMatchPlayer& Player = Results.Players.FindOrAdd(AccountId.IsEmpty() ? BotKey : AccountId);
     if (Player.bReported)
     {
         return nullptr;
+    }
+    if (!BotKey.IsEmpty())
+    {
+        Player.bBot = true;
+        Player.DisplayName = AthenaState->GetPlayerName();
+        const FString Id = AthenaState->UniqueId.ToString();
+        Player.BotId = IsAccountId(Id) && Id.Len() == 32 ? Id : FString();
     }
     Player.Team = AthenaState->TeamIndex;
     if (const AFortAthenaMutator_Ashton* Ashton = AFortAthenaMutator_Ashton::GetCurrent(AthenaState->GetWorld()))
@@ -1302,7 +1351,8 @@ static FMatchPlayer* UpdateMatchPlayer(FMatchResults& Results, AFortPlayerStateA
         Player.PlayersOutlived = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(AthenaState) + Natives::AFortPlayerStateAthena_PlayersOutlived);
     }
     Player.Place = FMath::Max<int32_t>(AthenaState->Place, 0);
-    if (!AFortPlayerStateAthena::CountsKills() && Player.EliminatedBy.IsEmpty() && !IsStayingDeath(Player, AthenaState))
+    // A bot's eliminator isn't kept: the players' eliminations of bots are counted on their own (BotKillsOf).
+    if (!Player.bBot && !AFortPlayerStateAthena::CountsKills() && Player.EliminatedBy.IsEmpty() && !IsStayingDeath(Player, AthenaState))
     {
         AFortPlayerStateAthena* Eliminator = AthenaState->GetEliminator();
         const FString EliminatorId = Eliminator && Eliminator != AthenaState ? AccountIdOf(Eliminator) : FString();
@@ -1440,7 +1490,18 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
     {
         AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
         const FString AccountId = AccountIdOf(AthenaState);
-        FMatchPlayer* const Found = !AccountId.IsEmpty() ? Results.Players.Find(AccountId) : nullptr;
+        if (AccountId.IsEmpty())
+        {
+            // A player bot's eliminations, as its player state counts them (Phoebe's KillScore).
+            const FString BotKey = MatchBotKeyOf(AthenaState);
+            FMatchPlayer* const Bot = !BotKey.IsEmpty() ? Results.Players.Find(BotKey) : nullptr;
+            if (Bot && !Bot->bReported)
+            {
+                Bot->Kills = AthenaState->GetKills();
+            }
+            continue;
+        }
+        FMatchPlayer* const Found = Results.Players.Find(AccountId);
         if (!Found || Found->bReported)
         {
             continue;
@@ -1492,6 +1553,16 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
             continue;
         }
         Player.bReported = true;
+        if (Player.bBot)
+        {
+            // Under botId, not accountId: a backend from before bots were reported skips the result and counts it on no
+            // player's team.
+            Body += FString::Printf(TEXT("%s{\"isBot\":true,\"displayName\":%s%s,\"place\":%d,\"kills\":%d,\"secondsAlive\":%d}"), Count++ > 0 ? TEXT(",") : TEXT(""),
+                *JsonString(Player.DisplayName), Player.BotId.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"botId\":\"%s\""), *Player.BotId),
+                Player.Place, FMath::Max(Player.Kills, 0), FMath::Max(Player.SecondsAlive, 0));
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: bot %s placed %d with %d kills, %d s alive"), *Player.DisplayName, Player.Place, Player.Kills, Player.SecondsAlive);
+            continue;
+        }
         Reported.Add(AccountId);
         Body += FString::Printf(TEXT("%s{\"accountId\":\"%s\",\"place\":%d,\"kills\":%d,\"botKills\":%d,\"secondsAlive\":%d%s%s%s}"), Count++ > 0 ? TEXT(",") : TEXT(""),
             *AccountId, Player.Place, FMath::Max(Player.Kills, 0), Player.BotKills, FMath::Max(Player.SecondsAlive, 0),
