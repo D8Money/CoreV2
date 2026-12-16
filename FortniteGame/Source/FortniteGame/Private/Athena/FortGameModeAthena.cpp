@@ -4018,6 +4018,13 @@ static void BindMatchPawns(AFortGameModeAthena* Athena)
             OnDied.AddUniqueDynamic(Athena, Handler);
             // An Epic bot's controller stores its death (11.00: OnPossesedPawnDied).
             FCoreAthenaBotManager::BindNativeBotPawnDied(Controller, Pawn);
+            // 🟡 Core's own: a bot's player state goes with its controller once it is out, before the tick after its death
+            // looks at the match's results, so its place is read as it is destroyed (HandlePlayerStateDestroyed), as a
+            // leaving player's is.
+            if (PlayerStateDestroyedHandler && PlayerState->bIsABot)
+            {
+                reinterpret_cast<AActor*>(PlayerState)->OnDestroyed.AddUniqueDynamic(Athena, PlayerStateDestroyedHandler->GetFName());
+            }
             // And when it is destroyed (HandlePawnDestroyed's log line).
             if (PawnDestroyedHandler)
             {
@@ -4913,6 +4920,18 @@ void AFortGameModeAthena::HandlePlayerStateDestroyed(AActor* DestroyedActor)
     AFortPlayerStateAthena* State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(DestroyedActor));
     if (!State)
     {
+        return;
+    }
+    // A player bot's (BindMatchPawns): its place and eliminations for the match's report, and nothing of a leaving
+    // player's (no Logout, so no win check of its own).
+    if (State->bIsABot)
+    {
+        FMatchResults* Results = MatchResultsOf(this);
+        if (FMatchPlayer* Bot = Results ? UpdateMatchPlayer(*Results, State) : nullptr)
+        {
+            Bot->Kills = State->GetKills();
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: bot %s's player state is destroyed: place %d, %d kills"), *Bot->DisplayName, Bot->Place, Bot->Kills);
+        }
         return;
     }
     if (FMatchResults* Results = MatchResultsOf(this))
