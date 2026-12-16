@@ -2101,12 +2101,26 @@ void AFortAthenaAIBotController::OnPossesedPawnDied(AActor* DamagedActor, AContr
         // ("NumDestroyed = 0"). The dead bot leaves its squad: a squad's dead bots go once none of it is left.
         GameState->RemovePlayerStateFromGameMemberInfo(PlayerState);
         const FWeakObjectPtr WeakGameMode(GameMode);
-        World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakGameMode]()
+        const FWeakObjectPtr WeakState(reinterpret_cast<UObject*>(PlayerState));
+        World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakGameMode, WeakState]()
         {
             if (AFortGameModeAthena* Athena = static_cast<AFortGameModeAthena*>(WeakGameMode.Get()))
             {
                 Athena->UpdateTeamXPlayersLeft();
                 Athena->SendPlacementUpdateStatEvents();
+                // 🟡 Core's own: 12.41's game gives an Epic bot no Place at its death (a live match's 99 bots were all
+                // place 0 as their player states went), so the match's report had none of them. Its place is the teams
+                // still in the match, now that its death is counted, plus one. In a team mode a bot out before its
+                // teammates takes the place its team had then, one lower than the team's own.
+                UWorld* const MatchWorld = Athena->GetWorld();
+                AFortGameStateAthena* const GameState = MatchWorld ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(MatchWorld->GetGameState())) : nullptr;
+                AFortPlayerStateAthena* State = static_cast<AFortPlayerStateAthena*>(WeakState.Get());
+                if (GameState && State && State->Place <= 0)
+                {
+                    State->Place = FMath::Max<int32_t>(GameState->TeamsLeft, 0) + 1;
+                    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s is out: place %d (%d teams and %d players left)"), *State->GetPlayerName(), static_cast<int32_t>(State->Place),
+                        static_cast<int32_t>(GameState->TeamsLeft), GameState->GetPlayersLeft().Total);
+                }
             }
         }));
     }
