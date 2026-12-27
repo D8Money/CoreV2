@@ -9,6 +9,7 @@
 #include "Athena/AI/AthenaNavSystem.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
 #include "Athena/AI/FortAthenaAIBotAttackingDigestedSkillSet.h"
+#include "Athena/AI/FortAthenaAIBotBuildingDigestedSkillSet.h"
 #include "Athena/AI/FortAthenaAIBotCustomizationData.h"
 #include "Athena/AI/FortAthenaAIBotEvaluator_Loot.h"
 #include "Athena/AI/FortAthenaAIEvaluatorComponent.h"
@@ -35,6 +36,7 @@
 #include "Athena/Mutators/FortAthenaMutator_SynchronizedTeleport.h"
 #include "Athena/Mutators/FortAthenaMutator_Wax.h"
 #include "BlueprintGameplayTagLibrary.h"
+#include "Building/BuildingSMActor.h"
 #include "Components/PrimitiveComponent.h"
 #include "Containers/Set.h"
 #include "Engine/World.h"
@@ -1044,6 +1046,7 @@ void AFortAthenaAIBotController::NotifyPawnLoaded()
         }
     }
     LoadedPawns.Emplace(LoadedPawn);
+    StartPanelTuning();
     // Epic's data lets only Team Rumble's bots respawn (BP_AISpawnerComp_Gameplay_Phoebe_TR's bOverrideCanRespawnOnDeath), as
     // the other respawn modes list no bots: Core's forced ones were out at their first death in Arsenal (14.10). The mode still
     // decides, its IsRespawningAllowed is asked first (14.00 0x1FD5C30). With each pawn: a respawn configures the bot from its
@@ -1106,6 +1109,263 @@ void AFortAthenaAIBotController::NotifyPawnLoaded()
             }
         }));
     }
+#endif
+}
+
+#if WITH_SERVER_CODE
+// The panel's settings for Epic's player bots, null while its bots are off.
+static const FCoreAthenaBotSettings* PanelBotSettings()
+{
+    const FCoreAthenaBotManager* const Manager = FCoreAthenaBotManager::Get();
+    return Manager && Manager->HasPanelBots() && FCoreAthenaBotManager::HasNativePlayerBots() ? &Manager->GetSettings() : nullptr;
+}
+
+// Core's diagnostic: whether Epic's bots build at all, which the build doesn't log. The pieces placed by a team with no player on it.
+static void CountBotBuilding(const FWeakObjectPtr& WeakPiece)
+{
+    static int32_t Pieces = 0;
+    ABuildingSMActor* const Piece = Cast<ABuildingSMActor>(WeakPiece.Get());
+    if (!Piece || !ABuildingActor::HasTeamIndex() || !((ABuildingActor::HasPlayerPlaced() && Piece->bPlayerPlaced) || Piece->OwnerPersistentID != -1))
+    {
+        return;
+    }
+    UWorld* const World = Piece->GetWorld();
+    AGameStateBase* const GameState = World ? World->GetGameState() : nullptr;
+    if (!GameState)
+    {
+        return;
+    }
+    const uint8_t PieceTeam = Piece->TeamIndex;
+    AFortPlayerStateAthena* Builder = nullptr;
+    for (APlayerState* const Member : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(Member));
+        if (!State || static_cast<uint8_t>(State->TeamIndex) != PieceTeam)
+        {
+            continue;
+        }
+        const AFortAthenaAIBotController* const Bot = Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(State->GetOwner()));
+        if (!Bot || !Bot->IsAnAthenaGameParticipant())
+        {
+            return;
+        }
+        Builder = State;
+    }
+    if (Builder && (++Pieces <= 10 || Pieces % 50 == 0))
+    {
+        UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: %s's team built %s: %d pieces by the bots so far"), *Builder->GetPlayerName(), *reinterpret_cast<UObject*>(Piece)->GetName(), Pieces);
+    }
+}
+
+static void WatchBotBuilding(UWorld* World)
+{
+    static FWeakObjectPtr WatchedWorld;
+    if (!World || WatchedWorld.Get() == reinterpret_cast<UObject*>(World))
+    {
+        return;
+    }
+    WatchedWorld = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+    World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([](AActor* Actor)
+    {
+        // Its team and builder are set right after the spawn.
+        UWorld* const PieceWorld = Cast<ABuildingSMActor>(reinterpret_cast<UObject*>(Actor)) ? Actor->GetWorld() : nullptr;
+        if (PieceWorld)
+        {
+            const FWeakObjectPtr WeakPiece(reinterpret_cast<UObject*>(Actor));
+            PieceWorld->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakPiece]() { CountBotBuilding(WeakPiece); }));
+        }
+    }));
+}
+#endif
+
+void AFortAthenaAIBotController::StartPanelTuning()
+{
+#if WITH_SERVER_CODE
+    AFortPawn* const BotPawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(GetPawn()));
+    if (!BotPawn || !IsAnAthenaGameParticipant() || !PanelBotSettings())
+    {
+        return;
+    }
+    static const bool bAdded = []
+    {
+        const UFunction* const Signature = AFortPawn::HasOnDamaged() ? AFortPawn::StaticClass()->FindDelegateSignature(L"OnDamaged") : nullptr;
+        CoreBotDamagedFunction = Signature ? StaticClass()->AddNativeFunction(L"CoreOnBotDamaged", &execCoreOnBotDamaged, Signature) : nullptr;
+        return CoreBotDamagedFunction != nullptr;
+    }();
+    if (bAdded)
+    {
+        FMulticastScriptDelegate& Damaged = BotPawn->OnDamaged;
+        Damaged.AddUniqueDynamic(this, CoreBotDamagedFunction->GetFName());
+    }
+    WatchBotBuilding(GetWorld());
+    SchedulePanelTuning(FWeakObjectPtr(reinterpret_cast<UObject*>(BotPawn)), true);
+#endif
+}
+
+void AFortAthenaAIBotController::SchedulePanelTuning(const FWeakObjectPtr& TunedPawn, bool bFirst)
+{
+#if WITH_SERVER_CODE
+    constexpr float PanelTuningInterval = 3.0f;
+    UWorld* const World = GetWorld();
+    if (!World)
+    {
+        return;
+    }
+    const TWeakObjectPtr<AFortAthenaAIBotController> WeakThis(this);
+    FTimerHandle Handle;
+    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakThis, TunedPawn, bFirst]()
+    {
+        if (AFortAthenaAIBotController* const Bot = WeakThis.Get())
+        {
+            Bot->TuneByPanel(TunedPawn, bFirst);
+        }
+    }), PanelTuningInterval, false);
+#endif
+}
+
+void AFortAthenaAIBotController::TuneByPanel(const FWeakObjectPtr& TunedPawn, bool bFirst)
+{
+#if WITH_SERVER_CODE
+    // The panel's default level, which leaves Epic's bots as the match's MMR has them.
+    constexpr int32_t DefaultLevel = 5;
+    AFortPawn* const BotPawn = Cast<AFortPawn>(TunedPawn.Get());
+    const FCoreAthenaBotSettings* const Panel = PanelBotSettings();
+    APawn* const CurrentPawn = GetPawn();
+    // A respawned bot's new pawn has its own.
+    if (!BotPawn || !Panel || BotPawn->IsDead() || (CurrentPawn && CurrentPawn != static_cast<APawn*>(BotPawn)))
+    {
+        return;
+    }
+    const int32_t Level = FMath::Clamp(Panel->Level, 1, 10);
+    if (Level > DefaultLevel)
+    {
+        // Level 10 is the skill tables' last key.
+        const float SkillFloor = 3000.0f * static_cast<float>(Level - 1) / 9.0f;
+        if (SkillOffset() >= 0 && Skill < SkillFloor)
+        {
+            OverrideSkill(SkillFloor);
+        }
+        // Epic's best bot waits 5 s between two builds.
+        UObject* const SkillSet = CacheBuildingDigestedSkillSet;
+        if (SkillSet && UFortAthenaAIBotBuildingDigestedSkillSet::IsAvailable() && SkillSet->IsA(UFortAthenaAIBotBuildingDigestedSkillSet::StaticClass()) && !SkillSet->IsTemplate())
+        {
+            auto* const Building = reinterpret_cast<UFortAthenaAIBotBuildingDigestedSkillSet*>(SkillSet);
+            const float Delay = FMath::Lerp(6.0f, 2.5f, static_cast<float>(Level - DefaultLevel) / static_cast<float>(10 - DefaultLevel));
+            const float FormerDelay = Building->DefensiveBuildingDelayBetweenBuilds;
+            if (FormerDelay > Delay)
+            {
+                Building->DefensiveBuildingDelayBetweenBuilds = Delay;
+                Building->DefensiveBuildingDelayDeviationBetweenBuilds = FMath::Min(static_cast<float>(Building->DefensiveBuildingDelayDeviationBetweenBuilds), Delay * 0.25f);
+                static int32_t Logged = 0;
+                if (Logged < 5)
+                {
+                    ++Logged;
+                    UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: %s builds every %.1f s at most, not %.1f (the panel's level %d, skill %.0f)"), *reinterpret_cast<UObject*>(this)->GetName(), Delay, FormerDelay, Level, Skill);
+                }
+            }
+        }
+        else if (bFirst)
+        {
+            static bool bLogged = false;
+            if (!bLogged)
+            {
+                bLogged = true;
+                UE_LOG(LogAthenaBots, Warning, TEXT("Phoebe: the bots have no building skill set Core knows (%s), so they build as often as their skill has it"), *GetNameSafe(SkillSet));
+            }
+        }
+    }
+    if (bFirst)
+    {
+        if (FMath::Abs(Panel->StartingHealth - 100.0f) > 0.5f)
+        {
+            BotPawn->SetHealth(FMath::Clamp(Panel->StartingHealth, 1.0f, FMath::Max(BotPawn->GetMaxHealth(), 1.0f)));
+        }
+        if (Panel->StartingShield > BotPawn->GetShield())
+        {
+            BotPawn->SetShield(Panel->StartingShield);
+        }
+        // Something to build with: Epic's bots land with none.
+        AFortInventory* const BotInventory = Inventory;
+        const int32_t Wood = Level > DefaultLevel ? Level * 20 : 0;
+        UFortWorldItemDefinition* const WoodItem = BotInventory && Wood > 0 ? UFortKismetLibrary::K2_GetResourceItemDefinition(EFortResourceType::GetWood()) : nullptr;
+        if (UFortWorldItem* const Item = WoodItem ? Cast<UFortWorldItem>(WoodItem->CreateTemporaryItemInstanceBP(Wood, -1)) : nullptr)
+        {
+            BotInventory->AddWorldItem(Item);
+        }
+        static int32_t Logged = 0;
+        if (Logged < 5)
+        {
+            ++Logged;
+            UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: %s starts with %.0f health, %.0f shield and %d wood"), *reinterpret_cast<UObject*>(this)->GetName(), BotPawn->GetHealth(), BotPawn->GetShield(), WoodItem ? Wood : 0);
+        }
+    }
+    SchedulePanelTuning(TunedPawn, false);
+#endif
+}
+
+DEFINE_FUNCTION(AFortAthenaAIBotController::execCoreOnBotDamaged)
+{
+    // Read by name, as OnPossesedPawnDied's.
+    const uint8_t* Locals = P_STACK.Locals;
+    const auto Find = [Locals](const wchar_t* Name, int32_t Size) -> UProperty*
+    {
+        UProperty* const Property = Locals && CoreBotDamagedFunction ? CoreBotDamagedFunction->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+        return Property && Property->ElementSize == Size ? Property : nullptr;
+    };
+    UProperty* const InstigatorProperty = Find(L"InstigatedBy", sizeof(UObject*));
+    UProperty* const DamageProperty = Find(L"Damage", sizeof(float));
+    AController* const InstigatedBy = InstigatorProperty ? Cast<AController>(*InstigatorProperty->ContainerPtrToValuePtr<UObject*>(Locals)) : nullptr;
+    const float Damage = DamageProperty ? *DamageProperty->ContainerPtrToValuePtr<float>(Locals) : 0.0f;
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortAthenaAIBotController*>(Context)->OnBotDamaged(InstigatedBy, Damage);
+    P_NATIVE_END;
+}
+
+void AFortAthenaAIBotController::OnBotDamaged(AController* InstigatedBy, float Damage)
+{
+#if WITH_SERVER_CODE
+    // The panel's "Bot vs bot fight chance": Epic's bots fight every bot they see, and 90 of 99 were out three minutes after
+    // landing. 100 leaves a hit as it is, 30 gives about half of it back. A player's hits, a henchman's and a boss's cost all.
+    const FCoreAthenaBotSettings* const Panel = PanelBotSettings();
+    const AFortAthenaAIBotController* const Attacker = Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(InstigatedBy));
+    UWorld* const World = GetWorld();
+    if (!Panel || !World || !Attacker || Attacker == this || !Attacker->IsAnAthenaGameParticipant() || !IsAnAthenaGameParticipant() || Damage <= 0.0f)
+    {
+        return;
+    }
+    const float Kept = 0.3f + 0.7f * static_cast<float>(FMath::Clamp(Panel->BotFightChance, 0, 100)) / 100.0f;
+    const float Returned = Damage * (1.0f - Kept);
+    if (Returned <= 0.0f)
+    {
+        return;
+    }
+    // Once the hit is through: the delegate is broadcast from within the damage effect. A hit that downed or killed stands.
+    const FWeakObjectPtr WeakPawn(reinterpret_cast<UObject*>(GetPawn()));
+    World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakPawn, Returned]()
+    {
+        AFortPawn* const HitPawn = Cast<AFortPawn>(WeakPawn.Get());
+        const float Health = HitPawn && !HitPawn->IsDead() && !HitPawn->bIsDBNO ? HitPawn->GetHealth() : 0.0f;
+        if (Health <= 0.0f)
+        {
+            return;
+        }
+        const float ToHealth = FMath::Clamp(HitPawn->GetMaxHealth() - Health, 0.0f, Returned);
+        if (ToHealth > 0.0f)
+        {
+            HitPawn->SetHealth(Health + ToHealth);
+        }
+        if (Returned > ToHealth)
+        {
+            HitPawn->SetShield(HitPawn->GetShield() + Returned - ToHealth);
+        }
+        static int32_t Logged = 0;
+        if (Logged < 5)
+        {
+            ++Logged;
+            UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: another bot's hit on %s gives %.0f back: %.0f health, %.0f shield"), *HitPawn->GetName(), Returned, HitPawn->GetHealth(), HitPawn->GetShield());
+        }
+    }));
 #endif
 }
 

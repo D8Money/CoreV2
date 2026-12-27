@@ -175,6 +175,8 @@ public:
     // Whether a warmup answer has covered the player and their party plays with Fill: their squad may take bots.
     bool IsFillPlayer(const FString& AccountId) const;
     const FCoreAthenaBotSettings& GetSettings() const { return Settings; }
+    // Whether the backend's bots are on for this match, Epic's own (11.00+) included, for which IsEnabled stays false.
+    bool HasPanelBots() const { return bHasSettings && bSettingsEnabled; }
     // Bot names and registered players (CoreV2 #446): the names bots take first this match (the first CheckedBotNames of
     // its shuffled order of the list), which the warmup report asks the backend about until it answers; and
     // the backend's answer, the ones a registered account has as its display name (compared without case). A backend

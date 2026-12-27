@@ -45,6 +45,7 @@ public:
     DefineUProperty(UObject*, StartupInventory)
     DefineOptionalUProperty(UObject*, CacheInventoryDigestedSkillSet)
     DefineOptionalUProperty(UObject*, CacheAttackingSkillSet)
+    DefineOptionalUProperty(UObject*, CacheBuildingDigestedSkillSet)
     DefineOptionalUProperty(TArray<UObject*>, AIEvaluators)
     DefineUStructProperty(FFortAthenaLoadout, CosmeticLoadoutBC)
     // 11.30+: false on the AI the game spawns through the server bot manager that isn't one of the match's players
@@ -320,6 +321,16 @@ private:
     // Core's CoreOnFortPlayerDied, a native with OnFortPlayerDied's signature (BindCoreBotFortPlayerDied).
     DECLARE_FUNCTION(execCoreOnFortPlayerDied);
     static inline UFunction* CoreFortPlayerDiedFunction = nullptr;
+
+    // Core's: the admin panel's bot settings on Epic's player bots (never the henchmen and bosses, which are no participants).
+    // From the bot's pawn in the match on, every few seconds: a storm circle has the build digest the skill sets again.
+    void StartPanelTuning();
+    void SchedulePanelTuning(const FWeakObjectPtr& TunedPawn, bool bFirst);
+    void TuneByPanel(const FWeakObjectPtr& TunedPawn, bool bFirst);
+    // Core's CoreOnBotDamaged, a native with OnDamaged's signature: a hit by another player bot costs only a part.
+    void OnBotDamaged(AController* InstigatedBy, float Damage);
+    DECLARE_FUNCTION(execCoreOnBotDamaged);
+    static inline UFunction* CoreBotDamagedFunction = nullptr;
 
     // Binds HandleDestroyed (Core's CoreHandleDestroyed native, OnDestroyed's signature) to the bot's AActor::OnDestroyed,
     // from the bot manager's configure step (SetStartupInventoryCall). Nothing where UFortAthenaAIBotEvaluator_Loot or its
