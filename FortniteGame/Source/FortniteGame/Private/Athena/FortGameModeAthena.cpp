@@ -1902,7 +1902,7 @@ static FMatchPlayer* UpdateMatchPlayer(FMatchResults& Results, AFortPlayerStateA
         Player.bBot = true;
         Player.DisplayName = AthenaState->GetPlayerName();
         const FString Id = AthenaState->UniqueId.ToString();
-        Player.BotId = IsAccountId(Id) && Id.Len() == 32 ? Id : FString();
+        Player.BotId = BackendRequest::IsAccountId(Id) && Id.Len() == 32 ? Id : FString();
     }
     Player.Team = AthenaState->TeamIndex;
     if (const AFortAthenaMutator_Ashton* Ashton = AFortAthenaMutator_Ashton::GetCurrent(AthenaState->GetWorld()))
