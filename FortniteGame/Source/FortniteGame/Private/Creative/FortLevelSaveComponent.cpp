@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Creative/FortLevelSaveComponent.h"
+#include "Algo/Sort.h"
 #include "AsyncTaskQueue.h"
 #include "Athena/Mutators/FortMutatorListComponent.h"
 #include "Athena/FortPlayerControllerAthena.h"
@@ -13,7 +14,10 @@
 #include "Creative/FortMinigameSettingsBuilding.h"
 #include "Creative/FortVolume.h"
 #include "Engine/BlueprintGeneratedClass.h"
+#include "Components/SceneComponent.h"
+#include "Engine/AssetManager.h"
 #include "Engine/InheritableComponentHandler.h"
+#include "Engine/Level.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/World.h"
@@ -23,7 +27,11 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerState.h"
+#include "HAL/PlatformFilemanager.h"
+#include "HAL/PlatformTime.h"
+#include "HAL/ThreadHeartBeat.h"
 #include "Hooks.h"
+#include "IPlatformFilePak.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet/KismetTextLibrary.h"
@@ -35,13 +43,16 @@
 #include "PlaysetLevelStreamComponent.h"
 #include "ReflectionParams.h"
 #include "SidecarSys.h"
+#include "Templates/SharedPointer.h"
 #include "Templates/Casts.h"
 #include "TimerManager.h"
 #include "UObject/Class.h"
+#include "UObject/ObjectKey.h"
 #include "UObject/PrimaryAssetId.h"
 #include "UObject/Stack.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectIterator.h"
 #include "UObject/WeakObjectPtr.h"
 
 #include <cstdlib>
@@ -68,43 +79,69 @@ static void FinishPlotLoad(UFortLevelSaveComponent* Component, bool bSucceeded, 
 static void LoadFeaturedIslandFallback(UFortLevelSaveComponent* Component);
 static void LoadRestrictedPlotFromDefault(UFortLevelSaveComponent* Component);
 static bool QueuePlayset(UFortLevelSaveComponent* Component, UAsyncTaskQueue* Queue, AFortVolume* Volume, const TAssetPtr<UObject>* Playset);
+static bool EndIfUnloaded(UFortLevelSaveComponent* Component, const UFortLevelSaveComponent::FPlotLoad& PlotLoad, const FString& User, const FString& FileName);
 static void ResetIslandSettings(UFortLevelSaveComponent* Component);
 static void SetLoadedLinkData(UFortLevelSaveComponent* Component, const FString& LinkJson);
+static bool WaitForPlaysetRecord(UFortLevelSaveComponent* Component, TFunction<void()> OnReady);
 
-// Core's check for #866/#857 (11.00: a new island's settings machine and later prefabs' contents never spawned after a
-// default-record load): the island's record and the volume manager's spawn queue as the record is handed over, right
-// after, and on a 5 s FTimerManager timer. A record still first in the queue then never finished spawning.
-static void LogIslandApply(UFortLevelSaveComponent* Component, const wchar_t* Moment)
+#if WITH_SERVER_CODE
+// The number of the last load LoadPlotForUser or LoadPlotFromMnemonic began on each component. The plot alone doesn't
+// tell two loads of one island apart (chosen, another one chosen, and the first again before it was in).
+static TMap<const UFortLevelSaveComponent*, int32_t> PlotLoadNumbers;
+// The number of the last load that ended with the island's record whole (FinishPlotLoad).
+static TMap<const UFortLevelSaveComponent*, int32_t> SucceededPlotLoads;
+// The islands' files that are being replaced by their checkpoints (SetRestoringFile).
+static TArray<FString> RestoringFiles;
+
+static UFortLevelSaveComponent::FPlotLoad CurrentPlotLoad(const UFortLevelSaveComponent* Component)
 {
-    AActor* const Owner = Component ? Component->GetOwner() : nullptr;
-    AFortVolume* const Volume = Cast<AFortVolume>(reinterpret_cast<UObject*>(Owner));
-    AFortVolumeManager* const Manager = Owner ? AFortVolumeManager::Get(Owner) : nullptr;
-    if (!Manager || Natives::AFortVolumeManager_LevelRecordQueueTail < 0)
-    {
-        return;
-    }
-    const UObject* Record = Component->LevelRecord;
-    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's island %s %s: record %s, volume %s (VolumeState %d); the volume manager's record queue: %s"),
-        *Component->AccountIdOfOwner.ToString(), *DescribeLoadedIsland(Component), Moment,
-        Record ? *Record->GetName() : L"none", *Owner->GetName(), Volume ? static_cast<int32_t>(Volume->VolumeState) : -1,
-        *Manager->DescribeLevelRecordQueue());
+    const int32_t* const Number = PlotLoadNumbers.Find(Component);
+    return { FWeakObjectPtr(reinterpret_cast<UObject*>(static_cast<UFortCreativeRealEstatePlotItem*>(Component->LoadedPlot))), Number ? *Number : 0 };
 }
 
-static void LogIslandApplyLater(UFortLevelSaveComponent* Component)
+// Begins the load of LoadedPlot, or with bPublished of a published island, which has none.
+static UFortLevelSaveComponent::FPlotLoad StartPlotLoad(const UFortLevelSaveComponent* Component, bool bPublished)
 {
-    AActor* const Owner = Component ? Component->GetOwner() : nullptr;
-    UWorld* const World = Owner ? Owner->GetWorld() : nullptr;
-    if (!World || Natives::AFortVolumeManager_LevelRecordQueueTail < 0)
-    {
-        return;
-    }
-    const FWeakObjectPtr WeakComponent(Component);
-    FTimerHandle Handle;
-    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakComponent]()
-    {
-        LogIslandApply(static_cast<UFortLevelSaveComponent*>(WeakComponent.Get()), L"5 s after its record was applied");
-    }), 5.0f, false);
+    static int32_t LastNumber = 0;
+    PlotLoadNumbers.Add(Component, ++LastNumber);
+    UFortLevelSaveComponent::FPlotLoad Load = CurrentPlotLoad(Component);
+    Load.bPublished = bPublished;
+    return Load;
 }
+
+// Whether Load is the component's last one and its plot is still in the volume (none for a published island's).
+static bool IsCurrentPlotLoad(const UFortLevelSaveComponent* Component, const UFortLevelSaveComponent::FPlotLoad& Load)
+{
+    const UFortLevelSaveComponent::FPlotLoad Current = CurrentPlotLoad(Component);
+    return Load.Number == Current.Number && (Load.bPublished ? !static_cast<UFortCreativeRealEstatePlotItem*>(Component->LoadedPlot)
+        : Load.Plot.Get() && Load.Plot.Get() == Current.Plot.Get());
+}
+
+// Whether the component's record is LoadedPlot's own island and whole: its load, the last one begun, ended with success.
+static bool IsPlotRecordWhole(const UFortLevelSaveComponent* Component)
+{
+    const int32_t* const Number = PlotLoadNumbers.Find(Component);
+    const int32_t* const Succeeded = SucceededPlotLoads.Find(Component);
+    return Component->bIsLoaded && Number && Succeeded && *Number == *Succeeded;
+}
+
+static bool IsRestoringFile(const FString& FileName)
+{
+    return RestoringFiles.IndexOfByPredicate([&FileName](const FString& Restoring) { return Restoring.Equals(FileName, ESearchCase::IgnoreCase); }) >= 0;
+}
+#endif
+
+void UFortLevelSaveComponent::SetRestoringFile(const FString& FileName, bool bRestoring)
+{
+#if WITH_SERVER_CODE
+    RestoringFiles.RemoveAll([&FileName](const FString& Restoring) { return Restoring.Equals(FileName, ESearchCase::IgnoreCase); });
+    if (bRestoring)
+    {
+        RestoringFiles.Add(FileName);
+    }
+#endif
+}
+
 namespace
 {
 
@@ -676,7 +713,7 @@ void UFortLevelSaveComponent::LoadPlotFromMnemonic(const FUniqueNetIdRepl& UserI
         return;
     }
 
-    // 10.40's intact load (0x1FDF250) counts the load on the volume manager here, so the match doesn't start
+    // 10.40's intact load (0x161F250) counts the load on the volume manager here, so the match doesn't start
     // (ReadyToStartMatch: AreIslandsLoading) before the hub and featured islands are in; OnPlotLoadComplete undoes it. Core
     // skips a second count while one is open (Epic's sets the flag again), so a load that replaces one can't leak it.
     const ptrdiff_t CountedOffset = Natives::UFortLevelSaveComponent_UserIslandLoadingOffset;
@@ -706,8 +743,9 @@ void UFortLevelSaveComponent::LoadPlotFromMnemonic(const FUniqueNetIdRepl& UserI
     Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::ClearLevelRecordAsync));
     Queue->Add(Volume, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Volume, &AFortVolume::SetVolumeStateAsync, uint8_t{ EVolumeState::ReadOnly }));
     Queue->Add(Volume, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Volume, &AFortVolume::ClearVolumeOnServer));
-    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::SetAllowVolumeSavingAsync, false));
     LoadedPlot = nullptr;
+    const FPlotLoad Load = StartPlotLoad(this, true);
+    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::StopVolumeSavingAsync, Load));
     LoadedPlotInstanceId = FString();
     SetLoadedLinkData(this, FString());
     if (UScriptStruct* const NetIdStruct = FUniqueNetIdRepl::StaticStruct())
@@ -718,8 +756,8 @@ void UFortLevelSaveComponent::LoadPlotFromMnemonic(const FUniqueNetIdRepl& UserI
         NetIdStruct->InitializeStruct(&Owner);
     }
     VolumeActor->ForceNetUpdate();
-    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::QueryLinkByMnemonicAsync, FString(Mnemonic)));
-    Queue->Start(UAsyncTaskQueue::FOnQueueComplete::CreateUObject(this, &UFortLevelSaveComponent::OnPlotLoadComplete));
+    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::QueryLinkByMnemonicAsync, FString(Mnemonic), Load));
+    Queue->Start(UAsyncTaskQueue::FOnQueueComplete::CreateUObject(this, &UFortLevelSaveComponent::OnUserPlotLoadComplete, Load));
 #endif
 }
 
@@ -737,22 +775,36 @@ FMulticastScriptDelegate* UFortLevelSaveComponent::SetAllowVolumeSavingAsync(boo
     return nullptr;
 }
 
-FMulticastScriptDelegate* UFortLevelSaveComponent::QueryLinkByMnemonicAsync(FString Mnemonic)
+FMulticastScriptDelegate* UFortLevelSaveComponent::StopVolumeSavingAsync(FPlotLoad Load)
 {
 #if WITH_SERVER_CODE
+    // Not once a player's island took the volume: its load has allowed the saves already.
+    return IsCurrentPlotLoad(this, Load) ? SetAllowVolumeSavingAsync(false) : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::QueryLinkByMnemonicAsync(FString Mnemonic, FPlotLoad Load)
+{
+#if WITH_SERVER_CODE
+    if (!IsCurrentPlotLoad(this, Load))
+    {
+        return nullptr;
+    }
     // 11.01 asks the online subsystem's links service; Core asks its backend's itself, as for the DSS (SidecarSys.cpp).
     PendingLinkQueries.Add(this);
     const FWeakObjectPtr WeakThis(this);
     const FString Code = Mnemonic;
     BackendRequest::GetJson(FString::Printf(TEXT("link of the island %s"), *Code), BackendRequest::LinksMnemonicPath(Mnemonic), FFortMcpConfig::DedicatedServerClientId,
-        FFortMcpConfig::DedicatedServerClientSecret, [WeakThis, Component = this, Code](uint32_t Status, const FString& Body)
+        FFortMcpConfig::DedicatedServerClientSecret, [WeakThis, Component = this, Code, Load](uint32_t Status, const FString& Body)
     {
-        GameThread::Enqueue([WeakThis, Component, Code, Status, Body]()
+        GameThread::Enqueue([WeakThis, Component, Code, Load, Status, Body]()
         {
             PendingLinkQueries.Remove(Component);
             if (UFortLevelSaveComponent* const This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get()))
             {
-                This->QueryLinkByMnemonicComplete(Code, Status, Body);
+                This->QueryLinkByMnemonicComplete(Code, Load, Status, Body);
             }
         });
     });
@@ -762,9 +814,16 @@ FMulticastScriptDelegate* UFortLevelSaveComponent::QueryLinkByMnemonicAsync(FStr
 #endif
 }
 
-void UFortLevelSaveComponent::QueryLinkByMnemonicComplete(const FString& Mnemonic, uint32_t Status, const FString& LinkJson)
+void UFortLevelSaveComponent::QueryLinkByMnemonicComplete(const FString& Mnemonic, const FPlotLoad& Load, uint32_t Status, const FString& LinkJson)
 {
 #if WITH_SERVER_CODE
+    // Its level and file go behind what is queued, so they would replace an island chosen since.
+    if (!IsCurrentPlotLoad(this, Load))
+    {
+        UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: another island was chosen while the link of %s was read; it isn't loaded"), *Mnemonic);
+        BroadcastResult(OnFinishedReadingMnemonicLink, true, L"");
+        return;
+    }
     AFortVolume* const Volume = GetVolume();
     UAsyncTaskQueue* const Queue = Volume ? Volume->GetTaskQueue() : nullptr;
     const bool bFound = Status == 200 && !LinkJson.IsEmpty();
@@ -799,27 +858,32 @@ void UFortLevelSaveComponent::QueryLinkByMnemonicComplete(const FString& Mnemoni
     {
         UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: %s streams no playset for the island %s"), *reinterpret_cast<AActor*>(Volume)->GetName(), *Mnemonic);
     }
-    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::LoadFromMnemonicLinkAsync, FString(FilePath)));
+    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::LoadFromMnemonicLinkAsync, FString(FilePath), Load));
     // 11.01 queues one more step after the apply (0x15755C0 calls 0x15754B0), which OnPlotLoadComplete's Ready state runs too.
-    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &ULevelSaveBaseComponent::ApplySaveToWorldAsync, false));
+    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::ApplyPlotSaveAsync, Load));
     BroadcastResult(OnFinishedReadingMnemonicLink, true, L"");
 #endif
 }
 
-FMulticastScriptDelegate* UFortLevelSaveComponent::LoadFromMnemonicLinkAsync(FString FilePath)
+FMulticastScriptDelegate* UFortLevelSaveComponent::LoadFromMnemonicLinkAsync(FString FilePath, FPlotLoad Load)
 {
 #if WITH_SERVER_CODE
+    if (!IsCurrentPlotLoad(this, Load))
+    {
+        return nullptr;
+    }
     // USidecarDss::DssDownload's request (11.01 0xC77C10; stripped with it in 11.10): the file as it is, without its lock.
     const FWeakObjectPtr WeakThis(this);
     const FString File = FilePath;
+    const FString User = AccountIdOfOwner.ToString();
     UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: Loading cloud save %s from %s"), *DescribeLoadedIsland(this), *File);
     BackendRequest::GetContent(FString::Printf(TEXT("DSS download of %s"), *File), FString::Printf(TEXT("/api/dss/v1/%s/%s"), CreativeAppName, *File),
-        FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret, [WeakThis, File](uint32_t Status, const TArray<uint8_t>& Body)
+        FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret, [WeakThis, Load, User, File](uint32_t Status, const TArray<uint8_t>& Body)
     {
-        GameThread::Enqueue([WeakThis, File, Status, Body]()
+        GameThread::Enqueue([WeakThis, Load, User, File, Status, Body]()
         {
             UFortLevelSaveComponent* const This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get());
-            if (!This)
+            if (!This || EndIfUnloaded(This, Load, User, File))
             {
                 return;
             }
@@ -879,12 +943,14 @@ bool FCreativeLoadedLinkData::SetFromLink(const FString& LinkJson)
     SetText(Link.LinkTagline, BackendRequest::JsonText(LinkJson, L"tagline"));
     SetText(Link.IslandIntroduction, BackendRequest::JsonText(LinkJson, L"introduction"));
     const FString Creator = BackendRequest::JsonText(LinkJson, L"creatorName");
-    const FString SupportCode = BackendRequest::JsonText(LinkJson, L"supportCode");
+    // An empty supportCode is an author without a Support-A-Creator code: the game takes the creator's name only for a link
+    // that has no such field (10.40 0x3A2BF10, 12.00 0x48BCFC0).
+    const bool bHasSupportCode = LinkJson.Contains(L"\"supportCode\":", ESearchCase::CaseSensitive);
     const FString OriginalAuthor = BackendRequest::JsonText(LinkJson, L"originalAuthor");
     Link.Mnemonic = BackendRequest::JsonText(LinkJson, L"mnemonic");
     Link.Version = LinkJson.IsEmpty() ? -1 : FCString::Atoi(*BackendRequest::JsonField(LinkJson, L"version"));
     Link.CreatorName = Creator;
-    Link.SupportCode = SupportCode.IsEmpty() ? Creator : SupportCode;
+    Link.SupportCode = bHasSupportCode ? BackendRequest::JsonText(LinkJson, L"supportCode") : Creator;
     Link.LinkYoutubeId = BackendRequest::JsonText(LinkJson, L"youtube_video_id");
     Link.ImageUrl = BackendRequest::JsonText(LinkJson, L"image_url");
     Link.IslandType = BackendRequest::JsonText(LinkJson, L"islandType");
@@ -908,6 +974,10 @@ bool FCreativeLoadedLinkData::SetFromLink(const FString& LinkJson)
         Settings.NumberOfTeams = Number(L"numberOfTeams");
         Settings.PlayersPerTeam = Number(L"playersPerTeam");
         Settings.bAllowJoinInProgress = !Matchmaking.IsEmpty() && BackendRequest::JsonField(Matchmaking, L"bAllowJoinInProgress") == L"true";
+        if (FCreativeIslandMatchmakingSettings::HasOverridePlaylist())
+        {
+            Settings.Override_Playlist = Matchmaking.IsEmpty() ? FString() : BackendRequest::JsonText(Matchmaking, L"override_Playlist");
+        }
     }
     return true;
 #else
@@ -1225,7 +1295,23 @@ static void UpdatePlotPermissionsFromPlot(UFortLevelSaveComponent* Component)
 #endif
 }
 
-void UFortLevelSaveComponent::LoadPlotForUser(const FUniqueNetIdRepl& UserId, UFortCreativeRealEstatePlotItem* PlotItem)
+#if WITH_SERVER_CODE
+// A published island's load that ends before it is in: its count on the volume manager (LoadPlotFromMnemonic) is undone,
+// which its completion would have done.
+static void UndoUserIslandLoading(UFortLevelSaveComponent* Component)
+{
+    const ptrdiff_t CountedOffset = Natives::UFortLevelSaveComponent_UserIslandLoadingOffset;
+    uint8_t* const Counted = CountedOffset > 0 ? reinterpret_cast<uint8_t*>(Component) + CountedOffset : nullptr;
+    AFortVolumeManager* const VolumeManager = Counted && *Counted ? AFortVolumeManager::Get(Component) : nullptr;
+    if (VolumeManager)
+    {
+        *Counted = 0;
+        VolumeManager->DecrementUserIslandLoading();
+    }
+}
+#endif
+
+void UFortLevelSaveComponent::LoadPlotForUser(const FUniqueNetIdRepl& UserId, UFortCreativeRealEstatePlotItem* PlotItem, bool bAsLastSaved)
 {
 #if WITH_SERVER_CODE
     // What the build keeps of the stripped load, its log lines (7.00 0x3C79350 to 0x3C799B0), in their order: the plot
@@ -1266,8 +1352,10 @@ void UFortLevelSaveComponent::LoadPlotForUser(const FUniqueNetIdRepl& UserId, UF
         return;
     }
 
-    // The island the volume had is saved and checked in first; its actors go with the load's first step.
-    if (UFortCreativeRealEstatePlotItem* Previous = LoadedPlot; Previous && Previous != PlotItem)
+    // The island the volume had is saved and checked in first; its actors go with the load's first step. Also when it is
+    // PlotItem itself, picked again at the rift: its file is read back (once the save has its answer, WaitForCloudSave),
+    // and without the save everything built since the last periodic one was gone.
+    if (static_cast<UFortCreativeRealEstatePlotItem*>(LoadedPlot) && !bAsLastSaved)
     {
         CheckInLoadedPlot(this);
     }
@@ -1277,6 +1365,9 @@ void UFortLevelSaveComponent::LoadPlotForUser(const FUniqueNetIdRepl& UserId, UF
         NetIdStruct->CopyScriptStruct(&static_cast<FUniqueNetIdRepl&>(AccountIdOfOwner), &UserId);
     }
     LoadedPlot = PlotItem;
+    const FPlotLoad Load = StartPlotLoad(this, false);
+    // A published island still loading here gives way.
+    UndoUserIslandLoading(this);
     LoadedPlotInstanceId = PlotItem->GetItemId();
     UpdateLoadedLinkDataFromPlot();
     UpdatePlotPermissionsFromPlot(this);
@@ -1303,15 +1394,15 @@ void UFortLevelSaveComponent::LoadPlotForUser(const FUniqueNetIdRepl& UserId, UF
             !UPlaysetLevelStreamComponent::GetForActor(reinterpret_cast<AActor*>(Volume)) ? L"no UPlaysetLevelStreamComponent" : L"bLoadPlaysetFromPlot off");
     }
     // Then the island's file: its end (CloudLoadFinished) finds the queue empty and finishes the load.
-    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::LoadFromDssAsync));
+    Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::LoadPlotFileAsync, Load));
     if (AppliesSaveAsQueueStep())
     {
         // 10.40+ as BeginRestrictedPlotLoad (11.00 CL-9562734 0x1736BA0): the record applied by the last step, which
         // waits for its spawn, and OnPlotLoadComplete once the queue is empty. The step runs inside CloudLoadFinished's
         // broadcast (the queue moves on synchronously), so CloudLoadFinished still finds the queue empty and ends the
         // load; the completion ends it again once the record has spawned, as the game's own load does.
-        Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &ULevelSaveBaseComponent::ApplySaveToWorldAsync, false));
-        Queue->Start(UAsyncTaskQueue::FOnQueueComplete::CreateUObject(this, &UFortLevelSaveComponent::OnPlotLoadComplete));
+        Queue->Add(this, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(this, &UFortLevelSaveComponent::ApplyPlotSaveAsync, Load));
+        Queue->Start(UAsyncTaskQueue::FOnQueueComplete::CreateUObject(this, &UFortLevelSaveComponent::OnUserPlotLoadComplete, Load));
     }
     else
     {
@@ -1331,31 +1422,59 @@ static bool QueuePlayset(UFortLevelSaveComponent* Component, UAsyncTaskQueue* Qu
     {
         return false;
     }
+    // Which level is in is asked as the steps run: the steps of a load before this one may still change it (another island
+    // chosen, and the first one again within a second, left the first one's actors on the other's level).
     const FString PlaysetPath = Playset && Playset->ToStringReference().IsValid() ? Playset->ToStringReference().ToString() : FString();
-    UObject* const Current = Stream->CurrentPlayset;
-    if (Current && !PlaysetPath.IsEmpty() && Current->GetPathName().Equals(PlaysetPath, ESearchCase::IgnoreCase))
-    {
-        Stream->SetPlayset(Current);
-        return true;
-    }
-    if (Current)
-    {
-        Queue->Add(reinterpret_cast<UObject*>(Stream),
-            UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Stream, &UPlaysetLevelStreamComponent::UnloadPlaysetAsyncNoCallback));
-    }
-    if (Natives::UFortLevelSaveComponent_LoadPlaysetAsyncTakesPlayset)
-    {
-        // 7.10+: the plot's playset is the step's payload, as BeginRestrictedPlotLoad binds it (7.20 0x1068AF0).
-        const FSoftObjectPtr PlaysetToLoad = Playset ? FSoftObjectPtr(*Playset) : FSoftObjectPtr();
-        Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &UFortLevelSaveComponent::LoadPlaysetAsync, PlaysetToLoad));
-    }
-    else
-    {
-        Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &UFortLevelSaveComponent::LoadPlaysetAsync));
-    }
-    Queue->Add(reinterpret_cast<UObject*>(Stream),
-        UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Stream, &UPlaysetLevelStreamComponent::LoadPlaysetAsyncNoCallback));
+    const FSoftObjectPtr PlaysetToLoad = Playset && Natives::UFortLevelSaveComponent_LoadPlaysetAsyncTakesPlayset ? FSoftObjectPtr(*Playset) : FSoftObjectPtr();
+    Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &UFortLevelSaveComponent::UnloadOtherPlaysetAsync, PlaysetPath));
+    Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &UFortLevelSaveComponent::LoadIslandPlaysetAsync, PlaysetPath, PlaysetToLoad));
+    Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &UFortLevelSaveComponent::StreamIslandPlaysetAsync));
     return true;
+}
+
+static UPlaysetLevelStreamComponent* GetLevelStream(const UFortLevelSaveComponent* Component)
+{
+    AFortVolume* const Volume = Component->GetVolume();
+    return Volume ? UPlaysetLevelStreamComponent::GetForActor(reinterpret_cast<AActor*>(Volume)) : nullptr;
+}
+
+static bool HoldsPlayset(const UPlaysetLevelStreamComponent* Stream, const FString& PlaysetPath)
+{
+    UObject* const Current = Stream->CurrentPlayset;
+    return Current && !PlaysetPath.IsEmpty() && Current->GetPathName().Equals(PlaysetPath, ESearchCase::IgnoreCase);
+}
+
+// The components whose playset was replaced by LoadIslandPlaysetAsync and whose level StreamIslandPlaysetAsync brings in.
+static TSet<const UFortLevelSaveComponent*> PlaysetsToStream;
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::UnloadOtherPlaysetAsync(FString PlaysetPath)
+{
+    UPlaysetLevelStreamComponent* const Stream = GetLevelStream(this);
+    return Stream && static_cast<UObject*>(Stream->CurrentPlayset) && !HoldsPlayset(Stream, PlaysetPath) ? Stream->UnloadPlaysetAsyncNoCallback() : nullptr;
+}
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::LoadIslandPlaysetAsync(FString PlaysetPath, FSoftObjectPtr PlaysetToLoad)
+{
+    PlaysetsToStream.Remove(this);
+    UPlaysetLevelStreamComponent* const Stream = GetLevelStream(this);
+    if (!Stream)
+    {
+        return nullptr;
+    }
+    if (HoldsPlayset(Stream, PlaysetPath))
+    {
+        Stream->SetPlayset(Stream->CurrentPlayset);
+        return nullptr;
+    }
+    PlaysetsToStream.Add(this);
+    // 7.10+: the plot's playset is the step's payload, as BeginRestrictedPlotLoad binds it (7.20 0x1068AF0).
+    return Natives::UFortLevelSaveComponent_LoadPlaysetAsyncTakesPlayset ? LoadPlaysetAsync(PlaysetToLoad) : LoadPlaysetAsync();
+}
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::StreamIslandPlaysetAsync()
+{
+    UPlaysetLevelStreamComponent* const Stream = PlaysetsToStream.Remove(this) > 0 ? GetLevelStream(this) : nullptr;
+    return Stream ? Stream->LoadPlaysetAsyncNoCallback() : nullptr;
 }
 
 FMulticastScriptDelegate* UFortLevelSaveComponent::LoadPlaysetAsync()
@@ -1381,55 +1500,102 @@ FMulticastScriptDelegate* UFortLevelSaveComponent::LoadPlaysetAsync(FSoftObjectP
     return static_cast<FMulticastScriptDelegate*>(Natives::UFortLevelSaveComponent_LoadPlaysetAsync(this, Argument));
 }
 
-FMulticastScriptDelegate* UFortLevelSaveComponent::LoadFromDssAsync()
-{
 #if WITH_SERVER_CODE
-    const FString User = AccountIdOfOwner.ToString();
-    const FString FileName = GetCloudSaveFileName();
-    AActor* Volume = GetOwner();
-    UWorld* World = Volume ? Volume->GetWorld() : nullptr;
-    UFortGameInstance* GameInstance = World && UFortGameInstance::HasSidecarSys() ? Cast<UFortGameInstance>(reinterpret_cast<UObject*>(static_cast<UGameInstance*>(World->OwningGameInstance))) : nullptr;
-    USidecarSys* Sidecar = GameInstance ? static_cast<USidecarSys*>(GameInstance->SidecarSys) : nullptr;
-    if (!Sidecar)
+namespace
+{
+    // An island's load that waits for a save of the same file (WaitForCloudSave).
+    struct FLoadWaitingForSave
     {
-        // The step ends on the next tick, once the queue waits for it.
-        UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: Unable to get sidecar when loading cloud save %s for user %s"), *FileName, *User);
-        if (World)
-        {
-            const FWeakObjectPtr WeakThis(this);
-            World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis]()
-            {
-                if (UFortLevelSaveComponent* This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get()))
-                {
-                    FinishPlotLoad(This, false, L"no_sidecar");
-                }
-            }));
-        }
-        return &static_cast<FMulticastScriptDelegate&>(OnFinishedLoadingCloudFiles);
-    }
+        FWeakObjectPtr Component;
+        UFortLevelSaveComponent::FPlotLoad PlotLoad;
+        FString User;
+        FString FileName;
+        int32_t Id = 0;
+    };
 
-    const FWeakObjectPtr WeakThis(this);
-    const FWeakObjectPtr WeakPlot(reinterpret_cast<UObject*>(static_cast<UFortCreativeRealEstatePlotItem*>(LoadedPlot)));
+    // A checkin sent while an upload of the same file had no answer (SendLastSave).
+    struct FSaveOverUpload
+    {
+        FWeakObjectPtr Component;
+        FString FileName;
+    };
+}
+
+static TArray<FLoadWaitingForSave> LoadsWaitingForSave;
+static TArray<FSaveOverUpload> SavesOverUpload;
+
+static USidecarSys* GetSidecarFor(const UFortLevelSaveComponent* Component)
+{
+    AActor* const Volume = Component->GetOwner();
+    UWorld* const World = Volume ? Volume->GetWorld() : nullptr;
+    UFortGameInstance* const GameInstance = World && UFortGameInstance::HasSidecarSys() ? Cast<UFortGameInstance>(reinterpret_cast<UObject*>(static_cast<UGameInstance*>(World->OwningGameInstance))) : nullptr;
+    return GameInstance ? static_cast<USidecarSys*>(GameInstance->SidecarSys) : nullptr;
+}
+
+static bool IsCloudSavePending(const USidecarSys* Sidecar, const FString& FileName)
+{
+    const FSidecarFileInfo* const Info = Sidecar->FindFileInfo(FString(CreativeAppName), FileName);
+    return Info && Info->bOperationPending;
+}
+
+// Ends the load's step when its plot left the volume since the step began: another load took the volume meanwhile (its
+// steps wait behind this one) or the player left. The volume isn't touched, and the queue goes on: the step
+// ends as succeeded, because a failed one empties the queue (OnAsyncTaskFinished, 13.00 0x1C63A90: "Task completed with
+// errors stopping task queue execution."), and the island chosen last never loaded.
+static bool EndIfUnloaded(UFortLevelSaveComponent* Component, const UFortLevelSaveComponent::FPlotLoad& PlotLoad, const FString& User, const FString& FileName)
+{
+    if (IsCurrentPlotLoad(Component, PlotLoad))
+    {
+        return false;
+    }
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's island %s was unloaded while it loaded; its file isn't read"), *User, *FileName);
+    FAsyncTaskResultStorage Ended(true, L"");
+    if (Ended.IsValid())
+    {
+        const FMulticastScriptDelegate& OnLoaded = Component->OnFinishedLoadingCloudFiles;
+        OnLoaded.ProcessMulticastDelegate(&Ended.Get());
+    }
+    return true;
+}
+
+// Checks the island out and reads it. LoadFromDssAsync calls it before the queue listens to the step's delegate, so the
+// step ends only from the answer. With no answer at all it is asked again: a second checkout by the same server only renews
+// the first one's lock.
+static constexpr int32_t MaxCheckoutAttempts = 3;
+static constexpr float CheckoutRetrySeconds = 3.0f;
+
+static void CheckOutPlotFile(UFortLevelSaveComponent* Component, USidecarSys* Sidecar, const UFortLevelSaveComponent::FPlotLoad& PlotLoad, const FString& User, const FString& FileName, int32_t Attempt = 1)
+{
+    const FWeakObjectPtr WeakThis(Component);
     Sidecar->Checkout(FString(CreativeAppName), FileName, USidecarSys::GetCheckoutPid(), true,
-        [WeakThis, WeakPlot, User, File = FileName](bool bCheckedOut, uint32_t Status, const TArray<uint8_t>& Contents)
+        [WeakThis, PlotLoad, User, File = FileName, Attempt](bool bCheckedOut, uint32_t Status, const TArray<uint8_t>& Contents)
     {
         UFortLevelSaveComponent* This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get());
-        if (!This)
+        if (!This || EndIfUnloaded(This, PlotLoad, User, File))
         {
             return;
         }
-        UObject* Plot = WeakPlot.Get();
-        if (!Plot || reinterpret_cast<UObject*>(static_cast<UFortCreativeRealEstatePlotItem*>(This->LoadedPlot)) != Plot)
+        UWorld* const World = This->GetOwner() ? This->GetOwner()->GetWorld() : nullptr;
+        if (Status == 0 && Attempt < MaxCheckoutAttempts && World)
         {
-            // Another island took the volume meanwhile (its steps wait behind this one) or the player left: the step
-            // ends without touching the volume, and the queue goes on.
-            UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's island %s was unloaded while it loaded; its file isn't read"), *User, *File);
-            FAsyncTaskResultStorage Ended(false, L"plot_unloaded");
-            if (Ended.IsValid())
+            UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: %s's island %s: no answer to its checkout (%d of %d), asked again in %.0f s"), *User, *File, Attempt, MaxCheckoutAttempts, CheckoutRetrySeconds);
+            FTimerHandle Handle;
+            World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakThis, PlotLoad, User, File, Attempt]()
             {
-                const FMulticastScriptDelegate& OnLoaded = This->OnFinishedLoadingCloudFiles;
-                OnLoaded.ProcessMulticastDelegate(&Ended.Get());
-            }
+                UFortLevelSaveComponent* const Waiting = static_cast<UFortLevelSaveComponent*>(WeakThis.Get());
+                if (!Waiting || EndIfUnloaded(Waiting, PlotLoad, User, File))
+                {
+                    return;
+                }
+                if (USidecarSys* const WaitingSidecar = GetSidecarFor(Waiting))
+                {
+                    CheckOutPlotFile(Waiting, WaitingSidecar, PlotLoad, User, File, Attempt + 1);
+                }
+                else
+                {
+                    FinishPlotLoad(Waiting, false, L"no_sidecar");
+                }
+            }), CheckoutRetrySeconds, false);
             return;
         }
         if (!bCheckedOut)
@@ -1445,6 +1611,145 @@ FMulticastScriptDelegate* UFortLevelSaveComponent::LoadFromDssAsync()
         }
         This->FinalizeDownload(Contents);
     });
+}
+
+// OnFinishedWritingCloudFiles' handler while a load waits (Core's native): the loads whose file has no save left go on.
+static DEFINE_FUNCTION(ExecHandleCloudFilesWritten)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    // The first of a file's two answers cleared bOperationPending, and the other is still to come.
+    for (int32_t Index = SavesOverUpload.Num() - 1; Index >= 0; --Index)
+    {
+        const FSaveOverUpload Save = SavesOverUpload[Index];
+        const UFortLevelSaveComponent* const Saver = static_cast<UFortLevelSaveComponent*>(Save.Component.Get());
+        USidecarSys* const Sidecar = Saver ? GetSidecarFor(Saver) : nullptr;
+        FSidecarFileInfo* const Info = Sidecar ? Sidecar->FindFileInfo(FString(CreativeAppName), Save.FileName) : nullptr;
+        if (Info && Info->bOperationPending)
+        {
+            continue;
+        }
+        if (Info && reinterpret_cast<const UObject*>(Saver) == Context)
+        {
+            Info->bOperationPending = true;
+        }
+        SavesOverUpload.RemoveAt(Index);
+    }
+    const TArray<FLoadWaitingForSave> Waiting = MoveTemp(LoadsWaitingForSave);
+    LoadsWaitingForSave.Empty();
+    for (const FLoadWaitingForSave& Load : Waiting)
+    {
+        UFortLevelSaveComponent* const Component = static_cast<UFortLevelSaveComponent*>(Load.Component.Get());
+        USidecarSys* const Sidecar = Component ? GetSidecarFor(Component) : nullptr;
+        if (Sidecar && IsCloudSavePending(Sidecar, Load.FileName))
+        {
+            LoadsWaitingForSave.Add(Load);
+        }
+        else if (Sidecar && !EndIfUnloaded(Component, Load.PlotLoad, Load.User, Load.FileName))
+        {
+            CheckOutPlotFile(Component, Sidecar, Load.PlotLoad, Load.User, Load.FileName);
+        }
+    }
+    P_NATIVE_END;
+}
+
+// Every island's OnFinishedWritingCloudFiles calls HandleCloudFilesWritten. False when the build can't.
+static bool BindCloudFilesWritten()
+{
+    static UFunction* Handler = nullptr;
+    static bool bLooked = false;
+    if (!bLooked)
+    {
+        bLooked = true;
+        UClass* const Class = UFortLevelSaveComponent::StaticClass();
+        const UFunction* const Signature = Class->FindDelegateSignature(L"OnFinishedWritingCloudFiles");
+        Handler = Signature && Finder::ResolveClassFunctionMap() ? Class->AddNativeFunction(L"HandleCloudFilesWritten", &ExecHandleCloudFilesWritten, Signature) : nullptr;
+    }
+    for (TObjectIterator<UFortLevelSaveComponent> It(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)); Handler && UFortLevelSaveComponent::HasOnFinishedWritingCloudFiles() && It; ++It)
+    {
+        FMulticastScriptDelegate& Written = It->OnFinishedWritingCloudFiles;
+        Written.AddUniqueDynamic(reinterpret_cast<UObject*>(*It), Handler->GetFName());
+    }
+    return Handler && UFortLevelSaveComponent::HasOnFinishedWritingCloudFiles();
+}
+
+// How long a load waits for a save whose end nothing broadcasts (its component is gone).
+static constexpr float CloudSaveWaitSeconds = 30.0f;
+
+// A checkout sent while the file's last save or checkin has no answer yet loses work: the DSS may take it first, so the
+// player gets the island without what the save held; and the checkin's answer (13.00 0x14B4A60, 7.00 0x2DF3320), which
+// finds the file by its name alone, clears the new checkout's bIsCheckedOut when it comes last, so every later save of the
+// island is refused. Epic's unload has its save as a step of the volume's queue (11.21 UnloadPlot 0x1855020); Core's
+// starts it at once, and the island may load again in another volume, so the load waits for the file. The answer clears
+// bOperationPending and then broadcasts OnFinishedWritingCloudFiles on the component that saved (13.00 0x2359240), which
+// isn't known here. True when the load waits.
+static bool WaitForCloudSave(UFortLevelSaveComponent* Component, USidecarSys* Sidecar, const UFortLevelSaveComponent::FPlotLoad& PlotLoad, const FString& FileName)
+{
+    UWorld* const World = Component->GetOwner()->GetWorld();
+    if (!IsCloudSavePending(Sidecar, FileName) || !World)
+    {
+        return false;
+    }
+    BindCloudFilesWritten();
+    static int32_t LastId = 0;
+    const int32_t Id = ++LastId;
+    const FString User = Component->AccountIdOfOwner.ToString();
+    LoadsWaitingForSave.Add({ FWeakObjectPtr(Component), PlotLoad, User, FileName, Id });
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's island %s waits for its last save to be answered before it loads"), *User, *FileName);
+    FTimerHandle Handle;
+    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([Id]()
+    {
+        const int32_t Index = LoadsWaitingForSave.IndexOfByPredicate([Id](const FLoadWaitingForSave& Load) { return Load.Id == Id; });
+        if (Index < 0)
+        {
+            return;
+        }
+        const FLoadWaitingForSave Load = LoadsWaitingForSave[Index];
+        LoadsWaitingForSave.RemoveAt(Index);
+        SavesOverUpload.RemoveAll([&Load](const FSaveOverUpload& Save) { return Save.FileName.Equals(Load.FileName, ESearchCase::IgnoreCase); });
+        UFortLevelSaveComponent* const Waiting = static_cast<UFortLevelSaveComponent*>(Load.Component.Get());
+        if (USidecarSys* const WaitingSidecar = Waiting ? GetSidecarFor(Waiting) : nullptr)
+        {
+            UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: the last save of %s has had no answer for %.0f seconds; the island loads without it"), *Load.FileName, CloudSaveWaitSeconds);
+            if (!EndIfUnloaded(Waiting, Load.PlotLoad, Load.User, Load.FileName))
+            {
+                CheckOutPlotFile(Waiting, WaitingSidecar, Load.PlotLoad, Load.User, Load.FileName);
+            }
+        }
+    }), CloudSaveWaitSeconds, false);
+    return true;
+}
+#endif
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::LoadFromDssAsync()
+{
+#if WITH_SERVER_CODE
+    const FString FileName = GetCloudSaveFileName();
+    USidecarSys* Sidecar = GetSidecarFor(this);
+    if (!Sidecar)
+    {
+        // The step ends on the next tick, once the queue waits for it.
+        UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: Unable to get sidecar when loading cloud save %s for user %s"), *FileName, *AccountIdOfOwner.ToString());
+        AActor* Volume = GetOwner();
+        if (UWorld* World = Volume ? Volume->GetWorld() : nullptr)
+        {
+            const FWeakObjectPtr WeakThis(this);
+            World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis]()
+            {
+                if (UFortLevelSaveComponent* This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get()))
+                {
+                    FinishPlotLoad(This, false, L"no_sidecar");
+                }
+            }));
+        }
+        return &static_cast<FMulticastScriptDelegate&>(OnFinishedLoadingCloudFiles);
+    }
+
+    const FPlotLoad PlotLoad = CurrentPlotLoad(this);
+    if (!WaitForCloudSave(this, Sidecar, PlotLoad, FileName))
+    {
+        CheckOutPlotFile(this, Sidecar, PlotLoad, AccountIdOfOwner.ToString(), FileName);
+    }
     return &static_cast<FMulticastScriptDelegate&>(OnFinishedLoadingCloudFiles);
 #else
     return nullptr;
@@ -1579,16 +1884,11 @@ void UFortLevelSaveComponent::FinalizeDownload(const TArray<uint8_t>& Contents)
     Record->NotifyFinishedRead(true);
     if (AppliesSaveAsQueueStep())
     {
-        LogIslandApply(this, L"is read, its record goes to the world as the load's next step");
-        LogIslandApplyLater(this);
     }
     else if (!AppliesSaveAfterLoad())
     {
-        LogIslandApply(this, L"is read, its record goes to the world");
         ApplySaveToWorld();
         PrioritizePlayersRecord();
-        LogIslandApply(this, L"was handed to the volume manager");
-        LogIslandApplyLater(this);
     }
     FinishPlotLoad(this, true, L"");
 #endif
@@ -1599,6 +1899,26 @@ void UFortLevelSaveComponent::LoadFromDefault(uint32_t Status)
 #if WITH_SERVER_CODE
     // A new island: the record of its playset (the game's own reset of the record, which the reset's step of the same name
     // calls: the volume's playset's record, else a new one, valid), applied as the reset applies it.
+    // A playset the build's cook left without a record gets it first, its levels loaded in the background. The queue waits for
+    // this step's end meanwhile, and the player may be gone by then.
+    if (static_cast<UFortCreativeRealEstatePlotItem*>(LoadedPlot))
+    {
+        const FWeakObjectPtr WeakThis(this);
+        const FPlotLoad PlotLoad = CurrentPlotLoad(this);
+        const FString User = AccountIdOfOwner.ToString();
+        const FString File = GetCloudSaveFileName();
+        if (WaitForPlaysetRecord(this, [WeakThis, PlotLoad, User, File, Status]()
+        {
+            UFortLevelSaveComponent* const This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get());
+            if (This && !EndIfUnloaded(This, PlotLoad, User, File))
+            {
+                This->LoadFromDefault(Status);
+            }
+        }))
+        {
+            return;
+        }
+    }
     UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: No cloud save found. Loading default record for user %s cloudsave=%s - %u."), *AccountIdOfOwner.ToString(),
         *GetCloudSaveFileName(), Status);
     ResetLevelRecord();
@@ -1613,8 +1933,6 @@ void UFortLevelSaveComponent::LoadFromDefault(uint32_t Status)
         {
             Record->NotifyFinishedRead(true);
         }
-        LogIslandApply(this, L"is new, its playset's record goes to the world as the load's next step");
-        LogIslandApplyLater(this);
         FinishPlotLoad(this, true, L"");
         return;
     }
@@ -1624,11 +1942,8 @@ void UFortLevelSaveComponent::LoadFromDefault(uint32_t Status)
     // the volume kept the last island's time of day override). Back to the defaults before the record is applied, by
     // the list's own writer.
     ResetIslandSettings(this);
-    LogIslandApply(this, L"is new, its playset's record goes to the world");
     ApplySaveToWorld();
     PrioritizePlayersRecord();
-    LogIslandApply(this, L"was handed to the volume manager");
-    LogIslandApplyLater(this);
     FinishPlotLoad(this, true, L"");
 #endif
 }
@@ -1670,9 +1985,7 @@ static void BindRecordSpawned(UFortLevelSaveComponent* Component)
     }
     if (!RecordSpawnedHandler)
     {
-        const UProperty* Spawning = RecordClass->FindPropertyByName(FName(L"FinishSpawningDelegate", FNAME_Find));
-        const UFunction* Signature = Spawning && Spawning->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-            ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Spawning)->SignatureFunction) : nullptr;
+        const UFunction* Signature = RecordClass->FindDelegateSignature(L"FinishSpawningDelegate");
         RecordSpawnedHandler = Signature && Finder::ResolveClassFunctionMap()
             ? UFortLevelSaveComponent::StaticClass()->AddNativeFunction(L"HandleRecordSpawned", &ExecHandleRecordSpawned, Signature) : nullptr;
         if (!RecordSpawnedHandler)
@@ -1714,6 +2027,14 @@ void UFortLevelSaveComponent::HandleRecordSpawned()
 #endif
 }
 
+FMulticastScriptDelegate* UFortLevelSaveComponent::RestoreSettingsMachineAsync()
+{
+    // The game's reset (13.00 0x2094500) clears the volume with its machine and makes the record itself, so nothing was
+    // bound to that record's FinishSpawningDelegate. Its spawn is over by this step.
+    HandleRecordSpawned();
+    return nullptr;
+}
+
 // Core's (#910). The island menu's GAME and UI tabs (EUFortMatchmakingKnobsDataSource GameMode and UISettings) both read
 // the island's settings machine: UFortMatchmakingKnobsModal::SetListDataSource (11.01 0x3CE7F70) sends both to
 // SetInScrimmage (0x3CE7230), which takes UFortMinigameVolumeComponent::CurrentMinigameSettingsMachine's options. An island
@@ -1723,6 +2044,31 @@ void UFortLevelSaveComponent::HandleRecordSpawned()
 // empty one (11.10 0x18C5020: no playset record, ConstructNewLevelRecord), and every save since has no machine either; the
 // saves of 8.50+ islands that 8.20 to 8.40 wrote (#661) lack it the same way. Such an island gets a machine with the default
 // settings, which its record takes, so its next save has it. Epic's server had every record and no place for this.
+static bool IsMachineRecorded(const ULevelSaveRecord* Record, const AFortMinigameSettingsBuilding* Machine)
+{
+    // 12.00+: the record's key for the machine, which AddActorToSave (13.00 0x24B9070) gives it as the record takes it.
+    if (AFortMinigameSettingsBuilding::HasSavedActorGuid())
+    {
+        return static_cast<const FGuid&>(Machine->SavedActorGuid).IsValid();
+    }
+    // Before it the key is the actor's name. A record of another layout can't be read: taken as recorded, since a second
+    // record gives the island two machines, while a missing one is made up for on its next load.
+    static const UScriptStruct* const InstanceStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.ActorInstanceRecord");
+    if (!InstanceStruct || InstanceStruct->GetStructureSize() != sizeof(FActorInstanceRecord))
+    {
+        return true;
+    }
+    const FName MachineName = Machine->GetFName();
+    for (const TPair<FName, FActorInstanceRecord>& Pair : reinterpret_cast<const TMap<FName, FActorInstanceRecord>&>(Record->VolumeInfoActorRecords))
+    {
+        if (Pair.Key == MachineName)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void UFortLevelSaveComponent::RestoreSettingsMachine()
 {
 #if WITH_SERVER_CODE
@@ -1751,13 +2097,34 @@ void UFortLevelSaveComponent::RestoreSettingsMachine()
             static_cast<UFortActorOptionsComponent*>(Component)->PostFinishSpawning_Implementation();
         }
     }
-    // The volume manager registers the actors that enter the volume; this one by hand where it didn't.
-    if (VolumeInfo.Num() <= RecordsBefore)
+    // The volume manager registers an actor that is in the volume, on the tick after its spawn (13.00 0x2067E00, 0x2067D40);
+    // by hand as well, the record has it twice and the island's next load two machines. By hand where it is in no volume
+    // or another one, and where the manager still hasn't registered it a second later.
+    AFortVolumeManager* const Manager = AFortVolumeManager::Get(Volume);
+    const bool bManagerRegisters = Manager && Manager->GetVolumeForActor(Machine) == Volume;
+    if (VolumeInfo.Num() <= RecordsBefore && !bManagerRegisters)
     {
         RegisterNewActor(Machine);
     }
-    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: the island %s in %s was saved without its settings machine (%d in its record), so it gets one with the default settings: %s (%d in its record now, ")
-        TEXT("so its next save keeps it)"), *Island, *Volume->GetName(), RecordsBefore, *Machine->GetName(), VolumeInfo.Num());
+    else if (VolumeInfo.Num() <= RecordsBefore)
+    {
+        const FWeakObjectPtr WeakThis(this);
+        const FWeakObjectPtr WeakRecord(Record);
+        const FWeakObjectPtr WeakMachine(Machine);
+        FTimerHandle Handle;
+        Volume->GetWorld()->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakThis, WeakRecord, WeakMachine]()
+        {
+            UFortLevelSaveComponent* const This = static_cast<UFortLevelSaveComponent*>(WeakThis.Get());
+            ULevelSaveRecord* const MachineRecord = static_cast<ULevelSaveRecord*>(WeakRecord.Get());
+            AFortMinigameSettingsBuilding* const NewMachine = static_cast<AFortMinigameSettingsBuilding*>(WeakMachine.Get());
+            if (This && MachineRecord && NewMachine && static_cast<ULevelSaveRecord*>(This->LevelRecord) == MachineRecord && !IsMachineRecorded(MachineRecord, NewMachine))
+            {
+                This->RegisterNewActor(NewMachine);
+            }
+        }), 1.0f, false);
+    }
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: the island %s in %s was saved without its settings machine (%d in its record), so it gets one with the default settings: %s (%d in its record now%s, ")
+        TEXT("so its next save keeps it)"), *Island, *Volume->GetName(), RecordsBefore, *Machine->GetName(), VolumeInfo.Num(), bManagerRegisters ? TEXT(", the volume manager registers it") : TEXT(""));
 #endif
 }
 
@@ -1776,10 +2143,54 @@ void UFortLevelSaveComponent::OnPlotLoadComplete(const FAsyncTaskResult& Result)
     }
 }
 
+FMulticastScriptDelegate* UFortLevelSaveComponent::LoadPlotFileAsync(FPlotLoad Load)
+{
+#if WITH_SERVER_CODE
+    return IsCurrentPlotLoad(this, Load) ? LoadFromDssAsync() : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+FMulticastScriptDelegate* UFortLevelSaveComponent::ApplyPlotSaveAsync(FPlotLoad Load)
+{
+#if WITH_SERVER_CODE
+    return IsCurrentPlotLoad(this, Load) ? ApplySaveToWorldAsync(false) : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+void UFortLevelSaveComponent::OnUserPlotLoadComplete(const FAsyncTaskResult& Result, FPlotLoad Load)
+{
+#if WITH_SERVER_CODE
+    if (IsCurrentPlotLoad(this, Load))
+    {
+        OnPlotLoadComplete(Result);
+    }
+#endif
+}
+
+// True while the volume's playset has no record yet: OnReady runs once its levels are in, and asks again.
+static bool WaitForPlaysetRecord(UFortLevelSaveComponent* Component, TFunction<void()> OnReady)
+{
+    AFortVolume* const Volume = AFortVolume::HasCurrentPlayset() ? Component->GetVolume() : nullptr;
+    UFortPlaysetItemDefinition* const Playset = Volume ? static_cast<UFortPlaysetItemDefinition*>(Volume->CurrentPlayset) : nullptr;
+    return Playset && Playset->RebuildLevelSaveRecordAsync(reinterpret_cast<UObject*>(Volume), MoveTemp(OnReady));
+}
+
 void UFortLevelSaveComponent::ResetLevelRecord()
 {
     if (Natives::UFortLevelSaveComponent_ResetLevelRecord)
     {
+        // The game's reset (13.00 0x24DAEF0) asks the volume's playset whether it has a record, so a missing one is made
+        // first. The hub's and the featured islands' own load asks before Core has a say and leaves the record empty; its
+        // fallback (LoadRestrictedPlotFromDefault) comes here.
+        AFortVolume* const Volume = AFortVolume::HasCurrentPlayset() ? GetVolume() : nullptr;
+        if (UFortPlaysetItemDefinition* const Playset = Volume ? static_cast<UFortPlaysetItemDefinition*>(Volume->CurrentPlayset) : nullptr)
+        {
+            Playset->RebuildLevelSaveRecord();
+        }
         Natives::UFortLevelSaveComponent_ResetLevelRecord(this);
     }
 }
@@ -1788,7 +2199,8 @@ void UFortLevelSaveComponent::ResetLevelRecord()
 static UFunction* RestrictedPlotLoadedHandler = nullptr;
 // The featured island spaces with no restricted load to wait for whose fallback is already queued: the playlist's
 // levels each tell when they are shown.
-static TSet<const UFortLevelSaveComponent*> FeaturedFallbacksQueued;
+// Not by address: a server loads its map again for its next match, whose components can take the last ones' places.
+static TSet<FObjectKey> FeaturedFallbacksQueued;
 
 static DEFINE_FUNCTION(ExecHandleRestrictedPlotLoaded)
 {
@@ -1883,9 +2295,7 @@ void UFortLevelSaveComponent::BindRestrictedPlotDefaults(UObject* WorldContextOb
         {
             if (!RestrictedPlotLoadedHandler)
             {
-                const UProperty* Reading = Class->FindPropertyByName(FName(L"OnFinishedReadingCloudFiles", FNAME_Find));
-                const UFunction* Signature = Reading && Reading->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-                    ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Reading)->SignatureFunction) : nullptr;
+                const UFunction* Signature = Class->FindDelegateSignature(L"OnFinishedReadingCloudFiles");
                 RestrictedPlotLoadedHandler = Signature && Finder::ResolveClassFunctionMap()
                     ? Class->AddNativeFunction(L"HandleRestrictedPlotLoaded", &ExecHandleRestrictedPlotLoaded, Signature) : nullptr;
                 if (!RestrictedPlotLoadedHandler)
@@ -1913,11 +2323,11 @@ void UFortLevelSaveComponent::BindRestrictedPlotDefaults(UObject* WorldContextOb
             continue;
         }
         // FortVolumeActor21-22: a code only, so their BeginPlay queued nothing.
-        if (FeaturedFallbacksQueued.Contains(Component))
+        if (FeaturedFallbacksQueued.Contains(FObjectKey(Component)))
         {
             continue;
         }
-        FeaturedFallbacksQueued.Add(Component);
+        FeaturedFallbacksQueued.Add(FObjectKey(Component));
         const FWeakObjectPtr WeakComponent(Component);
         World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakComponent]()
         {
@@ -1935,8 +2345,10 @@ void UFortLevelSaveComponent::HandleRestrictedPlotLoaded(bool bSucceeded, const 
 #if WITH_SERVER_CODE
     // The restricted load's title file step: OnPlotLoadComplete runs twice on its failure (CloudLoadFinished's call, then
     // the queue's completion, after which the queue empties itself), so the handler unbinds and the load starts on the
-    // next tick, with the queue idle.
-    if (bSucceeded || !ErrorCode.Equals(TEXT("enumerate_title_file_not_found")) || !RestrictedPlotLoadedHandler)
+    // next tick, with the queue idle. The step (15.00 0x26DC4A0, its answer 0x26EC5F0) has three codes, none with a file:
+    // enumerate_title_file_not_found, _failed (the title file interface is one for all the level's components, and its
+    // answer to another one's request can be a failure) and _start_failed.
+    if (bSucceeded || !ErrorCode.StartsWith(TEXT("enumerate_title_file_")) || !RestrictedPlotLoadedHandler)
     {
         return;
     }
@@ -2010,6 +2422,20 @@ static void LoadRestrictedPlotFromDefault(UFortLevelSaveComponent* Component)
     {
         return;
     }
+    // An island put into the space meanwhile keeps it.
+    const FWeakObjectPtr WeakComponent(Component);
+    const FWeakObjectPtr WeakPlot(reinterpret_cast<UObject*>(static_cast<UFortCreativeRealEstatePlotItem*>(Component->LoadedPlot)));
+    if (WaitForPlaysetRecord(Component, [WeakComponent, WeakPlot]()
+    {
+        UFortLevelSaveComponent* const This = static_cast<UFortLevelSaveComponent*>(WeakComponent.Get());
+        if (This && reinterpret_cast<UObject*>(static_cast<UFortCreativeRealEstatePlotItem*>(This->LoadedPlot)) == WeakPlot.Get())
+        {
+            LoadRestrictedPlotFromDefault(This);
+        }
+    }))
+    {
+        return;
+    }
     const FString VolumeName = reinterpret_cast<AActor*>(Volume)->GetName();
     Component->ResetLevelRecord();
     ULevelSaveRecord* const Record = Component->LevelRecord;
@@ -2019,9 +2445,6 @@ static void LoadRestrictedPlotFromDefault(UFortLevelSaveComponent* Component)
         return;
     }
     Record->NotifyFinishedRead(true);
-    LogIslandApply(Component, Component->bCuratedHub ? L"is the curated hub with no featured hub, its playset's record goes to the world"
-        : L"is a featured island space with no featured island, its playset's record goes to the world");
-    LogIslandApplyLater(Component);
     Queue->Add(Component, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(Component, &ULevelSaveBaseComponent::ApplySaveToWorldAsync, false));
     Queue->Start(UAsyncTaskQueue::FOnQueueComplete::CreateUObject(Component, &UFortLevelSaveComponent::OnPlotLoadComplete));
     UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s has no title file for its plot, so it loads its playset's own record (%s)"), *VolumeName, *Record->GetName());
@@ -2046,6 +2469,10 @@ static void FinishPlotLoad(UFortLevelSaveComponent* Component, bool bSucceeded, 
     // A published island isn't saved.
     if (bSucceeded && Plot)
     {
+        if (const int32_t* const Number = PlotLoadNumbers.Find(Component))
+        {
+            SucceededPlotLoads.Add(Component, *Number);
+        }
         Component->StartPeriodicSaveTimer();
         // 7.10's island menu offers Restore by the checkpoint's date (PongooDev/CoreV2#488).
         RefreshCheckpointDate(Component);
@@ -2055,6 +2482,47 @@ static void FinishPlotLoad(UFortLevelSaveComponent* Component, bool bSucceeded, 
             : L"is read, but the volume's queue has steps left, so the load isn't finished") : *(FString(L"didn't load: ") + ErrorCode));
 #endif
 }
+
+#if WITH_SERVER_CODE
+// The island's save with its checkin, and whether its request went out: the cloud save says so for a refused one too
+// (it returns bIsAutoSaving, which the refusal clears a tick later). The sidecar refuses a checkin while the file's
+// periodic upload has no answer ("DssCheckin failed: file %s/%s has an operation pending already", 13.00 0x14B3CF0): the
+// edits since that upload were lost, and the file stayed checked out. The volume is cleared right after this, so the
+// checkin can't wait for the answer; it goes out now, with bOperationPending off for the call. The upload is older: the
+// DSS takes it first, or refuses it once the file is checked in.
+static bool SendLastSave(UFortLevelSaveComponent* Component, uint32_t Operation, const FString& FileName)
+{
+    const USidecarSys* const Sidecar = GetSidecarFor(Component);
+    const bool bUploading = Sidecar && IsCloudSavePending(Sidecar, FileName);
+    if (bUploading)
+    {
+        if (!BindCloudFilesWritten())
+        {
+            UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: %s's last upload has no answer yet, so the build refuses its checkin; what was built since is lost"), *FileName);
+            return false;
+        }
+        Sidecar->FindFileInfo(FString(CreativeAppName), FileName)->bOperationPending = false;
+    }
+    const bool bCalled = Component->SaveToCloudStorage(Operation);
+    // Looked up again: the save's meta may have moved the map.
+    FSidecarFileInfo* const Info = Sidecar ? Sidecar->FindFileInfo(FString(CreativeAppName), FileName) : nullptr;
+    const bool bSent = bCalled && (!Info || Info->bOperationPending);
+    if (bCalled && !bSent)
+    {
+        UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: the build refused %s's checkin (checked out %s)"), *FileName, Info->bIsCheckedOut ? L"yes" : L"no");
+    }
+    if (bUploading && bSent)
+    {
+        SavesOverUpload.Add({ FWeakObjectPtr(Component), FileName });
+        UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's last upload has no answer yet; its checkin goes out behind it"), *FileName);
+    }
+    else if (bUploading && Info)
+    {
+        Info->bOperationPending = true;
+    }
+    return bSent;
+}
+#endif
 
 // The loaded island's last save, with its checkin (the game's own cloud save, as the component's EndPlay calls it).
 static void CheckInLoadedPlot(UFortLevelSaveComponent* Component)
@@ -2069,13 +2537,17 @@ static void CheckInLoadedPlot(UFortLevelSaveComponent* Component)
     const FString File = Component->GetCloudSaveFileName();
     Component->StopPeriodicSaveTimer();
     // The last save, with the checkin: the game's own cloud save as its EndPlay calls it (7.00 0xF41600, bCheckin true;
-    // 8.20 0x11D4F40: CheckIn alone while the volume is in a game, else SaveAndCheckIn).
+    // 8.20 0x11D4F40: CheckIn alone while the volume is in a game, else SaveAndCheckIn; from 11.21 always SaveAndCheckIn).
     AFortVolume* Volume = Component->GetVolume();
-    const uint32_t Operation = Volume && Volume->VolumeState == EVolumeState::ReadOnly ? Natives::ESaveOperation::CheckIn : Natives::ESaveOperation::SaveAndCheckIn;
-    const bool bSaved = Component->bIsLoaded && Component->SaveToCloudStorage(Operation);
+    const uint32_t Operation = Natives::UFortLevelSaveComponent_CloudSaveKnowsCheckIn && Volume && Volume->VolumeState == EVolumeState::ReadOnly ? Natives::ESaveOperation::CheckIn : Natives::ESaveOperation::SaveAndCheckIn;
+    // Only a whole island goes over its file: not one whose load failed, had no answer, or still clears and reads. The
+    // writer writes the record as it is (13.00 0x24DAFC0), so one that is read but still spawning is whole.
+    // Nor over a checkpoint that is just being copied back.
+    const bool bWhole = IsPlotRecordWhole(Component) && !IsRestoringFile(File);
+    const bool bSent = bWhole && SendLastSave(Component, Operation, File);
     UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's island %s unloads%s"), *Owner.ToString(), *File,
-        !Component->bIsLoaded ? L" before it loaded: nothing to save" : !bSaved ? L" unsaved: the cloud save or the record's writer wasn't found, or the record isn't valid"
-        : Operation == Natives::ESaveOperation::CheckIn ? L": checked in unsaved (its volume is in a game)" : L": saved and checked in");
+        !bWhole ? L" before it loaded or while it is restored: nothing to save" : !bSent ? L" unsaved (see the line above)"
+        : Operation == Natives::ESaveOperation::CheckIn ? L": its checkin is sent, unsaved (its volume is in a game)" : L": its save and checkin are sent");
 #endif
 }
 
@@ -2084,17 +2556,39 @@ bool UFortLevelSaveComponent::SaveToCloudStorage(uint32_t Operation)
 #if WITH_SERVER_CODE
     if (!Natives::UFortLevelSaveComponent_CloudSave)
     {
+        UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: %s isn't saved, its last save stays: the build's cloud save wasn't found"), *GetCloudSaveFileName());
         return false;
     }
     if (Natives::UFortLevelSaveComponent_CloudSaveTakesData)
     {
         TArray<uint8_t> Data;
-        if (!Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer || !Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer(this, Data))
+        FString Problem;
+        if (!Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer)
         {
+            Problem = L"the record's writer wasn't found";
+        }
+        else if (!Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer(this, Data))
+        {
+            Problem = L"the game has no valid record to write";
+        }
+        else if (Operation != Natives::ESaveOperation::CheckIn)
+        {
+            // The check a downloaded island has to pass: what couldn't be loaded again mustn't replace the last save. CheckIn
+            // uploads nothing (10.40 0x162C00E: a branch of its own, "Unlocking level record").
+            Problem = Data.Num() == 0 ? FString(L"the written record is empty") : DescribeLevelRecordHeaderProblem(Data, 0);
+        }
+        if (!Problem.IsEmpty())
+        {
+            UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: %s isn't saved, its last save stays: %s (%d bytes)"), *GetCloudSaveFileName(), *Problem, Data.Num());
             return false;
         }
-        reinterpret_cast<bool (*)(UObject*, TArray<uint8_t>*, uint32_t)>(Natives::UFortLevelSaveComponent_CloudSave)(this, &Data, Operation);
-        return true;
+        // It returns bIsSaving: false when it refused or couldn't start.
+        const bool bStarted = reinterpret_cast<bool (*)(UObject*, TArray<uint8_t>*, uint32_t)>(Natives::UFortLevelSaveComponent_CloudSave)(this, &Data, Operation);
+        if (!bStarted)
+        {
+            UE_LOG(LogFortLevelSaveComponent, Error, TEXT("Creative: %s isn't saved, its last save stays: the game's cloud save didn't start (%d bytes, operation %u)"), *GetCloudSaveFileName(), Data.Num(), Operation);
+        }
+        return bStarted;
     }
     if (Natives::UFortLevelSaveComponent_CloudSaveTakesOperation)
     {
@@ -2127,7 +2621,7 @@ void UFortLevelSaveComponent::ReloadPlot()
     // The island as last saved: the same plot loaded again (the volume cleared, the file read again). The owner stays in
     // AccountIdOfOwner, which the load copies onto itself.
     const FUniqueNetIdRepl& Owner = AccountIdOfOwner;
-    LoadPlotForUser(Owner, Plot);
+    LoadPlotForUser(Owner, Plot, true);
 #endif
 }
 
@@ -2136,21 +2630,41 @@ void UFortLevelSaveComponent::UnloadPlotForUser()
 #if WITH_SERVER_CODE
     UFortCreativeRealEstatePlotItem* Plot = LoadedPlot;
     AFortVolume* Volume = GetVolume();
-    if (!Plot || !Volume)
+    if (!Volume)
     {
         return;
     }
-    CheckInLoadedPlot(this);
-    // The volume back to its template for the next player: the game's own reset, on the volume's queue.
-    if (AFortVolumeManager* Manager = AFortVolumeManager::Get(Volume))
+    if (Plot)
     {
-        Manager->ResetVolumeAndLevelRecord(Volume);
+        CheckInLoadedPlot(this);
+        // The volume back to its template for the next player: the game's own reset, on the volume's queue.
+        if (AFortVolumeManager* Manager = AFortVolumeManager::Get(Volume))
+        {
+            Manager->ResetVolumeAndLevelRecord(Volume);
+        }
+        LoadedPlot = nullptr;
+        LoadedPlotInstanceId = FString();
+        UpdateLoadedLinkDataFromPlot();
+        bIsLoaded = false;
+        reinterpret_cast<AActor*>(Volume)->ForceNetUpdate();
     }
-    LoadedPlot = nullptr;
-    LoadedPlotInstanceId = FString();
-    UpdateLoadedLinkDataFromPlot();
-    bIsLoaded = false;
-    reinterpret_cast<AActor*>(Volume)->ForceNetUpdate();
+    else
+    {
+        // The island of a code the player entered may still be loading. Its steps stop here (IsCurrentPlotLoad): the link's
+        // answer would mark the rift, nobody's by then, as a published one, which no player is given any more.
+        StartPlotLoad(this, false);
+        UndoUserIslandLoading(this);
+    }
+    // The unload's end, as the game's own has it: UnloadPlot (11.21 CL-10481509 0x1855020, intact; its one caller left
+    // is OnDestroyCreativePlotComplete) queues the save, the volume's and the record's clear and the playset's unload,
+    // with or without a plot, and its completion (0x184B240) broadcasts OnPlotUnloaded with the queue's result. From
+    // 7.40 that is the only thing that clears the rift's owner (AFortAthenaCreativePortal::OnUnloadPlotComplete,
+    // 0x1347C50), and Core's unload never broadcast it, so a rift a player gave back stayed theirs. The game's completion
+    // also clears AccountIdOfOwner; Core leaves it, the save started above still runs.
+    if (HasOnPlotUnloaded())
+    {
+        BroadcastResult(OnPlotUnloaded, true, FString());
+    }
 #endif
 }
 
@@ -2161,6 +2675,1055 @@ void UFortPlaysetItemDefinition::LoadPlaysetProps() const
     {
         SoftElementAt(Props, Index).LoadSynchronous();
     }
+}
+
+// 13.00 (CL-13649278) and 13.20 (CL-13777676) have no server assets pak, and the client's cook strips every playset's
+// record: LevelSaveRecord, PlaysetPropLevelSaveRecordCollection and the props' ActorSaveRecord are null, so prefabs and
+// galleries spawned empty. This stands in for Epic's cooked record. It isn't Epic's way (the editor saved the record
+// into the playset): the level the prefab was made from is still in the paks (PID_019_PG_Farmstead_S_Shack_a:
+// PG_Farmstead_S_Shack_a.umap; the hub's: Hub_S11_01_Meshing.umap), so its actors go through the build's own
+// ULevelSaveRecord::AddActorToSave. 12.61's records have the same places as those levels (157 of 201 compared are
+// identical).
+// The game asks the playset for a record as the volume gets its level save component (AFortVolumeManager 13.00 0x20884A0)
+// and as an island's record is reset (0x24DAEF0), both intact, so the record is made earlier, by what Core restores: as
+// the prefab's item is equipped (AFortPlayerController::ServerExecuteInventoryItem), as the phone takes it
+// (AFortCreativeMoveTool::ServerAddItemToMoveTool), and in UFortLevelSaveComponent::ResetLevelRecord.
+
+// A playset's or level's name to compare: "PID_019_PG_X" and "PG_X" are "pg_x".
+static FString PlaysetLevelKey(const FString& Name)
+{
+    FString Key = Name.ToLower();
+    if (Key.Left(4) == L"pid_")
+    {
+        Key = Key.Mid(4);
+        int32_t Digits = 0;
+        while (Digits < Key.Len() && FChar::IsDigit(Key[Digits]))
+        {
+            ++Digits;
+        }
+        if (Digits > 0 && Digits < Key.Len() && Key[Digits] == L'_')
+        {
+            Key = Key.Mid(Digits + 1);
+        }
+    }
+    return Key;
+}
+
+// How many letters differ (Levenshtein): some playsets spell their level differently (LuckyLanding_M_Commerical_a).
+static int32_t NameDistance(const FString& A, const FString& B)
+{
+    TArray<int32_t> Row;
+    for (int32_t Column = 0; Column <= B.Len(); ++Column)
+    {
+        Row.Add(Column);
+    }
+    for (int32_t Line = 1; Line <= A.Len(); ++Line)
+    {
+        int32_t Diagonal = Row[0];
+        Row[0] = Line;
+        for (int32_t Column = 1; Column <= B.Len(); ++Column)
+        {
+            const int32_t Above = Row[Column];
+            Row[Column] = FMath::Min(FMath::Min(Above, Row[Column - 1]) + 1, Diagonal + (A[Line - 1] != B[Column - 1] ? 1 : 0));
+            Diagonal = Above;
+        }
+    }
+    return Row[B.Len()];
+}
+
+// How many of Words' words (split at '_') Name has, each counted once.
+static int32_t NumSharedWords(const FString& Words, const FString& Name)
+{
+    const FString Whole = FString(L"_") + Name + L"_";
+    TArray<FString> Counted;
+    int32_t Begin = 0;
+    for (int32_t Index = 0; Index <= Words.Len(); ++Index)
+    {
+        if (Index < Words.Len() && Words[Index] != L'_')
+        {
+            continue;
+        }
+        const FString Word = FString(L"_") + Words.Mid(Begin, Index - Begin) + L"_";
+        Begin = Index + 1;
+        if (Word.Len() > 2 && !Counted.Contains(Word) && Whole.Contains(Word))
+        {
+            Counted.Add(Word);
+        }
+    }
+    return Counted.Num();
+}
+
+struct FPlaysetLevel
+{
+    FString Key;
+    FString ObjectPath;
+    // Its name's distinctive words, for a prefab ([0]) and for an island ([1]).
+    TArray<FString> Words[2];
+};
+
+// The words many levels have in their name ("props", "gallery"), found as the levels are listed.
+static TSet<FName> CommonLevelWords;
+
+// The words that tell a level from the others: no size letters or variants, none that many levels have; for an island neither
+// its size nor what every island is called.
+static TArray<FString> DistinctiveWords(const FString& Key, bool bIsland)
+{
+    TArray<FString> Words;
+    int32_t Begin = 0;
+    for (int32_t Index = 0; Index <= Key.Len(); ++Index)
+    {
+        if (Index < Key.Len() && Key[Index] != L'_')
+        {
+            continue;
+        }
+        const FString Word = Key.Mid(Begin, Index - Begin);
+        Begin = Index + 1;
+        if (Word.Len() > 2 && !CommonLevelWords.Contains(FName(*Word)) && !(bIsland && (FChar::IsDigit(Word[0]) || Word == L"island" || Word == L"playset" || Word == L"composed")))
+        {
+            Words.Add(Word);
+        }
+    }
+    return Words;
+}
+
+// Whether two names have a distinctive word in common, or four letters in a row of them (WVillage and Winter_Village,
+// JungleTemple and Jungle_Temple, Factories and Factory).
+static bool SharesDistinctiveName(const TArray<FString>& A, const TArray<FString>& B)
+{
+    FString WholeA;
+    FString WholeB;
+    for (const FString& Word : A)
+    {
+        if (B.Contains(Word))
+        {
+            return true;
+        }
+        WholeA += Word;
+    }
+    for (const FString& Word : B)
+    {
+        WholeB += Word;
+    }
+    constexpr int32_t NumLetters = 4;
+    for (int32_t Index = 0; Index + NumLetters <= WholeA.Len(); ++Index)
+    {
+        if (WholeB.Contains(WholeA.Mid(Index, NumLetters)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The folders Epic made playsets in. Fixed: nothing left in a playset names its level. Devices: CP_Device_Radio alone is
+// beside its Blueprint.
+static const wchar_t* const PlaysetLevelFolders[] = { L"/Game/Playgrounds/Maps", L"/Game/Creative/Maps", L"/Game/Creative/Devices" };
+
+static void AddPlaysetLevel(TArray<FPlaysetLevel>& Levels, const FString& Name, const FString& ObjectPath)
+{
+    FPlaysetLevel& Level = Levels[Levels.Emplace()];
+    Level.Key = PlaysetLevelKey(Name);
+    Level.ObjectPath = ObjectPath;
+}
+
+// Where the paks' indexes can't be listed: the asset registry, which only knows what was scanned in a cooked game. The scan
+// opens every package in the folders, 7 to over 30 s of the game thread on 13.30, so the hang detector (30 s) waits for it.
+static void ScanPlaysetLevels(TArray<FPlaysetLevel>& Levels)
+{
+    UClass* const HelpersClass = FindObject<UClass>(nullptr, L"/Script/AssetRegistry.AssetRegistryHelpers");
+    Reflection::FParams RegistryParams(HelpersClass ? HelpersClass->FindFunctionByName(FName(L"GetAssetRegistry", FNAME_Find)) : nullptr, true);
+    UObject* const Registry = HelpersClass && RegistryParams.Call(HelpersClass->GetDefaultObject()) ? RegistryParams.Take<FScriptInterface>(L"ReturnValue").GetObject() : nullptr;
+    UFunction* const ScanPathsSynchronous = Registry ? FindObject<UFunction>(nullptr, L"/Script/AssetRegistry.AssetRegistry:ScanPathsSynchronous") : nullptr;
+    UFunction* const GetAssetsByPath = Registry ? FindObject<UFunction>(nullptr, L"/Script/AssetRegistry.AssetRegistry:GetAssetsByPath") : nullptr;
+    if (!ScanPathsSynchronous || !GetAssetsByPath)
+    {
+        UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: no asset registry to find the prefabs' levels with, so prefabs without a record stay empty"));
+        return;
+    }
+    const FSlowHeartBeatScope SuspendHeartBeat;
+    TArray<FString> Paths;
+    for (const wchar_t* const Folder : PlaysetLevelFolders)
+    {
+        Paths.Add(FString(Folder));
+    }
+    Reflection::FParams ScanParams(ScanPathsSynchronous, true);
+    ScanParams.Set(L"InPaths", Paths);
+    ScanParams.Call(Registry);
+    for (const wchar_t* const Folder : PlaysetLevelFolders)
+    {
+        Reflection::FParams Params(GetAssetsByPath, true);
+        Params.Set(L"PackagePath", FName(Folder));
+        Params.Set(L"bRecursive", true);
+        Params.Set(L"bIncludeOnlyOnDiskAssets", true);
+        const TArray<FAssetData>* const Assets = Params.Call(Registry) ? static_cast<const TArray<FAssetData>*>(Params.GetAddress(L"OutAssetData")) : nullptr;
+        for (int32_t Index = 0; Assets && Index < Assets->Num(); ++Index)
+        {
+            const FAssetData& Asset = (*Assets)[Index];
+            if (static_cast<FName>(Asset.AssetClass) == FName(L"World"))
+            {
+                AddPlaysetLevel(Levels, static_cast<FName>(Asset.AssetName).ToString(), Asset.ObjectPath.ToString());
+            }
+        }
+    }
+}
+
+// The levels in those folders, listed once, by the paks' indexes: 762 on 13.00 and 528 on 13.30, the ones the scan finds.
+static const TArray<FPlaysetLevel>& GetPlaysetLevels()
+{
+    static TArray<FPlaysetLevel> Levels;
+    static bool bListed = false;
+    if (bListed)
+    {
+        return Levels;
+    }
+    bListed = true;
+    const double Started = FPlatformTime::Seconds();
+    FPakPlatformFile* const PakFile = Finder::ResolvePakPlatformFileMount()
+        ? reinterpret_cast<FPakPlatformFile*>(FPlatformFileManager::Get().FindPlatformFile(FPakPlatformFile::GetTypeName())) : nullptr;
+    // /Game/ is the project's content folder, as FPackageName maps it.
+    const FString ContentDir = L"../../../FortniteGame/Content/";
+    TArray<FString> Files;
+    for (const wchar_t* const Folder : PlaysetLevelFolders)
+    {
+        if (!PakFile || !PakFile->FindFilesRecursively(Files, *(ContentDir + FString(Folder).Mid(6)), L".umap"))
+        {
+            break;
+        }
+    }
+    // In one order whatever the paks', which decides between two levels as near.
+    Algo::Sort(Files, [](const FString& A, const FString& B) { return _wcsicmp(*A, *B) < 0; });
+    for (const FString& File : Files)
+    {
+        if (File.StartsWith(*ContentDir, ESearchCase::IgnoreCase))
+        {
+            const FString Package = File.Mid(ContentDir.Len(), File.Len() - ContentDir.Len() - 5);
+            const FString Name = Package.Mid(Package.Find(L"/", ESearchCase::CaseSensitive, ESearchDir::FromEnd) + 1);
+            AddPlaysetLevel(Levels, Name, L"/Game/" + Package + L"." + Name);
+        }
+    }
+    const bool bFromPaks = Levels.Num() > 0;
+    if (!bFromPaks)
+    {
+        ScanPlaysetLevels(Levels);
+    }
+    TMap<FName, int32_t> NumLevelsOfWord;
+    for (const FPlaysetLevel& Level : Levels)
+    {
+        TSet<FName> Words;
+        for (const FString& Word : DistinctiveWords(Level.Key, false))
+        {
+            Words.Add(FName(*Word));
+        }
+        for (const FName& Word : Words)
+        {
+            // In a tenth of the levels: "props" and "gallery" are in a fifth, the next one ("obstacle") in a fifteenth.
+            if (++NumLevelsOfWord.FindOrAdd(Word) * 10 >= Levels.Num())
+            {
+                CommonLevelWords.Add(Word);
+            }
+        }
+    }
+    for (FPlaysetLevel& Level : Levels)
+    {
+        Level.Words[0] = DistinctiveWords(Level.Key, false);
+        Level.Words[1] = DistinctiveWords(Level.Key, true);
+    }
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %d level(s) to make prefabs' records from, listed %s in %.0f ms of the game thread"), Levels.Num(),
+        bFromPaks ? TEXT("from the paks' indexes") : TEXT("by the asset registry's scan"), (FPlatformTime::Seconds() - Started) * 1000.0);
+    return Levels;
+}
+
+// The playsets no level fits: asked for on every throw, they aren't searched for again.
+static TSet<FName> UnmatchedPlaysets;
+
+// Whether a playset is a gallery ("CP_HeroVillain_Lair_Gallery_a", "PG_Obstacle_L_Course_A_G", "PG_RetailRow_L_Noms_GP"):
+// pieces to pick from, which needn't stand together.
+static bool IsGalleryKey(const FString& Key)
+{
+    return Key.Contains(L"gallery") || Key.Contains(L"_g_") || Key.EndsWith(L"_g") || Key.EndsWith(L"_gp");
+}
+
+// Pieces of a level that has more of them than a playset wants.
+struct FPlaysetPieces
+{
+    TArray<AActor*> Actors;
+    // The box their places take, and how far from its middle they are (the squares' sum).
+    FVector Min;
+    FVector Max;
+    float Spread = 0.0f;
+
+    // Whether each stands within a tile and a half of the next.
+    bool AreJoined() const;
+};
+
+static FVector GetPieceLocation(const AActor* Actor)
+{
+    return Actor->GetRootComponent()->RelativeLocation;
+}
+
+static void GetPlacesBox(const TArray<AActor*>& Actors, FVector& OutMin, FVector& OutMax)
+{
+    OutMin = OutMax = GetPieceLocation(Actors[0]);
+    for (const AActor* const Actor : Actors)
+    {
+        const FVector Location = GetPieceLocation(Actor);
+        OutMin = FVector(FMath::Min(OutMin.X, Location.X), FMath::Min(OutMin.Y, Location.Y), FMath::Min(OutMin.Z, Location.Z));
+        OutMax = FVector(FMath::Max(OutMax.X, Location.X), FMath::Max(OutMax.Y, Location.Y), FMath::Max(OutMax.Z, Location.Z));
+    }
+}
+
+bool FPlaysetPieces::AreJoined() const
+{
+    constexpr float MaxGap = 768.0f;
+    TArray<AActor*> Left = Actors;
+    TArray<AActor*> Reached;
+    Reached.Add(Left[0]);
+    Left.RemoveAt(0);
+    for (int32_t Index = 0; Index < Reached.Num(); ++Index)
+    {
+        for (int32_t Other = Left.Num() - 1; Other >= 0; --Other)
+        {
+            if (FVector::DistSquared(GetPieceLocation(Reached[Index]), GetPieceLocation(Left[Other])) <= MaxGap * MaxGap)
+            {
+                Reached.Add(Left[Other]);
+                Left.RemoveAt(Other);
+            }
+        }
+    }
+    return Left.Num() == 0;
+}
+
+// The tightest pieces with as many of each class as wanted: around every actor of the rarest class the nearest of each, and
+// again around the middle of those.
+static FPlaysetPieces FindTightestPieces(const ULevel* Level, const TMap<FName, int32_t>& Wanted)
+{
+    struct FClassActors
+    {
+        int32_t NumWanted = 0;
+        TArray<AActor*> Actors;
+    };
+    TArray<FClassActors> Classes;
+    TMap<FName, int32_t> IndexOfClass;
+    for (AActor* const Actor : Level->GetActors())
+    {
+        const FName ClassName = Actor ? Actor->GetClass()->GetFName() : FName();
+        const int32_t NumWanted = Actor && Actor->GetRootComponent() ? Wanted.FindRef(ClassName) : 0;
+        if (NumWanted <= 0)
+        {
+            continue;
+        }
+        const int32_t* const Known = IndexOfClass.Find(ClassName);
+        const int32_t Index = Known ? *Known : Classes.Emplace();
+        if (!Known)
+        {
+            IndexOfClass.Add(ClassName, Index);
+        }
+        Classes[Index].NumWanted = NumWanted;
+        Classes[Index].Actors.Add(Actor);
+    }
+
+    FPlaysetPieces Best;
+    int32_t Rarest = 0;
+    for (int32_t Index = 1; Index < Classes.Num(); ++Index)
+    {
+        // The fewest for each one wanted, then the fewest.
+        const int32_t This = Classes[Index].Actors.Num() * Classes[Rarest].NumWanted;
+        const int32_t Other = Classes[Rarest].Actors.Num() * Classes[Index].NumWanted;
+        if (This < Other || (This == Other && Classes[Index].Actors.Num() < Classes[Rarest].Actors.Num()))
+        {
+            Rarest = Index;
+        }
+    }
+    for (int32_t Seed = 0; Classes.Num() > 0 && Seed < Classes[Rarest].Actors.Num(); ++Seed)
+    {
+        FVector Middle = GetPieceLocation(Classes[Rarest].Actors[Seed]);
+        for (int32_t Pass = 0; Pass < 4; ++Pass)
+        {
+            FPlaysetPieces Pieces;
+            for (const FClassActors& Class : Classes)
+            {
+                TArray<AActor*> Left = Class.Actors;
+                for (int32_t Count = 0; Count < Class.NumWanted && Left.Num() > 0; ++Count)
+                {
+                    int32_t Nearest = 0;
+                    for (int32_t Index = 1; Index < Left.Num(); ++Index)
+                    {
+                        if (FVector::DistSquared(GetPieceLocation(Left[Index]), Middle) < FVector::DistSquared(GetPieceLocation(Left[Nearest]), Middle))
+                        {
+                            Nearest = Index;
+                        }
+                    }
+                    Pieces.Actors.Add(Left[Nearest]);
+                    Left.RemoveAt(Nearest);
+                }
+            }
+            GetPlacesBox(Pieces.Actors, Pieces.Min, Pieces.Max);
+            Middle = (Pieces.Min + Pieces.Max) * 0.5f;
+            for (const AActor* const Actor : Pieces.Actors)
+            {
+                Pieces.Spread += FVector::DistSquared(GetPieceLocation(Actor), Middle);
+            }
+            if (Best.Actors.Num() == 0 || Pieces.Spread < Best.Spread)
+            {
+                Best = MoveTemp(Pieces);
+            }
+        }
+    }
+    return Best;
+}
+
+// The search for the level a playset was made from: the candidates by name (the constructor), each one's contents once it is
+// loaded (AddLevel), and the record out of the best (MakeRecord).
+class FPlaysetLevelSearch
+{
+public:
+    explicit FPlaysetLevelSearch(UFortPlaysetItemDefinition* InPlayset);
+    ~FPlaysetLevelSearch();
+    FPlaysetLevelSearch(const FPlaysetLevelSearch&) = delete;
+    FPlaysetLevelSearch& operator=(const FPlaysetLevelSearch&) = delete;
+
+    bool IsDone() const { return bDone || Try >= Nearest.Num(); }
+    const FString& GetNextPath() const { return GetPlaysetLevels()[Nearest[Try]].ObjectPath; }
+    // The next candidate's world, null when it didn't load.
+    void AddLevel(UWorld* CandidateWorld);
+    bool MakeRecord();
+    void LogCost(bool bAsync) const;
+
+    UFortPlaysetItemDefinition* const Playset;
+    // The game thread's part of the search, and when it began.
+    double GameThreadSeconds = 0.0;
+    const double Started = FPlatformTime::Seconds();
+
+private:
+    TMap<FName, int32_t> Wanted;
+    int32_t NumWanted = 0;
+    bool bIsland = false;
+    // The candidates (into GetPlaysetLevels), the best first, and how far each is.
+    TArray<int32_t> Nearest;
+    TArray<int32_t> Distances;
+    int32_t Try = 0;
+    bool bDone = false;
+    // Kept from the garbage collector while the others load.
+    ULevel* Source = nullptr;
+    FString SourcePath;
+    int32_t BestFound = 0;
+    int32_t BestOthers = 0;
+    // How well the source fits: a level with just what is wanted (2), one with more of it that has the pieces standing
+    // together (1), one whose pieces can't be told apart (0), which is placed as a whole.
+    int32_t BestRank = 0;
+    bool bGallery = false;
+    // The source's pieces to take, empty for all.
+    FPlaysetPieces Pieces;
+
+    void SetSource(ULevel* Level);
+};
+
+FPlaysetLevelSearch::FPlaysetLevelSearch(UFortPlaysetItemDefinition* InPlayset) : Playset(InPlayset)
+{
+    // An island's volume streams PlaysetToSpawn, which is its ground alone (13.00 Hub_S11_01_P: the landscape and the player
+    // starts, none of the playset's 218 actors). What stands on it is the record's, made from a second level beside it
+    // (Hub_S11_01_Meshing: all 218, the 17 rift pads right under the hub's rifts). 13.20's paks lack most of those levels.
+    const FSoftObjectPtr& GroundLevel = Playset->PlaysetToSpawn;
+    const FString GroundPath = GroundLevel.ObjectID.AssetPathName != FName() ? GroundLevel.ObjectID.AssetPathName.ToString() : FString();
+    bIsland = !GroundPath.IsEmpty();
+    const FScriptMap& Counts = Playset->ActorClassCount;
+    const FScriptMapLayout Layout = FScriptMap::GetScriptLayout(sizeof(FSoftObjectPtr), alignof(FSoftObjectPtr), sizeof(int32_t), alignof(int32_t));
+    for (int32_t Index = 0; Index < Counts.GetMaxIndex(); ++Index)
+    {
+        if (Counts.IsValidIndex(Index))
+        {
+            const uint8_t* const Pair = Counts.GetData(Index, Layout);
+            const FString Path = reinterpret_cast<const FSoftObjectPtr*>(Pair)->ObjectID.AssetPathName.ToString();
+            const int32_t Count = *reinterpret_cast<const int32_t*>(Pair + Layout.ValueOffset);
+            Wanted.FindOrAdd(FName(*Path.Mid(Path.Find(L".", ESearchCase::CaseSensitive, ESearchDir::FromEnd) + 1))) += Count;
+            NumWanted += Count;
+        }
+    }
+
+    // The levels with the nearest names, the contents decide: nearly every actor there, and the fewest others. An island's
+    // level is named after the island or its ground in no fixed way (PID_Playset_105x105_Composed_Kevin's:
+    // Kevin_Floating_Island_105x105_Mesh), so there the shared words count first. An island of one actor (the settings
+    // machine: FlatGrid) can't be told from the others, so it gets none.
+    const FString Key = PlaysetLevelKey(Playset->GetName());
+    bGallery = IsGalleryKey(Key);
+    const FString GroundKey = PlaysetLevelKey(GroundPath.Mid(GroundPath.Find(L".", ESearchCase::CaseSensitive, ESearchDir::FromEnd) + 1));
+    const TArray<FString> Words = DistinctiveWords(Key, bIsland);
+    const TArray<FString> GroundWords = DistinctiveWords(GroundKey, true);
+    const FString IslandWords = Key + L"_" + GroundKey;
+    const TArray<FPlaysetLevel>& Levels = GetPlaysetLevels();
+    const int32_t NumTried = !bIsland ? 6 : NumWanted > 1 ? 4 : 0;
+    // Each one tried is a level loaded. No playset's level is further from its name on 13.00 or 13.20
+    // (Military_S_Gallery_SkyBlue_a: 12); 112 of 13.20's 237 playsets without a level have none this near.
+    constexpr int32_t MaxDistance = 12;
+    for (int32_t Index = 0; NumWanted > 0 && Index < Levels.Num(); ++Index)
+    {
+        if (bIsland && Levels[Index].ObjectPath == GroundPath)
+        {
+            continue;
+        }
+        const int32_t Distance = bIsland ? NameDistance(GroundKey, Levels[Index].Key) - 1000 * NumSharedWords(IslandWords, Levels[Index].Key)
+            : NameDistance(Key, Levels[Index].Key);
+        if (!bIsland && Distance > MaxDistance)
+        {
+            continue;
+        }
+        // A near name alone says little ("PG_Arctic_Gallery_a", "CP_Ocean_Gallery_a").
+        if ((bIsland || Distance != 0) && !SharesDistinctiveName(Words, Levels[Index].Words[bIsland]) && !(bIsland && SharesDistinctiveName(GroundWords, Levels[Index].Words[1])))
+        {
+            continue;
+        }
+        int32_t At = Nearest.Num();
+        while (At > 0 && Distances[At - 1] > Distance)
+        {
+            --At;
+        }
+        if (At < NumTried)
+        {
+            Nearest.Insert(Index, At);
+            Distances.Insert(Distance, At);
+            if (Nearest.Num() > NumTried)
+            {
+                Nearest.RemoveAt(NumTried);
+                Distances.RemoveAt(NumTried);
+            }
+        }
+    }
+    GameThreadSeconds = FPlatformTime::Seconds() - Started;
+}
+
+FPlaysetLevelSearch::~FPlaysetLevelSearch()
+{
+    SetSource(nullptr);
+}
+
+namespace
+{
+    struct FSourceLevelUse
+    {
+        int32_t Searches = 0;
+        // False for a level somebody else had rooted: it stays as it was.
+        bool bRooted = false;
+    };
+}
+
+// The searches' source levels: small playsets are found inside the same larger level, and the root flag doesn't count, so
+// the first search to end must not take it from the others.
+static TMap<ULevel*, FSourceLevelUse> SourceLevels;
+
+void FPlaysetLevelSearch::SetSource(ULevel* Level)
+{
+    if (Level)
+    {
+        FSourceLevelUse& Use = SourceLevels.FindOrAdd(Level);
+        if (++Use.Searches == 1 && !Level->IsRooted())
+        {
+            Use.bRooted = true;
+            Level->AddToRoot();
+        }
+    }
+    if (Source)
+    {
+        FSourceLevelUse& Use = SourceLevels.FindOrAdd(Source);
+        if (--Use.Searches == 0)
+        {
+            if (Use.bRooted)
+            {
+                Source->RemoveFromRoot();
+            }
+            SourceLevels.Remove(Source);
+        }
+    }
+    Source = Level;
+}
+
+void FPlaysetLevelSearch::AddLevel(UWorld* CandidateWorld)
+{
+    const FString& CandidatePath = GetNextPath();
+    const int32_t Distance = Distances[Try++];
+    ULevel* const Level = CandidateWorld ? static_cast<ULevel*>(CandidateWorld->PersistentLevel) : nullptr;
+    if (!Level)
+    {
+        return;
+    }
+    TMap<FName, int32_t> Found;
+    int32_t NumFound = 0;
+    int32_t NumOthers = 0;
+    bool bOnlyWanted = true;
+    for (AActor* const Actor : Level->GetActors())
+    {
+        if (!Actor)
+        {
+            continue;
+        }
+        const FName ClassName = Actor->GetClass()->GetFName();
+        const int32_t NumWantedOfClass = Wanted.FindRef(ClassName);
+        if (++Found.FindOrAdd(ClassName) <= NumWantedOfClass)
+        {
+            ++NumFound;
+        }
+        else
+        {
+            ++NumOthers;
+            bOnlyWanted &= NumWantedOfClass == 0;
+        }
+    }
+    // A level of the playset's own name may have changed a little since the record was saved.
+    // Another island's level may hold all of a small island's classes and much more (the Military island's, the Tropical's).
+    const bool bFits = !bIsland && Distance == 0 ? NumFound * 2 >= NumWanted
+        : NumFound * 100 >= NumWanted * 95 && (!bIsland || NumOthers <= NumFound);
+    if (bFits)
+    {
+        // A small playset may only be found inside a larger one's level (14.50: PG_Obstacle_S_2_Ramp_A's 10 pieces among the
+        // 152 of their classes in PG_Obstacle_L_Course_A).
+        FPlaysetPieces Tightest;
+        int32_t Rank = 2;
+        if (!bIsland && Distance != 0 && !bOnlyWanted)
+        {
+            Tightest = FindTightestPieces(Level, Wanted);
+            Rank = Tightest.Actors.Num() > 0 && (bGallery || Tightest.AreJoined()) ? 1 : 0;
+        }
+        const bool bNearer = Rank == 1 ? Tightest.Spread < Pieces.Spread : NumOthers < BestOthers;
+        if (!Source || Rank > BestRank || (Rank == BestRank && (NumFound > BestFound || (NumFound == BestFound && bNearer))))
+        {
+            SetSource(Level);
+            SourcePath = CandidatePath;
+            BestFound = NumFound;
+            BestOthers = NumOthers;
+            BestRank = Rank;
+            Pieces = Rank == 1 ? MoveTemp(Tightest) : FPlaysetPieces();
+        }
+    }
+    // Every actor there and none of them too often (the rest is the level's own: its settings, brush and lights): it is
+    // the one, without loading the others.
+    const bool bExact = NumFound == NumWanted && bOnlyWanted;
+    bDone = (bIsland || Distance == 0 || bExact) && Source == Level;
+}
+
+void FPlaysetLevelSearch::LogCost(bool bAsync) const
+{
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: the search for %s's level took %.1f ms of the game thread and %.0f ms in all: %d of %d near level(s) loaded %s"), *Playset->GetName(),
+        GameThreadSeconds * 1000.0, (FPlatformTime::Seconds() - Started) * 1000.0, Try, Nearest.Num(), bAsync ? TEXT("in the background") : TEXT("at once"));
+}
+
+// Whether a curated hub in the world stands on Playset (its plot's BasePlayset).
+static bool IsCuratedHubPlayset(const UFortPlaysetItemDefinition* Playset)
+{
+    UWorld* const World = GWorld;
+    UClass* const VolumeClass = AFortVolume::StaticClass();
+    if (!World || !VolumeClass || !UFortLevelSaveComponent::HasCuratedHub())
+    {
+        return false;
+    }
+    for (AActor* const Volume : UGameplayStatics::GetAllActorsOfClass(reinterpret_cast<UObject*>(World), VolumeClass))
+    {
+        const UFortLevelSaveComponent* const Component = UFortLevelSaveComponent::GetForVolume(Volume);
+        if (Component && UsesCuratedHubDefault(Component)
+            && static_cast<const TAssetPtr<UObject>&>(reinterpret_cast<UFortCreativeRealEstatePlotItemDefinition*>(static_cast<UObject*>(Component->RestrictedPlotDefinition))->BasePlayset).LoadSynchronous()
+                == reinterpret_cast<const UObject*>(Playset))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FPlaysetLevelSearch::MakeRecord()
+{
+    UWorld* const World = GWorld;
+    if (!Source || !World || (Source->OwningWorld && Source->OwningWorld != Source->GetOuter()))
+    {
+        if (!Source)
+        {
+            UnmatchedPlaysets.Add(Playset->GetFName());
+        }
+        UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: %s has no record in this build and %s, so it places nothing (%d actors, %d levels known)"), *Playset->GetName(),
+            Source ? L"its level is in use" : L"no level fits it", NumWanted, GetPlaysetLevels().Num());
+        return false;
+    }
+
+    // AddActorToSave asks CanBeSavedToCreativeVolume, which AActor::ProcessEvent drops without a world whose actors are
+    // initialized: the level gets the live world, as ULevelStreaming gives a level it has loaded, for the call only.
+    UWorld* const PreviousWorld = Source->OwningWorld;
+    Source->OwningWorld = World;
+    ULevelSaveRecord* const Record = NewObject<ULevelSaveRecord>(Playset, ULevelSaveRecord::StaticClass());
+    int32_t NumSaved = 0;
+    int32_t NumRead = 0;
+    int32_t NumMisplaced = 0;
+    FString Refused;
+    // Pieces out of a larger level are moved, by whole tiles, to the corner that level itself begins at: levels stand on the
+    // ground beside their origin. AddActorToSave adds the offset.
+    FVector Offset(0.0f, 0.0f, 0.0f);
+    if (Pieces.Actors.Num() > 0)
+    {
+        TArray<AActor*> All;
+        for (AActor* const Actor : Source->GetActors())
+        {
+            if (Actor && Actor->GetRootComponent() && Wanted.Contains(Actor->GetClass()->GetFName()))
+            {
+                All.Add(Actor);
+            }
+        }
+        FVector Min;
+        FVector Max;
+        GetPlacesBox(All, Min, Max);
+        const auto WholeTiles = [](float Distance, float Tile) { return static_cast<float>(FMath::RoundToInt(Distance / Tile)) * Tile; };
+        Offset = FVector(WholeTiles(Max.X - Pieces.Max.X, 512.0f), WholeTiles(Min.Y - Pieces.Min.Y, 512.0f), WholeTiles(Min.Z - Pieces.Min.Z, 384.0f));
+    }
+    // The settings machine's root is its Blueprint's default one, made by a construction script the loaded level never ran (15.00
+    // Hub_S11_01_Meshing: RootComponent null), and AddActorToSave takes an actor without one at the origin. The hub's rules are
+    // in it (no building, no damage to the hub). An island's stays out, and the island gets one with the default settings
+    // (RestoreSettingsMachine).
+    UClass* const MachineClass = IsCuratedHubPlayset(Playset) ? AFortMinigameSettingsBuilding::StaticClass() : nullptr;
+    for (AActor* const Actor : Source->GetActors())
+    {
+        USceneComponent* const Root = Actor ? Actor->GetRootComponent() : nullptr;
+        if (Record && Actor && !Root && MachineClass && Actor->IsA(MachineClass) && Wanted.Contains(Actor->GetClass()->GetFName()))
+        {
+            ++NumRead;
+            NumSaved += Natives::ULevelSaveRecord_AddActorToSave(Record, Actor, Offset) ? 1 : 0;
+            continue;
+        }
+        if (!Record || !Root || !Wanted.Contains(Actor->GetClass()->GetFName()) || (Pieces.Actors.Num() > 0 && !Pieces.Actors.Contains(Actor)))
+        {
+            continue;
+        }
+        ++NumRead;
+        // The record takes the root's ComponentToWorld, which a component that was only loaded hasn't worked out yet.
+        const FVector Location = Root->RelativeLocation;
+        FTransform Relative;
+        Relative.Rotation = static_cast<FRotator>(Root->RelativeRotation).Quaternion();
+        Relative.Translation = Location;
+        Relative.Scale3D = Root->RelativeScale3D;
+        const auto SetPlace = [&]
+        {
+            return Root->SetRelativeTransform(Relative) && (Root->AttachParent || (Actor->GetTransform().Translation - Location).SizeSquared() <= 1.0f);
+        };
+        // The first move of a component that never had its place worked out may start from the origin, the second can't.
+        if (!SetPlace() && !SetPlace())
+        {
+            ++NumMisplaced;
+            continue;
+        }
+        if (Natives::ULevelSaveRecord_AddActorToSave(Record, Actor, Offset))
+        {
+            ++NumSaved;
+        }
+        else if (Refused.IsEmpty())
+        {
+            Refused = L", refused first: " + Actor->GetClass()->GetName();
+        }
+    }
+    Source->OwningWorld = PreviousWorld;
+    if (NumSaved == 0 || NumMisplaced > 0)
+    {
+        UnmatchedPlaysets.Add(Playset->GetFName());
+        UE_LOG(LogFortLevelSaveComponent, Warning, TEXT("Creative: %s places nothing: of its %d actors %s has %d, %d without their place, %d saved%s"), *Playset->GetName(), NumWanted, *SourcePath, NumRead, NumMisplaced, NumSaved, *Refused);
+        return false;
+    }
+    // The build's own body (ProvideLevelSaveRecord) copies LevelSaveRecord when the playset doesn't use props.
+    Playset->LevelSaveRecord = Record;
+    Playset->bUsePlaysetProps = false;
+    // Only a soft pointer leads from the prefab's item to the playset: a garbage collection between the equip and the throw
+    // would load it again without the record.
+    Playset->AddToRoot();
+    UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s's record made from %s: %d of its %d actors (%d there%s)"), *Playset->GetName(), *SourcePath, NumSaved, NumWanted, NumRead, *Refused);
+    if (Pieces.Actors.Num() > 0)
+    {
+        const FVector Size = Pieces.Max - Pieces.Min;
+        UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s is part of that level: its tightest pieces, %.0f x %.0f x %.0f, moved by %.0f %.0f %.0f"), *Playset->GetName(), Size.X, Size.Y, Size.Z, Offset.X, Offset.Y, Offset.Z);
+    }
+    else if (BestRank == 0)
+    {
+        UE_LOG(LogFortLevelSaveComponent, Log, TEXT("Creative: %s is part of that level, but its pieces can't be told from the others, so all of them are placed"), *Playset->GetName());
+    }
+    return true;
+}
+
+bool UFortPlaysetItemDefinition::NeedsLevelSaveRecord() const
+{
+    // Only a build with the class counts can tell the right level.
+    return Natives::ULevelSaveRecord_AddActorToSave && Member_LevelSaveRecord.IsAvailable() && Member_bUsePlaysetProps.IsAvailable() && Member_ActorClassCount.IsAvailable()
+        && Member_PlaysetPropLevelSaveRecordCollection.IsAvailable() && Member_PlaysetToSpawn.IsAvailable() && ULevelSaveRecord::HasActorInstanceRecords()
+        && !LevelSaveRecord && !(bUsePlaysetProps && PlaysetPropLevelSaveRecordCollection) && !UnmatchedPlaysets.Contains(GetFName());
+}
+
+bool UFortPlaysetItemDefinition::RebuildLevelSaveRecord()
+{
+#if WITH_SERVER_CODE
+    if (!NeedsLevelSaveRecord())
+    {
+        return false;
+    }
+    FPlaysetLevelSearch Search(this);
+    while (!Search.IsDone())
+    {
+        Search.AddLevel(LoadObject<UWorld>(nullptr, *Search.GetNextPath(), nullptr, LOAD_NoWarn | LOAD_Quiet));
+    }
+    const bool bMade = Search.MakeRecord();
+    Search.GameThreadSeconds = FPlatformTime::Seconds() - Search.Started;
+    Search.LogCost(false);
+    return bMade;
+#else
+    return false;
+#endif
+}
+
+#if WITH_SERVER_CODE
+namespace
+{
+    struct FPlaysetSearchWaiter
+    {
+        TFunction<void()> OnReady;
+        TFunction<bool()> IsWanted;
+    };
+
+    struct FPendingPlaysetSearch
+    {
+        int32_t Id = 0;
+        TSharedPtr<FPlaysetLevelSearch> Search;
+        // The world whose latent actions resume the search.
+        FWeakObjectPtr World;
+        bool bRootedPlayset = false;
+        // No level of its own is loading: its record is left to make, or nobody wanted it when its last one came in.
+        bool bLevelsReady = false;
+        TArray<FPlaysetSearchWaiter> Waiters;
+
+        bool IsWanted() const
+        {
+            return Waiters.ContainsByPredicate([](const FPlaysetSearchWaiter& Waiter) { return !Waiter.IsWanted || Waiter.IsWanted(); });
+        }
+    };
+
+    struct FPendingAssetLoad
+    {
+        int32_t Id = 0;
+        FWeakObjectPtr World;
+        TFunction<void()> OnReady;
+    };
+}
+
+// Never destroyed: at the process's exit a search still running would unroot objects the engine has already purged.
+static TArray<FPendingPlaysetSearch>& PendingPlaysetSearches = *new TArray<FPendingPlaysetSearch>();
+static TArray<FPendingAssetLoad>& PendingAssetLoads = *new TArray<FPendingAssetLoad>();
+// Both lists' last Id: the latent action manager tells the actions of one target apart by it.
+static int32_t LastPendingId = 0;
+static UFunction* PlaysetLevelLoadedFunction = nullptr;
+
+static DEFINE_FUNCTION(ExecHandlePlaysetLevelLoaded);
+
+// Whether LoadAsset can answer here: Core's native on the playset, made at the first need.
+static bool CanLoadInBackground()
+{
+    static bool bLooked = false;
+    if (!bLooked)
+    {
+        bLooked = true;
+        UFunction* const Signature = UKismetSystemLibrary::HasLoadAsset() ? UObject::StaticClass()->FindFunctionByName(FName(L"ExecuteUbergraph", FNAME_Find)) : nullptr;
+        if (Signature && Signature->ParmsSize == sizeof(int32_t) && Finder::ResolveClassFunctionMap())
+        {
+            PlaysetLevelLoadedFunction = UFortPlaysetItemDefinition::StaticClass()->AddNativeFunction(L"HandlePlaysetLevelLoaded", &ExecHandlePlaysetLevelLoaded, Signature);
+        }
+    }
+    return PlaysetLevelLoadedFunction != nullptr;
+}
+
+// The playset whose waiters are being answered: it is as ready as it gets, also when its level was in use.
+static const UFortPlaysetItemDefinition* AnsweredPlayset = nullptr;
+
+static bool RequestNextLevel(const FPendingPlaysetSearch& Pending)
+{
+    UObject* const World = Pending.World.Get();
+    UObject* const Playset = reinterpret_cast<UObject*>(Pending.Search->Playset);
+    return World && UKismetSystemLibrary::LoadAsset(World, Pending.Search->GetNextPath(), FLatentActionInfo{ Pending.Id, Pending.Id, PlaysetLevelLoadedFunction->GetFName(), Playset });
+}
+
+// Asks for the levels a search still needs. False when none is loading now: they are all in, or nobody wants the record.
+static bool WaitForNextLevel(const FPendingPlaysetSearch& Pending)
+{
+    FPlaysetLevelSearch& Search = *Pending.Search;
+    while (!Search.IsDone() && Search.Playset->NeedsLevelSaveRecord() && Pending.IsWanted())
+    {
+        if (RequestNextLevel(Pending))
+        {
+            return true;
+        }
+        Search.AddLevel(LoadObject<UWorld>(nullptr, *Search.GetNextPath(), nullptr, LOAD_NoWarn | LOAD_Quiet));
+    }
+    return false;
+}
+
+// A pending search's end, taken off the list: the record made (unless a synchronous call made it meanwhile, or nobody wants
+// it any more), the waiters told. True when it took the time of a record.
+static bool FinishPlaysetSearch(int32_t Index)
+{
+    const bool bMakes = PendingPlaysetSearches[Index].Search->Playset->NeedsLevelSaveRecord() && PendingPlaysetSearches[Index].IsWanted();
+    FPendingPlaysetSearch Pending = MoveTemp(PendingPlaysetSearches[Index]);
+    PendingPlaysetSearches.RemoveAt(Index);
+    UFortPlaysetItemDefinition* const Playset = Pending.Search->Playset;
+    if (bMakes)
+    {
+        const double Began = FPlatformTime::Seconds();
+        Pending.Search->MakeRecord();
+        Pending.Search->GameThreadSeconds += FPlatformTime::Seconds() - Began;
+        Pending.Search->LogCost(true);
+    }
+    Pending.Search = nullptr;
+    const UFortPlaysetItemDefinition* const Previous = AnsweredPlayset;
+    AnsweredPlayset = Playset;
+    for (const FPlaysetSearchWaiter& Waiter : Pending.Waiters)
+    {
+        Waiter.OnReady();
+    }
+    AnsweredPlayset = Previous;
+    // A record made has rooted it for good.
+    if (Pending.bRootedPlayset && !static_cast<ULevelSaveRecord*>(Playset->LevelSaveRecord))
+    {
+        Playset->RemoveFromRoot();
+    }
+    return bMakes;
+}
+
+// The world whose next tick makes the next record.
+static FWeakObjectPtr NextRecordWorld;
+
+// One record a frame: a prop's playsets (up to 68) have their levels answered together, and a record takes about 0.02 ms
+// for each of its actors. The timer is set again only while records are left.
+static void FinishNextPlaysetSearch(UWorld* World)
+{
+    UObject* const WorldObject = reinterpret_cast<UObject*>(World);
+    NextRecordWorld = FWeakObjectPtr(WorldObject);
+    bool bMade = false;
+    int32_t Index = 0;
+    while (!bMade && (Index = PendingPlaysetSearches.IndexOfByPredicate([WorldObject](const FPendingPlaysetSearch& Pending) { return Pending.bLevelsReady && Pending.World.Get() == WorldObject; })) >= 0)
+    {
+        // One that nobody wanted as its last level came in may be wanted again by now, with levels still to try.
+        FPendingPlaysetSearch& Pending = PendingPlaysetSearches[Index];
+        Pending.bLevelsReady = !WaitForNextLevel(Pending);
+        bMade = Pending.bLevelsReady && FinishPlaysetSearch(Index);
+    }
+    if (!bMade)
+    {
+        NextRecordWorld = FWeakObjectPtr();
+        return;
+    }
+    World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakWorld = NextRecordWorld]()
+    {
+        if (UObject* const TimerWorld = WeakWorld.Get())
+        {
+            FinishNextPlaysetSearch(reinterpret_cast<UWorld*>(TimerWorld));
+        }
+    }));
+}
+
+// The latent action manager's answer to a LoadAsset (Core's native, with UObject::ExecuteUbergraph's parameter: the Linkage).
+static DEFINE_FUNCTION(ExecHandlePlaysetLevelLoaded)
+{
+    P_GET_PROPERTY(UIntProperty, Linkage);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    const int32_t AssetIndex = PendingAssetLoads.IndexOfByPredicate([Linkage](const FPendingAssetLoad& Pending) { return Pending.Id == Linkage; });
+    if (AssetIndex >= 0)
+    {
+        const TFunction<void()> OnReady = MoveTemp(PendingAssetLoads[AssetIndex].OnReady);
+        PendingAssetLoads.RemoveAt(AssetIndex);
+        OnReady();
+    }
+    const int32_t Index = PendingPlaysetSearches.IndexOfByPredicate([Linkage](const FPendingPlaysetSearch& Pending) { return Pending.Id == Linkage; });
+    if (Index >= 0)
+    {
+        FPlaysetLevelSearch& Search = *PendingPlaysetSearches[Index].Search;
+        const double Began = FPlatformTime::Seconds();
+        Search.AddLevel(FindObject<UWorld>(nullptr, *Search.GetNextPath()));
+        const bool bWaits = WaitForNextLevel(PendingPlaysetSearches[Index]);
+        Search.GameThreadSeconds += FPlatformTime::Seconds() - Began;
+        if (!bWaits)
+        {
+            PendingPlaysetSearches[Index].bLevelsReady = true;
+            UObject* const World = PendingPlaysetSearches[Index].World.Get();
+            if (World && NextRecordWorld.Get() != World)
+            {
+                FinishNextPlaysetSearch(reinterpret_cast<UWorld*>(World));
+            }
+        }
+    }
+    P_NATIVE_END;
+}
+#endif
+
+bool UFortPlaysetItemDefinition::RebuildLevelSaveRecordAsync(UObject* WorldContextObject, TFunction<void()> OnReady, TFunction<bool()> IsWanted)
+{
+#if WITH_SERVER_CODE
+    if (AnsweredPlayset == this || !NeedsLevelSaveRecord())
+    {
+        return false;
+    }
+    UWorld* const World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    if (!World || !CanLoadInBackground())
+    {
+        RebuildLevelSaveRecord();
+        return false;
+    }
+    // A search of the last match's world may never be resumed; its playset starts again.
+    PendingPlaysetSearches.RemoveAll([World](const FPendingPlaysetSearch& Pending) { return Pending.World.Get() != reinterpret_cast<UObject*>(World); });
+    if (FPendingPlaysetSearch* const Running = PendingPlaysetSearches.FindByPredicate([this](const FPendingPlaysetSearch& Pending) { return Pending.Search->Playset == this; }))
+    {
+        Running->Waiters.Add(FPlaysetSearchWaiter{ MoveTemp(OnReady), MoveTemp(IsWanted) });
+        return true;
+    }
+    FPendingPlaysetSearch Pending;
+    Pending.Id = ++LastPendingId;
+    Pending.Search = MakeShared<FPlaysetLevelSearch>(this);
+    Pending.World = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+    if (Pending.Search->IsDone() || !RequestNextLevel(Pending))
+    {
+        // No level has a near name (which MakeRecord remembers), or it can't be loaded in the background.
+        Pending.Search = nullptr;
+        RebuildLevelSaveRecord();
+        return false;
+    }
+    // Only soft pointers lead to it.
+    Pending.bRootedPlayset = !IsRooted();
+    if (Pending.bRootedPlayset)
+    {
+        AddToRoot();
+    }
+    Pending.Waiters.Add(FPlaysetSearchWaiter{ MoveTemp(OnReady), MoveTemp(IsWanted) });
+    PendingPlaysetSearches.Add(MoveTemp(Pending));
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool UFortPlaysetItemDefinition::LoadAssetAsync(UObject* WorldContextObject, const FString& AssetPath, TFunction<void()> OnReady)
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    if (!World || !CanLoadInBackground())
+    {
+        return false;
+    }
+    PendingAssetLoads.RemoveAll([World](const FPendingAssetLoad& Pending) { return Pending.World.Get() != reinterpret_cast<UObject*>(World); });
+    FPendingAssetLoad Pending;
+    Pending.Id = ++LastPendingId;
+    Pending.World = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+    Pending.OnReady = MoveTemp(OnReady);
+    // The class's default object is told: it is never collected.
+    if (!UKismetSystemLibrary::LoadAsset(reinterpret_cast<UObject*>(World), AssetPath, FLatentActionInfo{ Pending.Id, Pending.Id, PlaysetLevelLoadedFunction->GetFName(), StaticClass()->GetDefaultObject() }))
+    {
+        return false;
+    }
+    PendingAssetLoads.Add(MoveTemp(Pending));
+    return true;
+#else
+    return false;
+#endif
+}
+
+UFortPlaysetItemDefinition* UFortPlaysetGrenadeItemDefinition::GetPlaysetToSpawn() const
+{
+    UObject* const Playset = Member_PlaysetToSpawn.IsAvailable() ? PlaysetToSpawn.LoadSynchronous() : nullptr;
+    return Playset && Playset->IsA(UFortPlaysetItemDefinition::StaticClass()) ? static_cast<UFortPlaysetItemDefinition*>(Playset) : nullptr;
 }
 
 // The playset's ILevelSaveRecordProvider vtable slot 3 (21.40 order), which the volume's level save component calls as

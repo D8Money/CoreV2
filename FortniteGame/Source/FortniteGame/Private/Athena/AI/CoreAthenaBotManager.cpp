@@ -7,6 +7,8 @@
 #include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
 #include "Building/BuildingContainer.h"
+#include "Athena/AthenaBigBaseWall.h"
+#include "Athena/AthenaCapturePoint.h"
 #include "Athena/FortAthenaAircraft.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
@@ -16,6 +18,10 @@
 #include "Athena/FortPlaylistAthena.h"
 #include "Athena/FortPoiVolume.h"
 #include "Athena/FortSafeZoneIndicator.h"
+#include "Athena/FortAthenaExitCraft.h"
+#include "Athena/FortAthenaSupplyDrop.h"
+#include "Athena/Mutators/FortAthenaMutator_Barrier.h"
+#include "Athena/Mutators/FortAthenaMutator_Payback.h"
 #include "Configuration.h"
 #include "Engine/Level.h"
 #include "Engine/NetDriver.h"
@@ -23,12 +29,15 @@
 #include "Finder.h"
 #include "Packed.h"
 #include "FortTeamInfo.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/GameMode.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerState.h"
 #include "GameplayEffect.h"
 #include "GameplayTagContainer.h"
 #include "HAL/PlatformTime.h"
+#include "HAL/ThreadHeartBeat.h"
 #include "Heroes/FortHero.h"
 #include "Heroes/FortHeroType.h"
 #include "Items/FortItem.h"
@@ -41,6 +50,7 @@
 #include "FortKismetLibrary.h"
 #include "Pawns/FortAIPawn.h"
 #include "Pawns/FortPawn.h"
+#include "Pawns/FortPlayerPawn.h"
 #include "Player/FortCheatManager.h"
 #include "Player/FortPlayerState.h"
 #include "Quests/FortQuestManager.h"
@@ -51,6 +61,7 @@
 #include "UObject/AssetPtr.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
+#include "Weapons/FortGameplayEffectDeliveryActor.h"
 #include "Weapons/FortWeapon.h"
 #include "Containers/Set.h"
 #include "Algo/AllOf.h"
@@ -581,6 +592,9 @@ void FCoreAthenaBotManager::Create(AFortGameModeAthena* GameMode)
         // anyone can join: each reads the bodies of functions the server hasn't run, whose pages are no longer in memory
         // by the time a match is on. AFortPawn::SetCurrentMovementStyle's vtable search, on a bot's first step in the
         // warmup, held the server for 6.9 s on a host PC (CoreV2 #427), and BeginSkydiving's held the first bot's arrival.
+        // The engine's hang detector is held off meanwhile: they took 31 s on a busy PC (6 s else), and it ends the server
+        // after 25 to 45 s without a heartbeat.
+        const FSlowHeartBeatScope SuspendHeartBeat;
         const double Started = FPlatformTime::Seconds();
         const bool bMovementStyle = AFortPawn::CurrentMovementStyleOffset() > 0 && Finder::ResolveMovementStyleLive(AFortPawn::CurrentMovementStyleOffset());
         const bool bSkydive = AFortPlayerPawnAthena::HasIsSkydiving() && Finder::ResolveBotSkydiveLive(AFortPlayerPawnAthena::IsSkydivingOffset());
@@ -910,6 +924,59 @@ void FCoreAthenaBotManager::BindNativeBotPawnDied(AController* Controller, AFort
     }
 }
 
+// A bot restarted after its death, up to 13.40, has the health it died with. AFortGameMode::RestartPlayer gives a restarted
+// pawn the death penalty's share of its health and shield, but up to 13.40 (0x2475690) it returns first for a controller that
+// is no AFortPlayerController; 14.00 (0x24D7200) lets a bIsABot player state through. 13.40's other bot restart (0x1BD0C90, at
+// a given place) makes up for it with the penalty's two calls (0x2455A40, 0x2456C70); RespawnPlayerAfterDeath (0x1BD0A20)
+// doesn't. At health 0 the pawn counts as dead already, so AFortPawn's damage handling (14.20 0x2A54190, its test 0x2A58AA0)
+// refuses every hit until the bot heals itself (#1230). Best guess at Epic's place: with the restart, as 14.00 has it. A bot
+// with health is left alone: 14.00+, and every restart that follows no death.
+static void ApplyDeathPenaltyToRestartedBot(AFortAthenaAIBotController* Bot)
+{
+    AFortPawn* const BotPawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(Bot->GetPawn()));
+    if (!BotPawn || BotPawn->bIsDying || BotPawn->GetHealth() > 0.0f)
+    {
+        return;
+    }
+    UWorld* const World = Bot->GetWorld();
+    AFortGameMode* const GameMode = World ? Cast<AFortGameMode>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr;
+    UFortGameDeathPenalty* const DeathPenalty = GameMode ? GameMode->GetDeathPenaltyData() : nullptr;
+    // Shares of the maximum, 0 to 1 (0x2455A40 multiplies by them as they are). No health share would leave the bot as it is.
+    const float PenaltyHealth = DeathPenalty && UFortGameDeathPenalty::HasPercentHealthOnRespawn() ? static_cast<float>(DeathPenalty->PercentHealthOnRespawn) : 1.0f;
+    const float PenaltyShield = DeathPenalty && UFortGameDeathPenalty::HasPercentShieldOnRespawn() ? static_cast<float>(DeathPenalty->PercentShieldOnRespawn) : 0.0f;
+    const float HealthShare = PenaltyHealth > 0.0f ? FMath::Min(PenaltyHealth, 1.0f) : 1.0f;
+    const float ShieldShare = FMath::Clamp(PenaltyShield, 0.0f, 1.0f);
+    BotPawn->SetHealth(BotPawn->GetMaxHealth() * HealthShare);
+    BotPawn->SetShield(BotPawn->GetMaxShield() * ShieldShare);
+    static int32_t Logged = 0;
+    const float Health = BotPawn->GetHealth();
+    if (Logged < 5 || Health <= 0.0f)
+    {
+        ++Logged;
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s came back with no health, it has %.0f of %.0f now (shield %.0f of %.0f)"), *Bot->GetName(), Health, BotPawn->GetMaxHealth(),
+            BotPawn->GetShield(), BotPawn->GetMaxShield());
+    }
+}
+
+void FCoreAthenaBotManager::NotifyNativeBotRestarted(AController* Controller)
+{
+    AFortAthenaAIBotController* const Bot = Controller && HasNativePlayerBots() ? Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(Controller)) : nullptr;
+    UWorld* const World = Bot ? Bot->GetWorld() : nullptr;
+    if (!World)
+    {
+        return;
+    }
+    const FWeakObjectPtr WeakBot(Bot);
+    World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakBot]()
+    {
+        if (AFortAthenaAIBotController* const RestartedBot = static_cast<AFortAthenaAIBotController*>(WeakBot.Get()))
+        {
+            ApplyDeathPenaltyToRestartedBot(RestartedBot);
+            RestartedBot->NotifyPawnLoaded();
+        }
+    }));
+}
+
 FCoreAthenaBotManager::FProcessIo FCoreAthenaBotManager::ProcessIo()
 {
     FProcessIo Io;
@@ -1087,7 +1154,7 @@ void FCoreAthenaBotManager::ForceNativeBots(bool bMatchPlaylist, bool bChanged)
     // The game mode made its server bot manager without a mutator once Force player AIs was off (CoreV2 #1088: the
     // henchmen's spawners need one); a mutator placed now would meet it in its BeginPlay and skip Core's SetBotMutator.
     UObject* const ExistingManager = Athena->GetServerBotManager();
-    if (ExistingManager && UFortServerBotManagerAthena::IsAvailable() && ExistingManager->IsA(UFortServerBotManagerAthena::StaticClass())
+    if (ExistingManager && !Athena->IsServerBotManagerWaitingForPlaylist() && UFortServerBotManagerAthena::IsAvailable() && ExistingManager->IsA(UFortServerBotManagerAthena::StaticClass())
         && !reinterpret_cast<UFortServerBotManagerAthena*>(ExistingManager)->CachedBotMutator)
     {
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: Force player AIs came on after %s was made without bots: none are forced this match"), *ExistingManager->GetName());
@@ -1165,24 +1232,27 @@ FCoreAIBotSkills FCoreAthenaBotManager::SkillsForLevel(int32_t Level)
     FCoreAIBotSkills Skills;
     Skills.SkillLevel = FMath::Lerp(0.0f, 3000.0f, T);
     // Building (Chapter 2's bots, 21.40's building skill set and bunker perk, scaled by level as their FScalableFloats
-    // are): a better bot builds more often, faster, and boxes up more. Kept occasional: these bots fill matches.
+    // are): a better bot builds faster and boxes up more. The defensive builds' delay and templates are Phoebe's own
+    // rows, read in InitializeSkills.
     FCoreAthenaBotBuildingSkills& Building = Skills.Building;
-    Building.DefensiveBuildingDelayBetweenBuilds = FMath::Lerp(25.0f, 10.0f, T);
-    Building.DefensiveBuildingDelayDeviationBetweenBuilds = FMath::Lerp(6.0f, 3.0f, T);
     Building.DelayBetweenBuildPieces = FMath::Lerp(0.6f, 0.2f, T);
-    Building.DefensiveBuildingOdds = FMath::Lerp(0.2f, 0.45f, T);
-    Building.WallListWeight = FMath::Lerp(0.85f, 0.5f, T);
-    Building.WallAndRampListWeight = FMath::Lerp(0.15f, 0.5f, T);
-    Building.BunkerOddsToActivate = FMath::Lerp(0.2f, 0.6f, T);
-    Building.BunkerCooldownDuration = FMath::Lerp(60.0f, 30.0f, T);
-    Building.OddsToBeUsedAgainstUnknownThreat = FMath::Lerp(0.1f, 0.35f, T);
-    Building.OddsToUseRoofBuilding = FMath::Lerp(0.3f, 0.7f, T);
-    Building.OddsToBuildForwardRamp = FMath::Lerp(0.2f, 0.5f, T);
+    // The best bot has 21.40's class defaults (UFortAthenaAIPerk_Bunker's constructor 0x15322e6a0; UFortAIPerkBase's
+    // 0x1531c6cd0: OddsToActivate 1, no cooldown); how far a weaker one falls short of them, and the cooldown, are Core's.
+    Building.BunkerOddsToActivate = FMath::Lerp(0.35f, 1.0f, T);
+    Building.BunkerCooldownDuration = FMath::Lerp(45.0f, 15.0f, T);
+    Building.OddsToBeUsedAgainstUnknownThreat = FMath::Lerp(0.2f, 0.8f, T);
+    Building.OddsToUseRoofBuilding = 0.25f;
+    Building.OddsToBuildForwardRamp = 0.25f;
     Building.InitialBuildDelay = FMath::Lerp(0.7f, 0.2f, T);
-    Building.SamePieceBuildDelay = FMath::Lerp(0.5f, 0.15f, T);
-    Building.SamePieceBuildDelayRandomDeviation = FMath::Lerp(0.15f, 0.05f, T);
-    Building.DifferentPieceBuildDelay = FMath::Lerp(0.7f, 0.25f, T);
-    Building.DifferentPieceBuildDelayRandomDeviation = FMath::Lerp(0.2f, 0.08f, T);
+    Building.SamePieceBuildDelay = FMath::Lerp(0.5f, 0.2f, T);
+    Building.SamePieceBuildDelayRandomDeviation = 0.1f;
+    Building.DifferentPieceBuildDelay = FMath::Lerp(0.7f, 0.4f, T);
+    Building.DifferentPieceBuildDelayRandomDeviation = 0.1f;
+    // Core's: cover when shot at, and the ramp towards an enemy above.
+    Building.CoverOdds = FMath::Lerp(0.3f, 0.9f, T);
+    Building.UnderFireDelayBetweenBuilds = FMath::Lerp(9.0f, 3.5f, T);
+    Building.OffensiveOdds = FMath::Lerp(0.15f, 0.75f, T);
+    Building.OffensiveDelayBetweenBuilds = FMath::Lerp(30.0f, 12.0f, T);
     return Skills;
 }
 
@@ -1310,18 +1380,6 @@ bool FCoreAthenaBotManager::IsWarmup()
     return Instance && !Instance->bAircraftStarted;
 }
 
-// An actor's own gameplay tags (IGameplayTagAssetInterface::GetOwnedGameplayTags, through its reflected function,
-// whose exec finds the actor's interface).
-static void AppendOwnedGameplayTags(UObject* Actor, FGameplayTagContainer& Tags)
-{
-    static UFunction* Function = FindObject<UFunction>(nullptr, L"/Script/GameplayTags.GameplayTagAssetInterface:GetOwnedGameplayTags");
-    Reflection::FParams Params(Function, true);
-    if (Actor && Function && Params.Call(Actor))
-    {
-        Tags.AppendTags(Params.Take<FGameplayTagContainer>(L"TagContainer"));
-    }
-}
-
 void FCoreAthenaBotManager::AddKillEventTags(const UObject* Target, AController* Killer, FGameplayTagContainer& TargetTags, FGameplayTagContainer& SourceTags)
 {
 #if WITH_SERVER_CODE
@@ -1336,7 +1394,7 @@ void FCoreAthenaBotManager::AddKillEventTags(const UObject* Target, AController*
     {
         return;
     }
-    AppendOwnedGameplayTags(reinterpret_cast<UObject*>(Bot->GetPawn()), TargetTags);
+    UFortQuestManager::AppendOwnedGameplayTags(reinterpret_cast<UObject*>(Bot->GetPawn()), TargetTags);
     UAthenaCharacterItemDefinition* Character = Cast<UAthenaCharacterItemDefinition>(Bot->GetLoadoutCharacter());
     if (UFortHeroType* Hero = Character ? static_cast<UFortHeroType*>(Character->HeroDefinition) : nullptr)
     {
@@ -1360,6 +1418,43 @@ bool FCoreAthenaBotManager::ShouldHoldNativeWinCheck() const
         return false;
     }
     return HasAliveBots();
+}
+
+void FCoreAthenaBotManager::HoldNativeWinCheck(AFortGameStateAthena* GameState, bool bSquadPlay)
+{
+    if (!ShouldHoldNativeWinCheck())
+    {
+        return;
+    }
+    // Battle Royale's player bots (CoreV2 #233) are in the match's counts but not among its alive players: while any is
+    // left, the game's solo win (the last of the alive players, once the count it had was more than 1) mustn't run, so
+    // its count before is held at 0; the bots' manager puts the counts right and checks the win after.
+    // Its team win too (with bSquadPlay: TeamsLeft at 1 or fewer once the team this player leaves without players is
+    // taken off it, 3.5.2 0x9FA050, 3.3 0x9FD930), whose count has the bots' teams in it: in 50v50 a player's death took
+    // it from 2 to 1 and ended the match with both sides' bots still in. It is held above 1 the same way.
+    GameState->PlayersLeft = 0;
+    if (bSquadPlay)
+    {
+        GameState->TeamsLeft = FMath::Max(static_cast<int32_t>(GameState->TeamsLeft), 1) + 2;
+    }
+    bNativeWinCheckHeld = true;
+}
+
+void FCoreAthenaBotManager::ReleaseNativeWinCheck()
+{
+    if (bNativeWinCheckHeld)
+    {
+        UpdateCounts();
+    }
+}
+
+void FCoreAthenaBotManager::HoldNativeTeamWinCheck()
+{
+    if (ShouldHoldNativeWinCheck() && !HeldTeamAliveBots)
+    {
+        HeldTeamAliveBots = MakeUnique<FScopedTeamAliveBots>(this);
+        bNativeWinCheckHeld = true;
+    }
 }
 
 bool FCoreAthenaBotManager::IsMutatorControlledMatch() const
@@ -1387,24 +1482,26 @@ FCoreAthenaBotManager::FScopedTeamAliveBots::FScopedTeamAliveBots(const FCoreAth
             ++Added[Index];
         }
     }
-    GameMode = Athena;
-    int32_t* const TeamAlivePlayers = &GameMode->GetMember_TeamAlivePlayers();
+    GameMode = TWeakObjectPtr<AFortGameModeAthena>(Athena);
     for (int32_t Index = 0; Index < MaxTeams; ++Index)
     {
-        TeamAlivePlayers[Index] += Added[Index];
+        if (!Athena->AddTeamAlivePlayers(Index, Added[Index]))
+        {
+            Added[Index] = 0;
+        }
     }
 }
 
 FCoreAthenaBotManager::FScopedTeamAliveBots::~FScopedTeamAliveBots()
 {
-    if (!GameMode)
+    AFortGameModeAthena* const Athena = GameMode.Get();
+    if (!Athena)
     {
         return;
     }
-    int32_t* const TeamAlivePlayers = &GameMode->GetMember_TeamAlivePlayers();
     for (int32_t Index = 0; Index < Added.Num(); ++Index)
     {
-        TeamAlivePlayers[Index] -= Added[Index];
+        Athena->AddTeamAlivePlayers(Index, -Added[Index]);
     }
 }
 
@@ -1412,7 +1509,7 @@ void FCoreAthenaBotManager::OnPlayerRemoved(AFortPlayerStateAthena* KillerState,
 {
     if (FCoreAthenaBotController* Killer = FindBot(KillerState))
     {
-        Killer->AddKill();
+        Killer->AddKill(false);
     }
     UpdateCounts();
     CheckWinConditionLastManStanding(FinisherPawn, FinishingWeapon, DeathCause);
@@ -1422,7 +1519,7 @@ void FCoreAthenaBotManager::OnRespawningPlayerKilled(AFortPlayerStateAthena* Kil
 {
     if (FCoreAthenaBotController* Killer = FindBot(KillerState))
     {
-        Killer->AddKill();
+        Killer->AddKill(false);
     }
 }
 
@@ -1461,7 +1558,9 @@ bool FCoreAthenaBotManager::GetSafeZone(FVector& OutCenter, float& OutRadius) co
     }
     OutCenter = Indicator->NextCenter;
     OutRadius = Indicator->NextRadius;
-    return OutRadius > 0.0f;
+    // The last circle closes to nothing (Default.SafeZone.Radius's last row, 8.51 Endgame's circle 5: 10000 to 0): a safe zone
+    // of radius 0. Before the first circle there is no shrink time.
+    return OutRadius > 0.0f || (static_cast<float>(Indicator->Radius) > 0.0f && GetSafeZoneFinishShrinkTime() > 0.0f);
 }
 
 bool FCoreAthenaBotManager::GetCurrentSafeZone(FVector& OutCenter, float& OutRadius) const
@@ -1474,7 +1573,16 @@ bool FCoreAthenaBotManager::GetCurrentSafeZone(FVector& OutCenter, float& OutRad
     }
     OutCenter = Indicator->GetSafeZoneCenter();
     OutRadius = Indicator->Radius;
-    return OutRadius > 0.0f;
+    // The last circle closed to nothing: everyone is outside it. The indicator's Tick sets Radius to NextRadius once the
+    // shrink is over (7.40 0x11F5430), 0 there. Only a circle that did shrink from something: an indicator no circle was
+    // set on (before the first one, a mode without a storm) has radius 0 too.
+    if (OutRadius > 0.0f)
+    {
+        return true;
+    }
+    const float Finish = GetSafeZoneFinishShrinkTime();
+    return Finish > 0.0f && Finish > static_cast<float>(Indicator->SafeZoneStartShrinkTime) && Athena->GetWorld()->GetTimeSeconds() >= Finish
+        && static_cast<float>(Indicator->NextRadius) <= 0.0f && AFortSafeZoneIndicator::HasLastRadius() && static_cast<float>(Indicator->LastRadius) > 0.0f;
 }
 
 float FCoreAthenaBotManager::GetSafeZoneFinishShrinkTime() const
@@ -1730,11 +1838,29 @@ void FCoreAthenaBotManager::Tick()
         }
         if (Phase == EAthenaGamePhase::GetEndGame())
         {
-            // The match is over and the bots stand still (the winners' screen is up): their update stops after this
-            // frame's.
+            // The match is over and the bots stand still (the winners' screen is up): their update stops once the
+            // winners dance.
             bMatchEnded = true;
+            VictoryEmotesUntil = Now + 10.0f;
+            for (const auto& Bot : PlayerBots)
+            {
+                Bot->OnMatchEnded(Now);
+            }
+        }
+    }
+    else if (VictoryEmotesUntil > 0.0f)
+    {
+        bool bOwed = false;
+        for (const auto& Bot : PlayerBots)
+        {
+            bOwed = Bot->TickVictoryEmote(Now) || bOwed;
+        }
+        if (!bOwed || Now >= VictoryEmotesUntil)
+        {
+            VictoryEmotesUntil = 0.0f;
             SetTickEnabled(false);
         }
+        return;
     }
     if (Phase == EAthenaGamePhase::GetWarmup())
     {
@@ -1744,7 +1870,9 @@ void FCoreAthenaBotManager::Tick()
 
     if (bHasNavigation)
     {
+        const double NavigationStart = FPlatformTime::Seconds();
         UAthenaNavSystem::Tick(World);
+        NavigationMsSum += (FPlatformTime::Seconds() - NavigationStart) * 1000.0;
     }
     RefreshEnemies(Now);
     // The warmup island's weapons too, once the bots are in (they pick them up for a fight there).
@@ -1753,7 +1881,9 @@ void FCoreAthenaBotManager::Tick()
         NextLootRefresh = Now + LootRefreshInterval;
         const double LootStart = FPlatformTime::Seconds();
         RefreshLoot(Now);
-        LootRefreshMsMax = FMath::Max(LootRefreshMsMax, (FPlatformTime::Seconds() - LootStart) * 1000.0);
+        const double LootMs = (FPlatformTime::Seconds() - LootStart) * 1000.0;
+        LootRefreshMsSum += LootMs;
+        LootRefreshMsMax = FMath::Max(LootRefreshMsMax, LootMs);
     }
     if (bAircraftStarted && !bLandingAssigned && !bMatchEnded)
     {
@@ -1770,6 +1900,7 @@ void FCoreAthenaBotManager::Tick()
         PlayerBots[Index]->BeginUpdateSteps();
         PlayerBots[Index]->Tick(Now, DeltaSeconds);
         const double BotMs = (FPlatformTime::Seconds() - BotStart) * 1000.0;
+        BotTicksMsSum += BotMs;
         if (BotMs > BotTickMsMax)
         {
             BotTickMsMax = BotMs;
@@ -2126,9 +2257,11 @@ void FCoreAthenaBotManager::TickWarmup(float Now)
     {
         bNavigationTried = true;
         PreloadBotAssets();
+        FCoreAthenaBotController::PreloadThrowables();
         RefreshLoot(Now);
         GatherContainers();
         InitializeNavigation();
+        ListenForExplosions();
     }
 #endif
 }
@@ -2732,6 +2865,7 @@ void FCoreAthenaBotManager::OnAircraftPhaseStarted(float Now)
         {
             bNavigationTried = true;
             InitializeNavigation();
+            ListenForExplosions();
         }
     }
 #endif
@@ -2771,7 +2905,7 @@ void FCoreAthenaBotManager::GatherLandingSpots()
         const float Value = LootAround(Center, Radius);
         if (Value >= 2.0f)
         {
-            LandingSpots.Add({ Center, Radius, Name, Value, 0 });
+            LandingSpots.Add({ Center, Radius, Name, Value, GunsAround(Center, Radius), 0 });
             ++Named;
         }
     }
@@ -2813,7 +2947,7 @@ void FCoreAthenaBotManager::GatherLandingSpots()
         }
         if (!bNearNamed)
         {
-            LandingSpots.Add({ Center, 4500.0f, FString::Printf(L"chests at (%.0f, %.0f)", Center.X, Center.Y), LootAround(Center, 4500.0f), 0 });
+            LandingSpots.Add({ Center, 4500.0f, FString::Printf(L"chests at (%.0f, %.0f)", Center.X, Center.Y), LootAround(Center, 4500.0f), GunsAround(Center, 4500.0f), 0 });
         }
     }
     // Stable: spots of equal loot keep the order they were found in.
@@ -2821,10 +2955,25 @@ void FCoreAthenaBotManager::GatherLandingSpots()
     FString Top;
     for (int32_t Index = 0; Index < LandingSpots.Num() && Index < 8; ++Index)
     {
-        Top += FString::Printf(L"%s%s (%.0f)", Index ? L", " : L"", *LandingSpots[Index].Name, LandingSpots[Index].Loot);
+        Top += FString::Printf(L"%s%s (%.0f, %d guns)", Index ? L", " : L"", *LandingSpots[Index].Name, LandingSpots[Index].Loot, LandingSpots[Index].Room);
     }
     UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %d landing spots, %d of them named locations; the richest: %s"), LandingSpots.Num(), Named, *Top);
 #endif
+}
+
+int32_t FCoreAthenaBotManager::GunsAround(const FVector& Center, float Radius) const
+{
+    const auto IsIn = [&](const FVector& Location) { return (Location.X - Center.X) * (Location.X - Center.X) + (Location.Y - Center.Y) * (Location.Y - Center.Y) < Radius * Radius; };
+    int32_t Guns = 0;
+    for (const FCoreAthenaBotContainer& Container : Containers)
+    {
+        Guns += Container.bChest && IsIn(Container.Location) ? 1 : 0;
+    }
+    for (const FCoreAthenaBotLoot& Entry : Loot)
+    {
+        Guns += Entry.bWeapon && IsIn(Entry.Location) ? 1 : 0;
+    }
+    return Guns;
 }
 
 float FCoreAthenaBotManager::LootAround(const FVector& Center, float Radius) const
@@ -2868,7 +3017,7 @@ int32_t FCoreAthenaBotManager::FindNextBestPOI(const FVector& From, const TArray
         const float Dx = Spot.Location.X - From.X;
         const float Dy = Spot.Location.Y - From.Y;
         const float Distance = FMath::Sqrt(Dx * Dx + Dy * Dy);
-        if (Distance > MaxDistance || Distance < Spot.Radius * 0.5f)
+        if (Distance > MaxDistance || Distance < Spot.Radius * 0.5f || IsBehindBarrier(From, Spot.Location))
         {
             continue;
         }
@@ -2941,6 +3090,142 @@ int32_t FCoreAthenaBotManager::CountHuntersOf(const AFortPawn* Target, const FCo
     return static_cast<int32_t>(Algo::CountIf(PlayerBots, [Target, Except](const auto& Bot) { return Bot.Get() != Except && Bot->IsAlive() && Bot->GetHuntTarget() == Target; }));
 }
 
+int32_t FCoreAthenaBotManager::CountBotsAfter(const AFortPawn* Target, const FCoreAthenaBotController* Except) const
+{
+    return static_cast<int32_t>(Algo::CountIf(PlayerBots, [Target, Except](const auto& Bot) { return Bot.Get() != Except && Bot->IsAlive() && (Bot->GetCurrentTarget() == Target || Bot->GetHuntTarget() == Target); }));
+}
+
+void FCoreAthenaBotManager::ReportNoise(ECoreAthenaBotNoise Noise, AFortPawn* NoiseMaker, float MaxRange, const FVector& NoiseLocation, float Now)
+{
+#if WITH_SERVER_CODE
+    if (!NoiseMaker || MaxRange <= 0.0f)
+    {
+        return;
+    }
+    const uint8_t Team = TeamOfPawn(NoiseMaker);
+    for (const auto& Bot : PlayerBots)
+    {
+        AFortPlayerPawnAthena* const Pawn = Bot->IsAlive() && Bot->GetTeam() != Team ? Bot->GetPawn() : nullptr;
+        if (Pawn && (LocationOf(Pawn) - NoiseLocation).Size() <= MaxRange)
+        {
+            Bot->HandleNoise(Noise, NoiseMaker, NoiseLocation, Now);
+        }
+    }
+#endif
+}
+
+void FCoreAthenaBotManager::ReportFiringNoise(AFortPawn* NoiseMaker, UFortWeaponItemDefinition* Weapon, float Now)
+{
+    if (NoiseMaker)
+    {
+        ReportNoise(ECoreAthenaBotNoise::WeaponFiring, NoiseMaker, FCoreAthenaBotController::GetFiringNoiseRange(Weapon), LocationOf(NoiseMaker), Now);
+    }
+}
+
+void FCoreAthenaBotManager::ReportExplosionNoise(AActor* Actor)
+{
+#if WITH_SERVER_CODE
+    // The range DoExplosion passes for every projectile (8.51 0x188620B).
+    constexpr float ExplosionNoiseRange = 2000.0f;
+    AFortPawn* const Pawn = Actor ? Cast<AFortPawn>(reinterpret_cast<UObject*>(static_cast<APawn*>(Actor->Instigator))) : nullptr;
+    UWorld* const World = Pawn && Actor->Role == ROLE_Authority ? Actor->GetWorld() : nullptr;
+    if (!World)
+    {
+        return;
+    }
+    const float Now = World->GetTimeSeconds();
+    if (FPlayerWatch* const Watch = PlayerWatches.FindByPredicate([Pawn](const FPlayerWatch& Entry) { return Entry.Pawn.Get() == Pawn; }))
+    {
+        if (Now < Watch->NextExplosionNoiseTime)
+        {
+            return;
+        }
+        // The rows' ExplosionLoudnessIgnoreTime, the same at every skill.
+        Watch->NextExplosionNoiseTime = Now + 0.5f;
+    }
+    ReportNoise(ECoreAthenaBotNoise::ProjectileExplosion, Pawn, ExplosionNoiseRange, LocationOf(Actor), Now);
+#endif
+}
+
+bool FCoreAthenaBotManager::IsLiveExplosive(AActor* Projectile)
+{
+    AFortGameplayEffectDeliveryActor* const DeliveryActor = Projectile && !Projectile->IsPendingKill() ? Cast<AFortGameplayEffectDeliveryActor>(reinterpret_cast<UObject*>(Projectile)) : nullptr;
+    return DeliveryActor && !(AFortGameplayEffectDeliveryActor::HasExplodedFlag() && DeliveryActor->bHasExploded);
+}
+
+void FCoreAthenaBotManager::ListenForExplosions()
+{
+#if WITH_SERVER_CODE
+    // DoExplosion makes the noise itself (8.51 0x1886040), but its MakeNoiseEventAtLocation only reaches a hearing sense a
+    // listener registered, and Core's bots have no perception component. The same explosion's OnExplodedDelegate does.
+    static TWeakObjectPtr<UWorld> ListeningWorld;
+    UWorld* const World = GetGameMode() ? GetGameMode()->GetWorld() : nullptr;
+    if (!World || ListeningWorld.Get() == World || !AFortGameplayEffectDeliveryActor::StaticClass())
+    {
+        return;
+    }
+    static bool bHearsExplosions = false;
+    bHearsExplosions = Finder::ResolveOnExplodedDelegateLive();
+    const FDelegateHandle Handle = World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([](AActor* Actor)
+    {
+        AFortGameplayEffectDeliveryActor* const DeliveryActor = Cast<AFortGameplayEffectDeliveryActor>(reinterpret_cast<UObject*>(Actor));
+        FCoreAthenaBotManager* const BotManager = DeliveryActor && FCoreAthenaBotController::IsThrownExplosive(reinterpret_cast<UObject*>(Actor)->GetClass()) ? FCoreAthenaBotManager::Get() : nullptr;
+        if (BotManager)
+        {
+            BotManager->ThrownExplosives.RemoveAll([](const TWeakObjectPtr<AActor>& Entry) { return !Entry.IsValid(); });
+            BotManager->ThrownExplosives.Add(Actor);
+        }
+        if (DeliveryActor && bHearsExplosions)
+        {
+            DeliveryActor->OnExplodedDelegate.AddLambda([](AActor* Exploded, const TArray<AActor*>&, const FScriptArray&)
+            {
+                if (FCoreAthenaBotManager* const Manager = FCoreAthenaBotManager::Get())
+                {
+                    Manager->ReportExplosionNoise(Exploded);
+                }
+            });
+        }
+    }));
+    if (Handle.IsValid())
+    {
+        ListeningWorld = World;
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: they run from grenades%s"), bHearsExplosions ? L" and hear what explodes (AFortGameplayEffectDeliveryActor::OnExplodedDelegate)" : L"");
+    }
+#endif
+}
+
+void FCoreAthenaBotManager::WatchPlayerFootsteps(AFortPawn* Pawn, FPlayerWatch& Watch, float Now)
+{
+#if WITH_SERVER_CODE
+    // UAthenaAIPerceptionManager's tick (12.61 0x1665900, 10.40 0xF5A3B0): each moving player's pawn that isn't down makes a
+    // noise by its speed, or its vehicle's. That manager hands them to the hearing sense, which Core's bots aren't on, and
+    // builds before 6.x have none. Phoebe's settings: UAthenaAISettings' own (12.61 0x1635E60) with
+    // Phoebe_Default_AISettings' MaxFootstepHearingRange (14.10's; the older builds have no such asset).
+    constexpr float MaxPlayerSpeedScaleFootstepSounds = 440.0f;
+    constexpr float MinFootstepHearingRange = 150.0f;
+    constexpr float MaxFootstepHearingRange = 3000.0f;
+    constexpr float CrouchHearingModifier = 0.1f;
+    const ACharacter* const Character = static_cast<ACharacter*>(static_cast<APawn*>(Pawn));
+    const UCharacterMovementComponent* const Movement = Character->CharacterMovement;
+    if (Now < Watch.NextFootstepNoiseTime || !Movement || Pawn->bIsDBNO || Pawn->bIsDying)
+    {
+        return;
+    }
+    // The rows' DefaultLoudnessIgnoreTime, the same at every skill.
+    Watch.NextFootstepNoiseTime = Now + 0.2f;
+    AFortPlayerPawn* const PlayerPawn = Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(Pawn));
+    const AActor* const Vehicle = PlayerPawn ? PlayerPawn->GetVehicleActor() : nullptr;
+    const float Speed = (Vehicle ? Vehicle->GetVelocity() : static_cast<FVector>(Movement->Velocity)).Size();
+    if (Speed < 1.0f)
+    {
+        return;
+    }
+    const float Crouched = ACharacter::HasIsCrouched() && Character->bIsCrouched ? CrouchHearingModifier : 1.0f;
+    const float Range = FMath::Min(Speed / MaxPlayerSpeedScaleFootstepSounds, 1.0f) * (MaxFootstepHearingRange - MinFootstepHearingRange) * Crouched + MinFootstepHearingRange;
+    ReportNoise(ECoreAthenaBotNoise::Default, Pawn, Range, LocationOf(Pawn), Now);
+#endif
+}
+
 void FCoreAthenaBotManager::UpdateFlightPath(float Now)
 {
 #if WITH_SERVER_CODE
@@ -2952,36 +3237,77 @@ void FCoreAthenaBotManager::UpdateFlightPath(float Now)
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: no %s, the bots drop near the bus's path"), Aircraft ? L"landing spots" : L"aircraft");
         return;
     }
-    const FVector Location = LocationOf(Aircraft);
-    if (!bHasFlightSample)
+    const auto AddFlight = [this, Now](AActor* Bus)
     {
-        bHasFlightSample = true;
-        FlightSample = Location;
-        FlightSampleTime = Now;
-        return;
-    }
-    const float Moved = FMath::Sqrt((Location.X - FlightSample.X) * (Location.X - FlightSample.X) + (Location.Y - FlightSample.Y) * (Location.Y - FlightSample.Y));
-    if (Moved < 2000.0f || Now - FlightSampleTime < 0.5f)
-    {
-        // The bus waiting on its start: sampled again from where it is.
-        if (Now - FlightSampleTime > 2.0f && Moved < 100.0f)
+        if (Bus && Algo::NoneOf(Flights, [Bus](const FAircraftFlight& Flight) { return reinterpret_cast<AActor*>(Flight.Aircraft.Get()) == Bus; }))
         {
-            FlightSample = Location;
-            FlightSampleTime = Now;
+            FAircraftFlight Flight;
+            Flight.Aircraft = FWeakObjectPtr(reinterpret_cast<UObject*>(Bus));
+            Flight.Sample = LocationOf(Bus);
+            Flight.SampleTime = Now;
+            Flights.Add(Flight);
         }
+    };
+    // Every bus the game has out, also one that comes after the first or has only players on it.
+    AddFlight(Aircraft);
+    if (AFortGameStateAthena* GameState = AFortGameStateAthena::HasAircrafts() ? AthenaGameStateOf(GetGameMode()) : nullptr)
+    {
+        const TArray<AFortAthenaAircraft*>& Aircrafts = GameState->GetMember_Aircrafts();
+        for (int32_t Index = 0; Index < Aircrafts.Num(); ++Index)
+        {
+            AddFlight(reinterpret_cast<AActor*>(Aircrafts[Index]));
+        }
+    }
+    for (const auto& Bot : PlayerBots)
+    {
+        AddFlight(Bot->GetAircraft());
+    }
+    bool bAllKnown = true;
+    for (FAircraftFlight& Flight : Flights)
+    {
+        AActor* const Bus = reinterpret_cast<AActor*>(Flight.Aircraft.Get());
+        if (Flight.bKnown || !Bus)
+        {
+            continue;
+        }
+        const FVector Location = LocationOf(Bus);
+        const float Moved = FMath::Sqrt((Location.X - Flight.Sample.X) * (Location.X - Flight.Sample.X) + (Location.Y - Flight.Sample.Y) * (Location.Y - Flight.Sample.Y));
+        if (Moved < 2000.0f || Now - Flight.SampleTime < 0.5f)
+        {
+            // The bus waiting on its start: sampled again from where it is.
+            if (Now - Flight.SampleTime > 2.0f && Moved < 100.0f)
+            {
+                Flight.Sample = Location;
+                Flight.SampleTime = Now;
+            }
+            bAllKnown = false;
+            continue;
+        }
+        Flight.Speed = Moved / (Now - Flight.SampleTime);
+        Flight.Direction = FVector((Location.X - Flight.Sample.X) / Moved, (Location.Y - Flight.Sample.Y) / Moved, 0.0f);
+        Flight.Sample = Location;
+        Flight.SampleTime = Now;
+        Flight.bKnown = true;
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: the bus flies at %.0f u/s heading (%.2f, %.2f)"), Flight.Speed, Flight.Direction.X, Flight.Direction.Y);
+    }
+    // One that still stands as the drop zone starts isn't waited for, but some bus is: after a hitch the first look at
+    // them can come only then, and no bot would get a spot.
+    if (!bAllKnown && (Now < DropStartTime || Algo::NoneOf(Flights, [](const FAircraftFlight& Flight) { return Flight.bKnown; })))
+    {
         return;
     }
-    FlightSpeed = Moved / (Now - FlightSampleTime);
-    FlightDirection = FVector((Location.X - FlightSample.X) / Moved, (Location.Y - FlightSample.Y) / Moved, 0.0f);
-    FlightSample = Location;
-    FlightSampleTime = Now;
     bLandingAssigned = true;
-    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: the bus flies at %.0f u/s heading (%.2f, %.2f)"), FlightSpeed, FlightDirection.X, FlightDirection.Y);
-    AssignLandingSpots(Now);
+    for (const FAircraftFlight& Flight : Flights)
+    {
+        if (Flight.bKnown)
+        {
+            AssignLandingSpots(Now, Flight);
+        }
+    }
 #endif
 }
 
-void FCoreAthenaBotManager::AssignLandingSpots(float Now)
+void FCoreAthenaBotManager::AssignLandingSpots(float Now, const FAircraftFlight& Flight)
 {
 #if WITH_SERVER_CODE
     // Each spot's moment: when the bus passes closest to it, within the drop zone. It is reachable from there when a
@@ -2996,22 +3322,37 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
         float LineDistance;
     };
     TArray<FCandidate> Candidates;
-    const float Earliest = FMath::Max(DropStartTime + 1.0f, Now + 0.5f);
-    const float Latest = DropEndTime - 1.0f;
+    float Earliest = DropStartTime;
+    float Latest = DropEndTime;
+    AFortAthenaAircraft* const Bus = Cast<AFortAthenaAircraft>(Flight.Aircraft.Get());
+    if (Bus && AFortAthenaAircraft::HasDropTimes() && Bus->DropEndTime > Bus->DropStartTime)
+    {
+        Earliest = Bus->DropStartTime;
+        Latest = Bus->DropEndTime;
+    }
+    Earliest = FMath::Max(Earliest + 1.0f, Now + 0.5f);
+    Latest -= 1.0f;
     for (int32_t Index = 0; Index < LandingSpots.Num() && Latest > Earliest; ++Index)
     {
         const FVector& Spot = LandingSpots[Index].Location;
-        const float Along = (Spot.X - FlightSample.X) * FlightDirection.X + (Spot.Y - FlightSample.Y) * FlightDirection.Y;
-        const float Time = FMath::Clamp(FlightSampleTime + Along / FlightSpeed, Earliest, Latest);
-        const float Travelled = (Time - FlightSampleTime) * FlightSpeed;
-        const float JumpX = FlightSample.X + FlightDirection.X * Travelled;
-        const float JumpY = FlightSample.Y + FlightDirection.Y * Travelled;
+        const float Along = (Spot.X - Flight.Sample.X) * Flight.Direction.X + (Spot.Y - Flight.Sample.Y) * Flight.Direction.Y;
+        const float Time = FMath::Clamp(Flight.SampleTime + Along / Flight.Speed, Earliest, Latest);
+        const float Travelled = (Time - Flight.SampleTime) * Flight.Speed;
+        const float JumpX = Flight.Sample.X + Flight.Direction.X * Travelled;
+        const float JumpY = Flight.Sample.Y + Flight.Direction.Y * Travelled;
         const float Reach = FMath::Sqrt((Spot.X - JumpX) * (Spot.X - JumpX) + (Spot.Y - JumpY) * (Spot.Y - JumpY));
-        if (Reach <= MaxReach)
+        // Another team's bus passing closer has the spot on that team's side of the map.
+        const auto DistanceTo = [&Spot](const FAircraftFlight& Path)
         {
-            const float Across = (Spot.X - FlightSample.X) * FlightDirection.Y - (Spot.Y - FlightSample.Y) * FlightDirection.X;
-            const float Below = FlightSample.Z - Spot.Z;
-            Candidates.Add({ Index, FlightSampleTime + Along / FlightSpeed, FMath::Sqrt(Across * Across + Below * Below) });
+            return FMath::Abs((Spot.X - Path.Sample.X) * Path.Direction.Y - (Spot.Y - Path.Sample.Y) * Path.Direction.X);
+        };
+        const float OwnDistance = DistanceTo(Flight);
+        const bool bOtherSide = Algo::AnyOf(Flights, [&](const FAircraftFlight& Other) { return &Other != &Flight && Other.bKnown && DistanceTo(Other) + 1000.0f < OwnDistance; });
+        if (Reach <= MaxReach && !bOtherSide)
+        {
+            const float Across = (Spot.X - Flight.Sample.X) * Flight.Direction.Y - (Spot.Y - Flight.Sample.Y) * Flight.Direction.X;
+            const float Below = Flight.Sample.Z - Spot.Z;
+            Candidates.Add({ Index, Flight.SampleTime + Along / Flight.Speed, FMath::Sqrt(Across * Across + Below * Below) });
         }
     }
     if (Candidates.Num() == 0)
@@ -3019,10 +3360,13 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: no landing spot in reach of the bus's path, the bots drop near it"));
         return;
     }
-    // Spread as 12.10's UFortServerBotManagerAthena drop location pick does (0xffff80090f129b80): from a random place in
-    // the list, the first drop zone no more used than the others, so every spot in reach gets a bot (a squad) before any
-    // gets a second, whatever its loot. Core's pick weighed the loot (Loot / (1 + Bots)^2), which sent several bots to
-    // the richest spots before the small ones got any (CoreV2 #1034). -CoreBotHotDrop sends everyone to the richest one.
+    // Spread at random by the room left at each spot, a bot for each gun there (Core's). 12.10's
+    // UFortServerBotManagerAthena drop location pick (0xffff80090f129b80) gives every drop zone in reach a bot (a squad)
+    // before any gets a second, whatever its loot; its drop zones are a list of Epic's own, while Core's spots go from
+    // three chests to a town, and the small ones filled past their guns (3.7 and 10.40 logs: 13 to 19 of 99 bots never
+    // got a gun, and a third of a lobby was out before the first circle moved). By its room a town gets more bots than a
+    // farm, as players' drops did, and no spot more than it can arm while another has room (CoreV2 #1034: the richest
+    // spots took several bots each before the small ones got any). -CoreBotHotDrop sends everyone to the richest one.
     const bool bHotDrop = Configuration::Get().bBotHotDrop;
     int32_t Assigned = 0;
     // A squad lands together (duos and squads: the team): its first bot picks the spot and the jump, its squadmates follow
@@ -3047,8 +3391,8 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
             ++Assigned;
             continue;
         }
-        // The spots are timed along the first bus's path; a bot on another team's bus (50v50) drops near its own bus's.
-        if (Bot->GetAircraft() != GetAircraft())
+        // The spots are timed along this bus's path (50v50 has one for each team).
+        if (Bot->GetAircraft() != reinterpret_cast<AActor*>(Flight.Aircraft.Get()))
         {
             continue;
         }
@@ -3057,7 +3401,8 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
         const uint16_t Squad = SquadKeyOf(Bot.Get());
         if (const TPair<const FCandidate*, float>* Chosen = bLandsWithSquad ? SquadSpots.Find(Squad) : nullptr)
         {
-            const FCoreAthenaBotLandingSpot& Spot = LandingSpots[Chosen->Key->Spot];
+            FCoreAthenaBotLandingSpot& Spot = LandingSpots[Chosen->Key->Spot];
+            ++Spot.Bots;
             Bot->SetLandingSpot(Spot.Location, Spot.Radius, bWaitsForPlayer ? Latest : FMath::Clamp(Chosen->Value + RandomRange(0.1f, 0.6f), Earliest, Latest));
             ++Assigned;
             continue;
@@ -3072,29 +3417,41 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
         }
         else
         {
-            // The least used spots; in a large team game, of those, the ones fewest of the bot's team's squads took.
-            const auto TeamSquadsAt = [&](const FCandidate& Candidate)
+            // In a large team game, a spot the bot's team has squads at already is that much less likely.
+            const auto RoomAt = [&](const FCandidate& Candidate)
             {
+                const FCoreAthenaBotLandingSpot& Spot = LandingSpots[Candidate.Spot];
                 const int32_t* TeamSquads = bSquadsInTeams ? TeamSquadsAtSpot.Find(TeamSpotKey(Bot->GetTeam(), Candidate.Spot)) : nullptr;
-                return TeamSquads ? *TeamSquads : 0;
+                const float Taken = static_cast<float>(1 + (TeamSquads ? *TeamSquads : 0));
+                return static_cast<float>(FMath::Max(Spot.Room - Spot.Bots, 0)) / (Taken * Taken);
             };
-            int32_t LeastBots = LandingSpots[Candidates[0].Spot].Bots;
-            int32_t LeastTeamSquads = TeamSquadsAt(Candidates[0]);
+            float Total = 0.0f;
             for (const FCandidate& Candidate : Candidates)
             {
-                const int32_t Bots = LandingSpots[Candidate.Spot].Bots;
-                const int32_t TeamSquads = TeamSquadsAt(Candidate);
-                if (Bots < LeastBots || (Bots == LeastBots && TeamSquads < LeastTeamSquads))
+                Total += RoomAt(Candidate);
+            }
+            float Roll = FMath::FRand() * Total;
+            for (const FCandidate& Candidate : Candidates)
+            {
+                const float Room = RoomAt(Candidate);
+                if (Room > 0.0f)
                 {
-                    LeastBots = Bots;
-                    LeastTeamSquads = TeamSquads;
+                    Best = &Candidate;
+                    Roll -= Room;
+                    if (Roll <= 0.0f)
+                    {
+                        break;
+                    }
                 }
             }
-            const int32_t Start = FMath::Rand() % Candidates.Num();
-            for (int32_t Offset = 0; Offset < Candidates.Num() && !Best; ++Offset)
+            // All full: the least crowded for its guns.
+            if (!Best)
             {
-                const FCandidate& Candidate = Candidates[(Start + Offset) % Candidates.Num()];
-                Best = LandingSpots[Candidate.Spot].Bots == LeastBots && TeamSquadsAt(Candidate) == LeastTeamSquads ? &Candidate : nullptr;
+                const auto Crowd = [&](const FCandidate& Candidate) { return static_cast<float>(LandingSpots[Candidate.Spot].Bots) / static_cast<float>(FMath::Max(LandingSpots[Candidate.Spot].Room, 1)); };
+                for (const FCandidate& Candidate : Candidates)
+                {
+                    Best = !Best || Crowd(Candidate) < Crowd(*Best) ? &Candidate : Best;
+                }
             }
         }
         FCoreAthenaBotLandingSpot& Spot = LandingSpots[Best->Spot];
@@ -3102,7 +3459,7 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
         // The jump: once the spot lies the bot's own angle round from the flight's direction (12.10's JumpOffBus
         // evaluator), before the bus passes it or after; Core jumped every bot within 1.5 s of the closest pass.
         const float JumpAngle = Bot->GetRandomJumpOffAngle() * (3.1415926535897932f / 180.0f);
-        const float JumpAt = FMath::Clamp(Best->ClosestTime - Best->LineDistance * FMath::Cos(JumpAngle) / FMath::Sin(JumpAngle) / FlightSpeed, Earliest, Latest);
+        const float JumpAt = FMath::Clamp(Best->ClosestTime - Best->LineDistance * FMath::Cos(JumpAngle) / FMath::Sin(JumpAngle) / Flight.Speed, Earliest, Latest);
         Bot->SetLandingSpot(Spot.Location, Spot.Radius, bWaitsForPlayer ? Latest : JumpAt);
         if (bLandsWithSquad)
         {
@@ -3120,7 +3477,7 @@ void FCoreAthenaBotManager::AssignLandingSpots(float Now)
     {
         if (Spot.Bots > 0)
         {
-            Used += FString::Printf(L"%s%s x%d", SpotsUsed++ ? L", " : L"", *Spot.Name, Spot.Bots);
+            Used += FString::Printf(L"%s%s x%d (%d guns)", SpotsUsed++ ? L", " : L"", *Spot.Name, Spot.Bots, Spot.Room);
         }
     }
     UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %d bots land at %d of %d reachable spots: %s"), Assigned, SpotsUsed, Candidates.Num(), *Used);
@@ -3181,6 +3538,8 @@ void FCoreAthenaBotManager::InitializeNavigation()
 
 void FCoreAthenaBotManager::UpdateCounts()
 {
+    bNativeWinCheckHeld = false;
+    HeldTeamAliveBots.Reset();
     // 21.40 counts bots in the game state's players and teams left (AddToAliveBots / RemoveFromAliveBots); 3.0's game
     // mode only counts its alive players, so the bots are added to its numbers.
     AFortGameModeAthena* Athena = GetGameMode();
@@ -3327,7 +3686,7 @@ void FCoreAthenaBotManager::RemoveFromAliveBots(FCoreAthenaBotController* Bot, A
     FCoreAthenaBotController* KillerBot = FindBot(KillerState);
     if (KillerBot && KillerBot != Bot)
     {
-        KillerBot->AddKill();
+        KillerBot->AddKill(true);
         // A bot on a player's team: the elimination is its team's, as a player teammate's is.
         if (KillerBot->IsOnPlayersTeam())
         {
@@ -3434,6 +3793,10 @@ void FCoreAthenaBotManager::RemoveFromAliveBots(FCoreAthenaBotController* Bot, A
     {
         GameState->OnPostEarnedKill(KillerState);
         AFortPlayerControllerAthena::SendEarnedEliminationEvent(KillerState, Bot->GetPawn());
+    }
+    if (bAircraftStarted)
+    {
+        AFortAthenaMutator_Payback::NotifyDeadStateChanged(GameState, State, true);
     }
     // A playlist that brings its players back (Playground, CoreV2 #344): the bot is still in the match, as a respawning
     // player stays among the alive players; no place, no outlive events, the counts stay.
@@ -3631,12 +3994,37 @@ TArray<AFortPlayerPawnAthena*> FCoreAthenaBotManager::PlayerTeammatesOf(const FC
     return Teammates;
 }
 
+TArray<AFortPlayerControllerAthena*> FCoreAthenaBotManager::EliminatedPlayerTeammatesOf(const FCoreAthenaBotController* Bot) const
+{
+    TArray<AFortPlayerControllerAthena*> Teammates;
+    AFortGameStateAthena* GameState = AthenaGameStateOf(GetGameMode());
+    if (!GameState || !Bot->IsOnPlayersTeam())
+    {
+        return Teammates;
+    }
+    const bool bSquads = HasSquadsInTeams() && AFortPlayerStateAthena::HasSquadId();
+    for (APlayerState* PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        if (!State || static_cast<uint8_t>(State->TeamIndex) != Bot->GetTeam() || (bSquads && static_cast<uint8_t>(State->SquadId) != Bot->GetSquad()))
+        {
+            continue;
+        }
+        AFortPlayerControllerAthena* Player = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwner()));
+        if (Player && !Player->bMarkedAlive)
+        {
+            Teammates.Add(Player);
+        }
+    }
+    return Teammates;
+}
+
 bool FCoreAthenaBotManager::GetSquadMapMarker(const FCoreAthenaBotController* Bot, const FVector& From, FVector& OutLocation, FString& OutPlayer) const
 {
     // A player's marker is their player state's MapIndicatorPos (3.3: ServerPlaceMapCursor sets it, ServerRemoveMapCursor
     // zeroes it), which their squad's map and compass show: the squad's players in the match, as PlayerTeammatesOf has them.
     AFortGameModeAthena* Athena = GetGameMode();
-    if (!Athena || !Bot->IsOnPlayersTeam() || !AFortPlayerStateAthena::HasMapIndicatorPos())
+    if (!Athena || !Bot->IsOnPlayersTeam() || (!AFortPlayerStateAthena::HasMapIndicatorPos() && SquadMarkers.Num() == 0))
     {
         return false;
     }
@@ -3650,7 +4038,14 @@ bool FCoreAthenaBotManager::GetSquadMapMarker(const FCoreAthenaBotController* Bo
         {
             continue;
         }
-        const FVector2D Marker = State->MapIndicatorPos;
+        FVector2D Marker = AFortPlayerStateAthena::HasMapIndicatorPos() ? static_cast<FVector2D>(State->MapIndicatorPos) : FVector2D(0.0f, 0.0f);
+        for (const FSquadMarker& Placed : SquadMarkers)
+        {
+            if (Placed.Owner.Get() == State)
+            {
+                Marker = FVector2D(Placed.Location.X, Placed.Location.Y);
+            }
+        }
         if (Marker.IsZero())
         {
             continue;
@@ -3665,6 +4060,18 @@ bool FCoreAthenaBotManager::GetSquadMapMarker(const FCoreAthenaBotController* Bo
         }
     }
     return Best >= 0.0f;
+}
+
+void FCoreAthenaBotManager::OnSquadMarkerAdded(AFortPlayerStateAthena* MarkerOwner, int32_t InstanceID, const FVector& Location)
+{
+    SquadMarkers.RemoveAll([MarkerOwner](const FSquadMarker& Marker) { return !Marker.Owner.Get() || Marker.Owner.Get() == MarkerOwner; });
+    SquadMarkers.Add(FSquadMarker{ TWeakObjectPtr<AFortPlayerStateAthena>(MarkerOwner), InstanceID, Location });
+}
+
+void FCoreAthenaBotManager::OnSquadMarkerRemoved(const AFortPlayerStateAthena* MarkerOwner, int32_t InstanceID)
+{
+    // By id: the client may take the old marker back after it placed the next one.
+    SquadMarkers.RemoveAll([MarkerOwner, InstanceID](const FSquadMarker& Marker) { return Marker.Owner.Get() == MarkerOwner && Marker.InstanceID == InstanceID; });
 }
 
 AFortPlayerStateAthena* FCoreAthenaBotManager::FindPlayerToSpectate(const FCoreAthenaBotController* Bot, AFortPlayerStateAthena* KillerState) const
@@ -3889,6 +4296,56 @@ void FCoreAthenaBotManager::UpdatePlayerTeamBots(float Now)
         }
     }
 #endif
+}
+
+FVector FCoreAthenaBotManager::PickLandingGun(const FCoreAthenaBotController* Bot, const TArray<FVector>& Guns) const
+{
+    TArray<FVector> Taken;
+    FVector SquadmateSpot;
+    bool bHasSquadmate = false;
+    // As AssignLandingSpots has it: a bot without a squad in a large team lands on its own.
+    const bool bLandsWithSquad = PlaylistTeamSize > 1 && (!HasSquadsInTeams() || Bot->GetSquad() != 0);
+    for (const auto& Other : PlayerBots)
+    {
+        if (Other.Get() == Bot || (Other->GetState() != ECoreAthenaBotState::Skydiving && Other->GetState() != ECoreAthenaBotState::Landed))
+        {
+            continue;
+        }
+        Taken.Add(Other->GetDropTarget());
+        if (bLandsWithSquad && !bHasSquadmate && SquadKeyOf(Other.Get()) == SquadKeyOf(Bot))
+        {
+            bHasSquadmate = true;
+            SquadmateSpot = Other->GetDropTarget();
+        }
+    }
+    const auto NearestTaken = [&Taken](const FVector& Gun)
+    {
+        float Nearest = 1.0e12f;
+        for (const FVector& Spot : Taken)
+        {
+            Nearest = FMath::Min(Nearest, (Gun - Spot).SizeSquared());
+        }
+        return Nearest;
+    };
+    // The squad's first bot looks at a few guns at random and takes the one farthest from anyone else's; the others take the
+    // free gun nearest to its.
+    constexpr int32_t GunsLookedAt = 6;
+    constexpr float SameGun = 100.0f;
+    const FVector* Best = nullptr;
+    float BestScore = 0.0f;
+    const int32_t Looks = bHasSquadmate ? Guns.Num() : FMath::Min(Guns.Num(), GunsLookedAt);
+    for (int32_t Index = 0; Index < Looks; ++Index)
+    {
+        const FVector& Gun = Guns[bHasSquadmate ? Index : FMath::Rand() % Guns.Num()];
+        const float Free = NearestTaken(Gun);
+        const float Score = bHasSquadmate ? -(Gun - SquadmateSpot).SizeSquared() : Free;
+        if ((!bHasSquadmate || Free > SameGun * SameGun) && (!Best || Score > BestScore))
+        {
+            Best = &Gun;
+            BestScore = Score;
+        }
+    }
+    return Best ? *Best : Guns[FMath::Rand() % Guns.Num()];
 }
 
 FVector FCoreAthenaBotManager::SquadDropSpot(const FVector& PlayerLocation, const TArray<FVector>& Taken, int32_t BotIndex) const
@@ -4119,6 +4576,7 @@ void FCoreAthenaBotManager::RefreshEnemies(float Now)
         if (Pawn)
         {
             EnemyPawns.Emplace(Pawn);
+            WatchPlayer(Pawn, Now);
         }
     }
     // The AI pawns (CoreV2 #446: bots took the Cube Monsters' hits and never fought back). AFortAIPawn is every build's
@@ -4154,6 +4612,50 @@ void FCoreAthenaBotManager::RefreshEnemies(float Now)
             DBNODowned.Add({ TWeakObjectPtr<AFortPawn>(Pawn), Now });
         }
     }
+}
+
+void FCoreAthenaBotManager::WatchPlayer(AFortPawn* Pawn, float Now)
+{
+    PlayerWatches.RemoveAll([](const FPlayerWatch& Watch) { return !Watch.Pawn.Get(); });
+    FPlayerWatch* Watch = PlayerWatches.FindByPredicate([Pawn](const FPlayerWatch& Entry) { return Entry.Pawn.Get() == Pawn; });
+    const float HealthShield = Pawn->GetHealth() + Pawn->GetShield();
+    if (!Watch)
+    {
+        FPlayerWatch NewWatch;
+        NewWatch.Pawn = Pawn;
+        NewWatch.HealthShield = HealthShield;
+        PlayerWatches.Add(NewWatch);
+        return;
+    }
+    if (HealthShield < Watch->HealthShield - 0.5f)
+    {
+        FVector Center;
+        float Radius = 0.0f;
+        const FVector Location = LocationOf(Pawn);
+        if (!GetCurrentSafeZone(Center, Radius) || FVector(Location.X - Center.X, Location.Y - Center.Y, 0.0f).Size() <= Radius)
+        {
+            Watch->HurtTime = Now;
+        }
+    }
+    Watch->HealthShield = HealthShield;
+    // Core's bots are on no perception system, so the shot's own noise event doesn't reach them: the magazine tells it.
+    AFortWeapon* const Weapon = AFortPawn::HasCurrentWeapon() ? static_cast<AFortWeapon*>(Pawn->CurrentWeapon) : nullptr;
+    const int32_t Rounds = Weapon ? static_cast<int32_t>(Weapon->AmmoCount) : 0;
+    if (Weapon && Watch->Weapon.Get() == Weapon && Rounds < Watch->Rounds && Now >= Watch->NextNoiseTime)
+    {
+        // The rows' WeaponFiringLoudnessIgnoreTime, the same at every skill.
+        Watch->NextNoiseTime = Now + 0.4f;
+        ReportFiringNoise(Pawn, static_cast<UFortWeaponItemDefinition*>(Weapon->WeaponData), Now);
+    }
+    Watch->Weapon = Weapon;
+    Watch->Rounds = Rounds;
+    WatchPlayerFootsteps(Pawn, *Watch, Now);
+}
+
+bool FCoreAthenaBotManager::WasPlayerHurt(const AFortPawn* Player, float Now) const
+{
+    const FPlayerWatch* const Watch = PlayerWatches.FindByPredicate([Player](const FPlayerWatch& Entry) { return Entry.Pawn.Get() == Player; });
+    return Watch && Now - Watch->HurtTime < 5.0f;
 }
 
 bool FCoreAthenaBotManager::IsHostileTo(const AFortPawn* BotPawn, const AFortPawn* Other)
@@ -4211,9 +4713,164 @@ int32_t FCoreAthenaBotManager::PlayersLeft() const
     return (Athena ? Athena->AlivePlayers.Num() : 0) + GetAliveBotCount();
 }
 
+void FCoreAthenaBotManager::RefreshSupplyDrops()
+{
+#if WITH_SERVER_CODE
+    // Endgame's carry its stones, which have their own rules (RefreshLoot).
+    AFortGameModeAthena* Athena = GetGameMode();
+    TArray<FCoreAthenaBotSupplyDrop> Previous = MoveTemp(SupplyDrops);
+    SupplyDrops.Empty();
+    if (!Athena || !AFortAthenaSupplyDrop::StaticClass() || IsMutatorControlledMatch())
+    {
+        return;
+    }
+    for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(Athena, AFortAthenaSupplyDrop::StaticClass()))
+    {
+        AFortAthenaSupplyDrop* SupplyDrop = Cast<AFortAthenaSupplyDrop>(Actor);
+        if (!SupplyDrop || SupplyDrop->IsPendingKill() || SupplyDrop->IsOpened())
+        {
+            continue;
+        }
+        const FVector Location = LocationOf(SupplyDrop);
+        const FCoreAthenaBotSupplyDrop* Known = Previous.FindByPredicate([SupplyDrop](const FCoreAthenaBotSupplyDrop& Entry) { return Entry.SupplyDrop.Get() == SupplyDrop; });
+        SupplyDrops.Add({ TWeakObjectPtr<AFortAthenaSupplyDrop>(SupplyDrop), Location, Known && (Known->Location - Location).Size() < 10.0f });
+    }
+#endif
+}
+
+void FCoreAthenaBotManager::OnSupplyDropOpened(AFortAthenaSupplyDrop* SupplyDrop)
+{
+    SupplyDrops.RemoveAll([SupplyDrop](const FCoreAthenaBotSupplyDrop& Entry) { return Entry.SupplyDrop.Get() == SupplyDrop; });
+    NextLootRefresh = 0.0f;
+}
+
+int32_t FCoreAthenaBotManager::CountBotsGoingFor(const AFortAthenaSupplyDrop* SupplyDrop) const
+{
+    return static_cast<int32_t>(Algo::CountIf(PlayerBots, [SupplyDrop](const auto& Bot) { return Bot->IsAlive() && Bot->GetSupplyDropTarget() == SupplyDrop; }));
+}
+
+void FCoreAthenaBotManager::RefreshCapturePoints()
+{
+#if WITH_SERVER_CODE
+    CapturePoints.Empty();
+    AFortGameModeAthena* Athena = GetGameMode();
+    if (!Athena || !AAthenaCapturePoint::HasActivated())
+    {
+        return;
+    }
+    for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(Athena, AAthenaCapturePoint::StaticClass()))
+    {
+        AAthenaCapturePoint* CapturePoint = Cast<AAthenaCapturePoint>(Actor);
+        if (!CapturePoint || CapturePoint->IsPendingKill() || !CapturePoint->bActivated)
+        {
+            continue;
+        }
+        USceneComponent* CaptureComponent = AAthenaCapturePoint::HasCaptureComponent() ? static_cast<USceneComponent*>(CapturePoint->CaptureComponent) : nullptr;
+        CapturePoints.Add({ TWeakObjectPtr<AAthenaCapturePoint>(CapturePoint), CaptureComponent ? CaptureComponent->GetComponentLocation() : LocationOf(CapturePoint) });
+    }
+#endif
+}
+
+int32_t FCoreAthenaBotManager::CountBotsAtCapturePoint(const AAthenaCapturePoint* CapturePoint, uint8_t TeamNum) const
+{
+    return static_cast<int32_t>(Algo::CountIf(PlayerBots, [CapturePoint, TeamNum](const auto& Bot)
+    {
+        AFortPlayerStateAthena* PlayerState = Bot->IsAlive() && Bot->GetCapturePointTarget() == CapturePoint ? Bot->GetPlayerState() : nullptr;
+        return PlayerState && static_cast<uint8_t>(PlayerState->TeamIndex) == TeamNum;
+    }));
+}
+
+void FCoreAthenaBotManager::UpdateJewelCarriers()
+{
+#if WITH_SERVER_CODE
+    // The tag the jewel's ability set puts on its carrier (AS_Athena_Bling_Pack's GE_Athena_BlingPackEquipped), which the
+    // mutator looks for on a pawn at a van (AFortAthenaMutator_Heist, 7.40 0x11DB0D0). Only players carry one: the van
+    // takes in the player controllers of the carrier's team and no one else (0x11D72F0), so a bot's team would be placed
+    // first and stay behind on the island.
+    JewelCarriers.Empty();
+    static const FName CarrierTag(L"Ability.BlingPack.Equipped", FNAME_Find);
+    AFortGameModeAthena* Athena = GetGameMode();
+    if (!Athena || !AFortAthenaExitCraft::StaticClass() || CarrierTag.IsNone())
+    {
+        return;
+    }
+    const TArray<AFortPlayerControllerAthena*>& Alive = Athena->AlivePlayers;
+    for (int32_t Index = 0; Index < Alive.Num(); ++Index)
+    {
+        AFortPlayerControllerAthena* Player = Alive[Index];
+        AFortPawn* Pawn = Player ? Cast<AFortPawn>(reinterpret_cast<UObject*>(Player->GetPawn())) : nullptr;
+        if (Pawn && !Pawn->bIsDying && FCoreAthenaBotController::HasMatchingGameplayTag(Pawn, CarrierTag))
+        {
+            JewelCarriers.Emplace(Pawn);
+        }
+    }
+#endif
+}
+
+int32_t FCoreAthenaBotManager::CountBotsAfterCarrier(const AFortPawn* Carrier) const
+{
+    return static_cast<int32_t>(Algo::CountIf(PlayerBots, [Carrier](const auto& Bot) { return Bot->IsAlive() && Bot->GetJewelCarrierTarget() == Carrier; }));
+}
+
+void FCoreAthenaBotManager::UpdateBarrier()
+{
+#if WITH_SERVER_CODE
+    bBarrierUp = false;
+    Mascots.Empty();
+    AFortGameModeAthena* Athena = GetGameMode();
+    AFortGameStateAthena* GameState = AthenaGameStateOf(Athena);
+    const TArray<UObject*>* Mutators = GameState && AFortAthenaMutator_Barrier::StaticClass() && AFortGameStateAthena::HasTeamFlightPaths() ? Athena->GetGameplayMutatorList() : nullptr;
+    for (int32_t Index = 0; Mutators && Index < Mutators->Num(); ++Index)
+    {
+        AFortAthenaMutator_Barrier* Mutator = Cast<AFortAthenaMutator_Barrier>((*Mutators)[Index]);
+        AAthenaBigBaseWall* Wall = Mutator ? static_cast<AAthenaBigBaseWall*>(Mutator->BigBaseWall) : nullptr;
+        if (Wall && !Wall->IsPendingKill() && Wall->BarrierState != EBarrierState::GetBarrierDown())
+        {
+            // The wall stands along the line between the two buses' paths (SpawnBigBaseWall).
+            const FAircraftFlightInfo& MidLine = GameState->FlightPathMidLine;
+            const float Yaw = static_cast<FRotator>(MidLine.FlightStartRotation).Yaw * (3.1415926535897932f / 180.0f);
+            BarrierLocation = MidLine.FlightStartLocation;
+            BarrierRight = FVector(-FMath::Sin(Yaw), FMath::Cos(Yaw), 0.0f);
+            bBarrierUp = true;
+        }
+        for (FBarrierTeamState* TeamState : { Mutator ? &static_cast<FBarrierTeamState&>(Mutator->Team_0_State) : nullptr, Mutator ? &static_cast<FBarrierTeamState&>(Mutator->Team_1_State) : nullptr })
+        {
+            AAthenaBarrierObjective* Mascot = TeamState ? static_cast<AAthenaBarrierObjective*>(TeamState->ObjectiveObject) : nullptr;
+            if (!bBarrierUp && Mascot && !Mascot->IsPendingKill() && Mascot->bAllowDamage && Mascot->GetHealth() > 0.0f)
+            {
+                // Its middle: the actor's own location is at the food head's foot.
+                FVector Center;
+                FVector Extent;
+                Mascot->GetActorBounds(true, Center, Extent);
+                Mascots.Add({ TWeakObjectPtr<AAthenaBarrierObjective>(Mascot), Extent.Z > 1.0f ? Center : LocationOf(Mascot), static_cast<uint8_t>(TeamState->TeamNum) });
+            }
+        }
+    }
+#endif
+}
+
+bool FCoreAthenaBotManager::IsBehindBarrier(const FVector& From, const FVector& To) const
+{
+    return bBarrierUp && ((From - BarrierLocation) | BarrierRight) * ((To - BarrierLocation) | BarrierRight) < 0.0f;
+}
+
+FVector FCoreAthenaBotManager::KeepToSideOfBarrier(const FVector& From, const FVector& To) const
+{
+    if (!IsBehindBarrier(From, To))
+    {
+        return To;
+    }
+    const float Side = ((From - BarrierLocation) | BarrierRight) >= 0.0f ? 1.0f : -1.0f;
+    return To + BarrierRight * (500.0f * Side - ((To - BarrierLocation) | BarrierRight));
+}
+
 void FCoreAthenaBotManager::RefreshLoot(float Now)
 {
 #if WITH_SERVER_CODE
+    UpdateBarrier();
+    RefreshSupplyDrops();
+    RefreshCapturePoints();
+    UpdateJewelCarriers();
     Loot.Empty();
     AFortGameModeAthena* Athena = GetGameMode();
     UClass* RangedClass = RangedWeaponClass();
@@ -4263,7 +4920,8 @@ void FCoreAthenaBotManager::RefreshLoot(float Now)
         }
         const bool bAmmo = Cast<UFortAmmoItemDefinition>(Definition) != nullptr;
         // A bandage, medkit, shield potion or Chug Jug (21.40's _Loot takes healing items too).
-        const bool bConsumable = !bWeapon && !bAmmo && Weapon && FCoreAthenaBotController::GetConsumableInfo(Definition) != nullptr;
+        // Or a throwable explosive.
+        const bool bConsumable = !bWeapon && !bAmmo && Weapon && (FCoreAthenaBotController::GetConsumableInfo(Definition) || FCoreAthenaBotController::GetThrowableInfo(Definition));
         // Wood, stone and metal on the floor, which bots take for building (CoreV2 #252).
         const bool bMaterial = !Weapon && FCoreAthenaBotController::MaterialKindOf(Definition) >= 0;
         const int32_t Stone = Ashton && !bWeapon && !bAmmo && !bConsumable && !bMaterial ? Ashton->FindStoneIndex(Cast<UFortWorldItemDefinition>(Definition)) : -1;
@@ -4299,16 +4957,26 @@ void FCoreAthenaBotManager::LogSummary(float Now)
     const FProcessIo SummaryIoNow = ProcessIo();
     const FProcessIo WindowIo = SummaryIoNow.Since(SummaryIo);
     UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %d in the warmup, %d in the aircraft, %d skydiving, %d landed (%d on the navmesh), %d out; %d loot pickups seen; players left %d, teams left %d; ")
-        TEXT("frame %.1f ms average, %.1f ms max (%.1f MB read from files and %llu page faults in it; %.1f MB and %llu page faults in all), %d over 50 ms; bots %.2f ms a frame, %.1f ms max (one bot %.1f ms: %s, loot list %.1f ms, a spawn %.1f ms)"),
+        TEXT("frame %.1f ms average, %.1f ms max (%.1f MB read from files and %llu page faults in it; %.1f MB and %llu page faults in all), %d over 50 ms; bots %.2f ms a frame, %.1f ms max (one bot %.1f ms: %s, loot list %.1f ms, a spawn %.1f ms; of the average, looking for enemies %.2f ms, for loot %.2f ms, moving %.2f ms, fighting %.2f ms, the rest of their updates %.2f ms, the loot list %.2f ms, the navmesh %.2f ms)"),
         ByState[0], ByState[1], ByState[2], ByState[3], OnNavMesh, ByState[4], Loot.Num(), GameState ? static_cast<int32_t>(GameState->PlayersLeft) : 0, GameState ? static_cast<int32_t>(GameState->TeamsLeft) : 0,
         FrameCount ? FrameMsSum / FrameCount : 0.0, FrameMsMax, static_cast<double>(FrameMaxIo.ReadBytes) / (1024.0 * 1024.0), FrameMaxIo.PageFaults,
         static_cast<double>(WindowIo.ReadBytes) / (1024.0 * 1024.0), WindowIo.PageFaults, FrameSpikes, FrameCount ? BotsMsSum / FrameCount : 0.0, BotsMsMax, BotTickMsMax,
-        *SlowestBotTick, LootRefreshMsMax, SpawnMsMax);
+        *SlowestBotTick, LootRefreshMsMax, SpawnMsMax, FrameCount ? PerceptionMsSum / FrameCount : 0.0, FrameCount ? LootSearchMsSum / FrameCount : 0.0,
+        FrameCount ? MovementMsSum / FrameCount : 0.0, FrameCount ? FightMsSum / FrameCount : 0.0,
+        FrameCount ? FMath::Max(BotTicksMsSum - PerceptionMsSum - LootSearchMsSum - MovementMsSum - FightMsSum, 0.0) / FrameCount : 0.0,
+        FrameCount ? LootRefreshMsSum / FrameCount : 0.0, FrameCount ? NavigationMsSum / FrameCount : 0.0);
     SummaryIo = SummaryIoNow;
     FrameMsSum = 0.0;
     FrameMsMax = 0.0;
     FrameMaxIo = {};
     BotsMsSum = 0.0;
+    PerceptionMsSum = 0.0;
+    LootSearchMsSum = 0.0;
+    MovementMsSum = 0.0;
+    FightMsSum = 0.0;
+    BotTicksMsSum = 0.0;
+    LootRefreshMsSum = 0.0;
+    NavigationMsSum = 0.0;
     FrameCount = 0;
     FrameSpikes = 0;
     BotsMsMax = 0.0;

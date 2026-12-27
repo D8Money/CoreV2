@@ -31,25 +31,47 @@ static constexpr int32_t PopulateOverrideAssetsOffset = 1;
 static constexpr int32_t OnOverrideAssetsLoadedOffset = 2;
 
 static int32_t NextOverrideLoadId = 1;
-namespace
-{
 
-    // UE 4.23's FStreamableHandle, as far as GetLoadedAssets reads it (10.10 0x34182D0): bLoadCompleted +0x10,
-    // bReleased +0x11, bCanceled +0x12, RequestedAssets +0x60, ChildHandles +0x70, OwningManager +0x90. A completed,
-    // released handle resolves each requested path itself (FSoftObjectPath::ResolveObject) instead of asking a manager.
-    struct FStreamableHandleView
+// FStreamableHandle, as far as GetLoadedAssets reads it (10.10 0x34182D0, 14.20 0x4FB0CE0): a completed, released handle
+// resolves each requested path itself (FSoftObjectPath::ResolveObject) instead of asking its OwningManager.
+struct FStreamableHandleView
+{
+    uint8_t SharedFromThis[0x10] = {};
+    bool bLoadCompleted = true;
+    bool bReleased = true;
+    bool bCanceled = false;
+    uint8_t Pad13[0xA0 - 0x13] = {};
+};
+
+// Where the build's handle has its RequestedAssets: +0x60 up to 12.61, +0x68 on 13.40 to 14.20. OnOverrideAssetsLoaded's
+// first call is GetLoadedAssets, which starts with cmp byte [rcx+10h], 0 (bLoadCompleted) and then takes the array's count,
+// movsxd rax, [rcx+disp8].
+static int32_t FindRequestedAssetsOffset(uintptr_t OnOverrideAssetsLoaded)
+{
+    for (uintptr_t Site = OnOverrideAssetsLoaded; Site < OnOverrideAssetsLoaded + 0x60; ++Site)
     {
-        uint8_t SharedFromThis[0x10] = {};
-        bool bLoadCompleted = true;
-        bool bReleased = true;
-        bool bCanceled = false;
-        uint8_t Pad13[0x60 - 0x13] = {};
-        TArray<FSoftObjectPtr::FSoftObjectPath> RequestedAssets;
-        uint8_t ChildHandles[0x10] = {};
-        uint8_t ParentHandles[0x10] = {};
-        void* OwningManager = nullptr;
-    };
-    static_assert(offsetof(FStreamableHandleView, RequestedAssets) == 0x60 && offsetof(FStreamableHandleView, OwningManager) == 0x90);
+        if (*reinterpret_cast<const uint8_t*>(Site) != 0xE8)
+        {
+            continue;
+        }
+        const uint8_t* const Code = reinterpret_cast<const uint8_t*>(Finder::RelativeTarget(Site, 1, 5));
+        if (!Finder::IsReadable(Code, 0x40))
+        {
+            continue;
+        }
+        static constexpr uint8_t ReadsLoadCompleted[] = { 0x80, 0x79, 0x10, 0x00 };
+        static constexpr uint8_t ReadsCount[] = { 0x48, 0x63, 0x41 };
+        bool bGetLoadedAssets = false;
+        for (int32_t Index = 0; Index < 0x3C; ++Index)
+        {
+            bGetLoadedAssets = bGetLoadedAssets || memcmp(Code + Index, ReadsLoadCompleted, sizeof(ReadsLoadCompleted)) == 0;
+            if (bGetLoadedAssets && memcmp(Code + Index, ReadsCount, sizeof(ReadsCount)) == 0)
+            {
+                return Code[Index + 3] - static_cast<int32_t>(sizeof(void*));
+            }
+        }
+    }
+    return -1;
 }
 
 static FString ToPathString(const FSoftObjectPtr::FSoftObjectPath& Path)
@@ -62,44 +84,6 @@ template <typename FunctionType>
 static FunctionType Virtual(UObject* Object, int32_t Index)
 {
     return reinterpret_cast<FunctionType>((*reinterpret_cast<void***>(Object))[Index]);
-}
-
-// Core's check for 11.00 Creative's creatures, which only fight back when hit and never chase: the world's navigation
-// data and whether the rift's spot is on it. Fiends path on it (BT_AthenaHuskBase's FortBTTask_GameMoveTo to
-// GoalActor). 11.00's Apollo_Nav_Gameplay brings only AthenaNavMesh-Phoebe (its config: Phoebe alone, no
-// bAutoSpawnMissingNavData), 10.40's Athena_Nav_Mall an AthenaNavMesh-Deimos; and on 11.00 the hub volume's nav
-// generation observer (AFortMinigame::RegisterVolumeAsNavigationObserver) never fired, so UAthenaNavSystem's check
-// (0x7FF6F965C7F0 in the 13338 IDB: no MainNavData, or dirty tiles in the volume) never passed.
-static void LogRiftNavigation(AActor* Rift, const wchar_t* Moment)
-{
-    UWorld* const World = Rift ? Rift->GetWorld() : nullptr;
-    UNavigationSystem* const NavSys = World ? World->GetNavigationSystem() : nullptr;
-    if (!NavSys)
-    {
-        UE_LOG(LogFort, Log, TEXT("Creative creatures: %s %s: the world has no navigation system"), *(Rift ? Rift->GetName() : FString(L"no rift")), Moment);
-        return;
-    }
-    ANavigationData* const Main = NavSys->GetDefaultNavDataInstance();
-    FString DataText;
-    for (ANavigationData* NavData : NavSys->NavDataSet)
-    {
-        DataText += FString::Printf(L"%s%s%s", DataText.IsEmpty() ? L"" : L", ", *(NavData ? NavData->GetName() : FString(L"null")),
-            *(NavData && ANavigationData::HasRuntimeGeneration() ? FString::Printf(L" (runtime generation %d)", static_cast<int32_t>(NavData->RuntimeGeneration)) : FString()));
-    }
-    const FVector Location = Rift->GetTransform().Translation;
-    // The data's DefaultQueryExtent (ANavigationData::GetDefaultQueryExtent), what the fiends' moves project with;
-    // 300 x 300 x 500 where the build has none.
-    FVector Extent = Main ? Main->GetDefaultQueryExtent() : FVector(0.0f, 0.0f, 0.0f);
-    if (Extent.X <= 0.0f || Extent.Y <= 0.0f || Extent.Z <= 0.0f)
-    {
-        Extent = FVector(300.0f, 300.0f, 500.0f);
-    }
-    FVector Projected(0.0f, 0.0f, 0.0f);
-    const bool bOnNavigation = Main && UNavigationSystem::K2_ProjectPointToNavigation(reinterpret_cast<UObject*>(World), Location, Projected, Main, Extent);
-    UE_LOG(LogFort, Log, TEXT("Creative creatures: %s %s: %s has main navigation data %s, %d in all (%s); the rift at (%.0f, %.0f, %.0f) %s"),
-        *Rift->GetName(), Moment, *reinterpret_cast<UObject*>(NavSys)->GetName(), *(Main ? Main->GetName() : FString(L"none")),
-        NavSys->NavDataSet.Num(), *DataText, Location.X, Location.Y, Location.Z,
-        *(bOnNavigation ? FString::Printf(L"projects onto it at (%.0f, %.0f, %.0f)", Projected.X, Projected.Y, Projected.Z) : FString(L"doesn't project onto it")));
 }
 
 void ABuildingProp_AISpawner::SpawnRift()
@@ -161,8 +145,15 @@ void ABuildingProp_AISpawner::PopulateOverrideAssets(TArray<FSoftObjectPtr::FSof
 
 void ABuildingProp_AISpawner::OnOverrideAssetsLoaded()
 {
+    TArray<FSoftObjectPtr::FSoftObjectPath> RequestedAssets;
+    PopulateOverrideAssets(RequestedAssets);
+    // With the array 8 bytes off, no option reached the rift on 13.40 to 14.20, and a rift without its
+    // InjectedOverrideCategories takes no player (14.20 0x1CB9A10): the creatures never came.
+    static const int32_t FoundOffset = FindRequestedAssetsOffset(reinterpret_cast<uintptr_t>((*reinterpret_cast<void***>(this))[DestroyRiftIndex + OnOverrideAssetsLoadedOffset]));
+    const int32_t RequestedAssetsOffset = FoundOffset >= static_cast<int32_t>(offsetof(FStreamableHandleView, Pad13)) && FoundOffset <= 0x80 ? FoundOffset : 0x60;
     FStreamableHandleView Handle;
-    PopulateOverrideAssets(Handle.RequestedAssets);
+    // The handle only borrows the array: GetLoadedAssets reads it and nothing frees it through the handle.
+    memcpy(reinterpret_cast<uint8_t*>(&Handle) + RequestedAssetsOffset, &RequestedAssets, sizeof(RequestedAssets));
     struct FSharedHandle
     {
         FStreamableHandleView* Object;
@@ -170,18 +161,8 @@ void ABuildingProp_AISpawner::OnOverrideAssetsLoaded()
     } const SharedHandle{ &Handle, nullptr };
     Virtual<void (*)(ABuildingProp_AISpawner*, const FSharedHandle*)>(this, DestroyRiftIndex + OnOverrideAssetsLoadedOffset)(this, &SharedHandle);
     AAthenaCreativeRift* Rift = CreativeRift;
-    UE_LOG(LogFortBuilding, Log, TEXT("ABuildingProp_AISpawner::OnOverrideAssetsLoaded: %s set %s up from %d assets"), *GetName(),
-        Rift ? *Rift->GetName() : TEXT("no rift"), Handle.RequestedAssets.Num());
-    if (UWorld* World = Rift ? Rift->GetWorld() : nullptr)
-    {
-        LogRiftNavigation(Rift, L"as its encounter starts");
-        const FWeakObjectPtr WeakRift(reinterpret_cast<UObject*>(Rift));
-        FTimerHandle TimerHandle;
-        World->GetTimerManager().SetTimer(TimerHandle, FTimerDelegate::CreateLambda([WeakRift]()
-        {
-            LogRiftNavigation(static_cast<AActor*>(WeakRift.Get()), L"30 s later");
-        }), 30.0f, false);
-    }
+    UE_LOG(LogFortBuilding, Log, TEXT("ABuildingProp_AISpawner::OnOverrideAssetsLoaded: %s set %s up from %d assets (a handle's at +0x%X%s)"), *GetName(),
+        Rift ? *Rift->GetName() : TEXT("no rift"), RequestedAssets.Num(), RequestedAssetsOffset, RequestedAssetsOffset == FoundOffset ? TEXT("") : TEXT(", not found"));
 }
 
 FVector ABuildingProp_AISpawner::GetSpawnPosition()

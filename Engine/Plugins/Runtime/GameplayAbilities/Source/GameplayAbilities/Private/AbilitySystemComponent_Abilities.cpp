@@ -3,10 +3,14 @@
 #include "Abilities/GameplayAbility.h"
 #include "Finder.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Controller.h"
 #include "Hooks.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
 #include "ReflectionParams.h"
+#include "Templates/Casts.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectIterator.h"
@@ -70,6 +74,58 @@ FString UGameplayAbility::DescribeTagRequirements(const FGameplayTagContainer& O
     return Description;
 }
 
+FString UGameplayAbility::DescribeAbilityTags() const
+{
+    FString Description;
+    if (Member_AbilityTags.IsAvailable())
+    {
+        for (const FGameplayTag& Tag : AbilityTags.GameplayTags)
+        {
+            Description += (Description.IsEmpty() ? L"" : L" ") + Tag.TagName.ToString();
+        }
+    }
+    return Description;
+}
+
+FString UGameplayAbility::DescribeBlockedAbilityTags(AController* Controller) const
+{
+    static UClass* const FortPlayerControllerClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortPlayerController");
+    FString Description;
+    if (!Controller || !FortPlayerControllerClass || !Controller->IsA(FortPlayerControllerClass) || Natives::AFortPlayerController_CanPerformActionIndex < 0 || !Member_AbilityTags.IsAvailable())
+    {
+        return Description;
+    }
+    for (const FGameplayTag& Tag : AbilityTags.GameplayTags)
+    {
+        if (!CallVirtual<bool>(Controller, Natives::AFortPlayerController_CanPerformActionIndex, &Tag))
+        {
+            Description += L" " + Tag.TagName.ToString() + L" is blocked;";
+        }
+    }
+    // A native action (UFortAbilitySystemComponent's, no ability) can be what blocks it, and isn't listed anywhere. What
+    // else is blocked tells which one: AbilityTagRelationshipMapping has ChangeEquipment block Light, Medium and Reload,
+    // Jump and Fall PreventJump and PreventMove, and a weapon's ability or a stun Sprint or Emote as well.
+    if (!Description.IsEmpty())
+    {
+        FString Others;
+        for (const TCHAR* const Name : { TEXT("Light"), TEXT("Medium"), TEXT("Heavy"), TEXT("Reload"), TEXT("Sprint"), TEXT("Emote"), TEXT("InteractSearch"), TEXT("InteractUse"), TEXT("PreventJump"), TEXT("PreventMove") })
+        {
+            const FGameplayTag Tag{ FName(*(FString(L"Gameplay.Action.Player.") + Name), FNAME_Find) };
+            if (!Tag.TagName.IsNone() && !CallVirtual<bool>(Controller, Natives::AFortPlayerController_CanPerformActionIndex, &Tag))
+            {
+                Others += FString(L" ") + Name;
+            }
+        }
+        Description += L" blocked player actions:" + Others + L";";
+    }
+    return Description;
+}
+
+bool UGameplayAbility::IsActive() const
+{
+    return Member_bIsActive.IsAvailable() && bIsActive;
+}
+
 int32_t UGameplayAbility::GetInstancingPolicyValue() const
 {
     return Member_InstancingPolicy.IsAvailable() ? static_cast<int32_t>(InstancingPolicy) : -1;
@@ -114,6 +170,13 @@ void UAbilitySystemComponent::GetOwnedGameplayTags(FGameplayTagContainer& TagCon
     }
     if (Natives::UAbilitySystemComponent_GameplayTagAssetInterface < 0 || Natives::IGameplayTagAssetInterface_GetOwnedGameplayTagsIndex < 0)
     {
+        // 8.00+, as in HasAllMatchingGameplayTags.
+        static UFunction* const Function = FindObject<UFunction>(nullptr, L"/Script/GameplayTags.GameplayTagAssetInterface:GetOwnedGameplayTags");
+        Reflection::FParams Params(Function, true);
+        if (Function && Params.Call(const_cast<UAbilitySystemComponent*>(this)))
+        {
+            TagContainer.AppendTags(Params.Take<FGameplayTagContainer>(L"TagContainer"));
+        }
         return;
     }
 
@@ -159,9 +222,9 @@ FGameplayAbilitySpec* UAbilitySystemComponent::FindAbilitySpecFromClass(UClass* 
     return nullptr;
 }
 
-void UAbilitySystemComponent::MarkAbilitySpecDirty(FGameplayAbilitySpec& Spec)
+void UAbilitySystemComponent::MarkAbilitySpecDirty(FGameplayAbilitySpec& Spec, bool WasAddOrChange)
 {
-    Natives::UAbilitySystemComponent_MarkAbilitySpecDirty(this, Spec);
+    Natives::UAbilitySystemComponent_MarkAbilitySpecDirty(this, Spec, WasAddOrChange);
 }
 
 void FGameplayAbilitySpecHandle::GenerateNewHandle()
@@ -297,9 +360,24 @@ void UAbilitySystemComponent::CancelAbilities(const FGameplayTagContainer* WithT
         }
     }
 
+    // 1.7.2 (CL-3700114, UE 4.16) doesn't reflect K2_CancelAbility, and its CancelAbilities isn't looked for (its DBNO
+    // revive is native, so Finder::ResolveDBNOReviveLive doesn't run). There the instance ends through K2_EndAbility,
+    // the engine's EndAbility on the current activation, replicated, with bWasCancelled false.
+    const bool bCanCancel = UGameplayAbility::FindStaticFunction_K2_CancelAbility() != nullptr;
+    if (!bCanCancel && !UGameplayAbility::FindStaticFunction_K2_EndAbility())
+    {
+        return;
+    }
     for (UGameplayAbility* InstanceAbility : AbilitiesToCancel)
     {
-        InstanceAbility->K2_CancelAbility();
+        if (bCanCancel)
+        {
+            InstanceAbility->K2_CancelAbility();
+        }
+        else
+        {
+            InstanceAbility->K2_EndAbility();
+        }
     }
 }
 
@@ -309,6 +387,45 @@ void UAbilitySystemComponent::ClientActivateAbilityFailed(FGameplayAbilitySpecHa
     Params.Set(L"AbilityToActivate", AbilityToActivate);
     Params.Set(L"PredictionKey", PredictionKey);
     Params.Call(this);
+}
+
+static TOptional<FActiveGameplayEffectHandle> CallApplyGameplayEffect(UAbilitySystemComponent* AbilitySystem, UFunction* Function, const wchar_t* ContextName, UClass* GameplayEffectClass, float Level,
+    UAbilitySystemComponent* Target)
+{
+    Reflection::FParams Context(GameplayEffectClass ? UAbilitySystemComponent::FindStaticFunction_MakeEffectContext() : nullptr, true);
+    if (!Function || !Context.Call(AbilitySystem))
+    {
+        return {};
+    }
+    Reflection::FParams Params(Function, true);
+    if (!Params.Set(L"GameplayEffectClass", GameplayEffectClass) || !Params.Set(L"Level", Level) || (Target && !Params.Set(L"Target", Target))
+        || !Params.CopyStruct(ContextName, Context.GetAddress(L"ReturnValue")) || !Params.Call(AbilitySystem))
+    {
+        return {};
+    }
+    return Params.Take<FActiveGameplayEffectHandle>(L"ReturnValue");
+}
+
+TOptional<FActiveGameplayEffectHandle> UAbilitySystemComponent::BP_ApplyGameplayEffectToSelf(UClass* GameplayEffectClass, float Level)
+{
+    return CallApplyGameplayEffect(this, FindStaticFunction_BP_ApplyGameplayEffectToSelf(), L"EffectContext", GameplayEffectClass, Level, nullptr);
+}
+
+TOptional<FActiveGameplayEffectHandle> UAbilitySystemComponent::BP_ApplyGameplayEffectToTarget(UClass* GameplayEffectClass, UAbilitySystemComponent* Target, float Level)
+{
+    return Target ? CallApplyGameplayEffect(this, FindStaticFunction_BP_ApplyGameplayEffectToTarget(), L"Context", GameplayEffectClass, Level, Target) : TOptional<FActiveGameplayEffectHandle>();
+}
+
+bool UAbilitySystemComponent::RemoveActiveGameplayEffect(FActiveGameplayEffectHandle Handle, int32_t StacksToRemove)
+{
+    Reflection::FParams Params(FindStaticFunction_RemoveActiveGameplayEffect(), true);
+    return Params.Set(L"Handle", Handle) && Params.Set(L"StacksToRemove", StacksToRemove) && Params.Call(this) && Params.Take<bool>(L"ReturnValue");
+}
+
+int32_t UAbilitySystemComponent::RemoveActiveEffectsWithTags(const FGameplayTagContainer& Tags)
+{
+    Reflection::FParams Params(FindStaticFunction_RemoveActiveEffectsWithTags(), true);
+    return Params.CopyStruct(L"Tags", &Tags) && Params.Call(this) ? Params.Take<int32_t>(L"ReturnValue") : 0;
 }
 
 bool UAbilitySystemComponent::RemoveActiveGameplayEffectBySourceEffect(UClass* GameplayEffect, UAbilitySystemComponent* InstigatorAbilitySystemComponent, int32_t StacksToRemove)
@@ -403,10 +520,54 @@ void UAbilitySystemComponent::InternalServerTryActiveAbility(FGameplayAbilitySpe
 #endif
 }
 
+// What the character has in hand and the montage its mesh plays. Fortnite's pawn blocks abilities from the equip
+// (Gameplay.Action.Player.ChangeEquipment) until the equip montage's end on the server, so both are in the line.
+static FString DescribeEquipment(ACharacter* Character)
+{
+    static UFunction* const GetAnimInstance = FindObject<UFunction>(nullptr, L"/Script/Engine.SkeletalMeshComponent:GetAnimInstance");
+    static UFunction* const GetCurrentActiveMontage = FindObject<UFunction>(nullptr, L"/Script/Engine.AnimInstance:GetCurrentActiveMontage");
+    static UFunction* const GetPosition = FindObject<UFunction>(nullptr, L"/Script/Engine.AnimInstance:Montage_GetPosition");
+    FString Description;
+    UProperty* const WeaponProperty = reinterpret_cast<UObject*>(Character)->GetClass()->FindPropertyByName(FName(L"CurrentWeapon", FNAME_Find));
+    if (WeaponProperty)
+    {
+        UObject* const Weapon = *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(Character) + WeaponProperty->GetOffset_ForInternal());
+        Description += L" holds " + GetNameSafe(Weapon);
+        UProperty* const EquippingProperty = Weapon ? Weapon->GetClass()->FindPropertyByName(FName(L"bIsEquippingWeapon", FNAME_Find)) : nullptr;
+        if (EquippingProperty && *(reinterpret_cast<const uint8_t*>(Weapon) + EquippingProperty->GetOffset_ForInternal()))
+        {
+            Description += L" (equipping)";
+        }
+        Description += L";";
+    }
+    static UProperty* const MeshProperty = ACharacter::StaticClass()->FindPropertyByName(FName(L"Mesh", FNAME_Find));
+    UObject* const Mesh = MeshProperty ? *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(Character) + MeshProperty->GetOffset_ForInternal()) : nullptr;
+    Reflection::FParams Instance(GetAnimInstance, true);
+    UObject* const AnimInstance = GetAnimInstance && Mesh && Instance.Call(Mesh) ? Instance.Take<UObject*>(L"ReturnValue") : nullptr;
+    Description += L" anim instance " + GetNameSafe(AnimInstance);
+    // The pawn sets the option on a server as montages start and end: 2 while one plays, 3 (no pose ticks) without.
+    UProperty* const TickOptionProperty = Mesh ? Mesh->GetClass()->FindPropertyByName(FName(L"VisibilityBasedAnimTickOption", FNAME_Find)) : nullptr;
+    if (TickOptionProperty)
+    {
+        Description += L" (tick option " + FString::FromInt(*(reinterpret_cast<const uint8_t*>(Mesh) + TickOptionProperty->GetOffset_ForInternal())) + L")";
+    }
+    Reflection::FParams Current(GetCurrentActiveMontage, true);
+    UObject* const Montage = GetCurrentActiveMontage && AnimInstance && Current.Call(AnimInstance) ? Current.Take<UObject*>(L"ReturnValue") : nullptr;
+    if (Montage)
+    {
+        Reflection::FParams Position(GetPosition, true);
+        const bool bHasPosition = GetPosition && Position.Set(L"Montage", Montage) && Position.Call(AnimInstance);
+        Description += L" plays " + GetNameSafe(Montage) + (bHasPosition ? FString::Printf(L" at %.2f s", Position.Take<float>(L"ReturnValue")) : FString());
+    }
+    return Description + L";";
+}
+
 FString UAbilitySystemComponent::DescribeActivationFailure(const FGameplayAbilitySpec& Spec) const
 {
     // The native's checks, in its order: a valid owner and avatar, an avatar that isn't a simulated proxy, the user
-    // activation inhibit, the spec's input not blocked, then the ability's owner tag requirements.
+    // activation inhibit, the spec's input not blocked, then the ability's owner tag requirements. A blocked ability tag
+    // comes from an active ability or, on Fortnite's component, from an owned tag (AbilityTagRelationshipMapping:
+    // Gameplay.Action.Player.Fall blocks InteractSearch), so both are listed.
     FString Description;
     AActor* const Owner = OwnerActor;
     Description += L"owner " + GetNameSafe(Owner);
@@ -437,7 +598,46 @@ FString UAbilitySystemComponent::DescribeActivationFailure(const FGameplayAbilit
             + L", " + FString::FromInt(Spec.ReplicatedInstances.Num() + Spec.NonReplicatedInstances.Num()) + L" instances";
         FGameplayTagContainer OwnedTags;
         GetOwnedGameplayTags(OwnedTags);
+        for (UGameplayAbility* const Instance : Spec.NonReplicatedInstances)
+        {
+            Description += Instance && Instance->IsActive() ? L" (active)" : L"";
+        }
+        for (UGameplayAbility* const Instance : Spec.ReplicatedInstances)
+        {
+            Description += Instance && Instance->IsActive() ? L" (active)" : L"";
+        }
         Description += L";" + Ability->DescribeTagRequirements(OwnedTags);
+
+        AActor* const Avatar = Member_AvatarActor.IsAvailable() ? static_cast<AActor*>(AvatarActor) : nullptr;
+        if (APawn* const Pawn = Cast<APawn>(reinterpret_cast<UObject*>(Avatar)))
+        {
+            Description += Ability->DescribeBlockedAbilityTags(Pawn->Controller);
+        }
+        if (ACharacter* const Character = Cast<ACharacter>(reinterpret_cast<UObject*>(Avatar)))
+        {
+            if (UCharacterMovementComponent* const Movement = Character->CharacterMovement)
+            {
+                Description += L" movement mode " + FString::FromInt(static_cast<int32_t>(static_cast<uint8_t>(Movement->MovementMode))) + L"/"
+                    + FString::FromInt(static_cast<int32_t>(static_cast<uint8_t>(Movement->CustomMovementMode))) + L";";
+            }
+            Description += DescribeEquipment(Character);
+        }
+        FGameplayAbilitySpecContainer& Container = const_cast<UAbilitySystemComponent*>(this)->ActivatableAbilities;
+        TStructArray<FGameplayAbilitySpec>& Items = Container.Items;
+        Description += L" active abilities:";
+        for (int32_t Index = 0; Index < Items.Num(); ++Index)
+        {
+            const FGameplayAbilitySpec& Other = Items[Index];
+            if (Other.Ability && Other.ActiveCount > 0)
+            {
+                Description += L" " + GetNameSafe(Other.Ability) + L" [" + Other.Ability->DescribeAbilityTags() + L"]";
+            }
+        }
+        Description += L"; owned tags:";
+        for (const FGameplayTag& Tag : OwnedTags.GameplayTags)
+        {
+            Description += L" " + Tag.TagName.ToString();
+        }
     }
     return Description;
 }
@@ -516,4 +716,15 @@ void UAbilitySystemComponent::ServerSetInputReleased(FGameplayAbilitySpecHandle 
     Reflection::FParams Params(StaticFunction_ServerSetInputReleased(), true);
     Params.Set(L"AbilityHandle", AbilityHandle);
     Params.Call(this);
+}
+
+void UAbilitySystemComponent::ServerSetReplicatedEvent(EAbilityGenericReplicatedEvent::Type EventType, FGameplayAbilitySpecHandle AbilityHandle, const FPredictionKey& AbilityOriginalPredictionKey, const FPredictionKey& CurrentPredictionKey)
+{
+    Reflection::FParams Params(StaticFunction_ServerSetReplicatedEvent(), true);
+    Params.Set(L"EventType", static_cast<uint8_t>(EventType));
+    Params.Set(L"AbilityHandle", AbilityHandle);
+    if (Params.CopyStruct(L"AbilityOriginalPredictionKey", &AbilityOriginalPredictionKey) && Params.CopyStruct(L"CurrentPredictionKey", &CurrentPredictionKey))
+    {
+        Params.Call(this);
+    }
 }

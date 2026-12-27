@@ -62,7 +62,8 @@ public:
     void SetNewItemCount(int32_t NewItemCount, bool bShouldShowItemToast);
     void AddNewItemCount(int32_t Count, bool bShouldShowItemToast);
     // Loads a ranged weapon's full magazine (Battle Royale's loot), and a consumable weapon's whose charges are a separate
-    // ammo item (6.21's Balloons). False for anything else.
+    // ammo item (6.21's Balloons), and the reserve of a weapon that carries its own (13.20's Flare Gun). False when nothing
+    // changed.
     bool LoadFullClip();
 
     // The entry's perks (alterations): AlterationDefinitions, their template ids ("Alteration:AID_Ele_Fire_T01"), which
@@ -82,6 +83,13 @@ public:
     DefineUProperty(float, Durability)
     DefineUProperty(int32_t, Level)
     DefineUProperty(int32_t, LoadedAmmo)
+    // 13.20+: the reserve a weapon carries itself (UFortWeaponItemDefinition::bUsesPhantomReserveAmmo).
+    DefineUProperty(int32_t, PhantomReserveAmmo)
+    static bool HasPhantomReserveAmmo() { return Member_PhantomReserveAmmo.IsAvailable(); }
+    // 13.20+: the item's look (UFortItemDefToItemVariantDataMapping: its mapping, then the mapping's variant); -1 without one.
+    DefineUProperty(int32_t, ItemVariantDataMappingIndex)
+    DefineUProperty(int32_t, PickupVariantIndex)
+    static bool HasItemVariant() { return Member_ItemVariantDataMappingIndex.IsAvailable() && Member_PickupVariantIndex.IsAvailable(); }
     DefineUProperty(FGuid, ItemGuid)
     DefineBitfieldUProperty(inventory_overflow_date)
     DefineUProperty(bool, bIsDirty)
@@ -159,12 +167,20 @@ public:
     // Its definition's MaxStackSize where the slot isn't known.
     int32_t GetMaxStackRegen();
     bool SetLoadedAmmo(int32_t NewLoadedAmmo);
+    bool SetPhantomReserveAmmo(int32_t InCount);
     bool SetDurability(float NewDurability);
+    // Whether the item is past the backpack's size (its entry's inventory_overflow_date).
+    bool SetInInventoryOverflow(bool bInInventoryOverflow);
+    // Whether the item can be dropped now (the build's own virtual, named as 21.40's): its definition's
+    // bCanBeDropped, and what the game state's mutators say of its owner (Creative's "Allow Item Drop"). The flag alone
+    // where the slot isn't known.
+    bool CanBeDropped() const;
 
     static ptrdiff_t ItemEntryOffset();
     static void HookVTables();
 
 private:
     static bool SetLoadedAmmoHK(UFortWorldItem* This, int32_t NewLoadedAmmo);
+    static bool SetPhantomReserveAmmoHK(UFortWorldItem* This, int32_t InCount);
     static bool SetDurabilityHK(UFortWorldItem* This, float NewDurability);
 };

@@ -36,6 +36,9 @@ class EAirCraftBehavior
 {
     DefineUnrealEnum(EAirCraftBehavior, FortniteGame)
     DefineUEnumValue(FlyTowardFirstCircleCenter)
+    // No bus: StartAircraftPhase spawns none (12.50 0x193EC70 reads the playlist's), but still takes the warmup pawns and
+    // sets the Aircraft phase.
+    DefineUEnumValue(NoAircraft)
 };
 
 class EAthenaGamePhaseStep
@@ -140,6 +143,15 @@ struct FPlayersLeft
     int32_t Total = 0;
 };
 
+// 21.40's FTotalPlayers (AFortGameStateAthena::GetTotalPlayers): the most players and the most bots the match had, and
+// both together. 12.60 reflects it with the same layout (Humans +0, Bots +4, Total +8).
+struct FTotalPlayers
+{
+    int32_t Humans = 0;
+    int32_t Bots = 0;
+    int32_t Total = 0;
+};
+
 class AFortGameStateAthena : public AFortGameStateZone
 {
     DefineUnrealClass(AFortGameStateAthena, FortniteGame)
@@ -179,9 +191,12 @@ public:
     // too.
     DefineUProperty(FMulticastScriptDelegate, GamePhaseStepChanged)
     static bool HasGamePhaseStep() { return Member_GamePhaseStep.IsAvailable() && Member_GamePhaseStepTimeRemaining.IsAvailable() && Member_GamePhaseStepChanged.IsAvailable(); }
+    // The game mode's SafeZonePhase, replicated as a byte.
+    DefineOptionalUProperty(uint8_t, SafeZonePhase)
     // The storm circle, replicated: the game mode's own, which it gives the game state as it spawns it (6.00 0xC364A0).
     DefineUProperty(AFortSafeZoneIndicator*, SafeZoneIndicator)
     static bool HasSafeZoneIndicator() { return Member_SafeZoneIndicator.IsAvailable(); }
+    static ptrdiff_t SafeZoneIndicatorOffset() { return Member_SafeZoneIndicator.IsAvailable() ? Member_SafeZoneIndicator.GetOffsetChecked() : -1; }
     // The world time the bus set off (StartAircraftPhase, 11.10 0x131F065).
     DefineUProperty(float, AircraftStartTime)
     static bool HasAircraftStartTime() { return Member_AircraftStartTime.IsAvailable(); }
@@ -214,6 +229,20 @@ public:
     // The most players the match had: AddToAlivePlayers (1.10 0x42A4A0) raises it to the alive players' count.
     DefineUProperty(int32_t, TotalPlayers)
     static bool HasTotalPlayers() { return Member_TotalPlayers.IsAvailable(); }
+    // The same for Epic's bots (12.00, 12.60 and 12.61 reflect it): AFortGameModeAthena::AddToAliveBots raises it to the
+    // alive bots' count (12.60 CL-13315662 +0x1933B20 writes +0x1EC8; 21.40 0x148FA5DA0), as AddToAlivePlayers
+    // (+0x1933CB0) raises TotalPlayers to the alive players' only. 0 where the build has none.
+    DefineOptionalUProperty(int32_t, TotalPlayersBots)
+    // 21.40's 0x14901A5A0, 12.60's +0x19997B0 (the reflected GetTotalPlayers' native): TotalPlayers, TotalPlayersBots
+    // and their sum. Before Epic's bots Core's own are counted into TotalPlayers itself (FCoreAthenaBotManager::UpdateCounts).
+    FTotalPlayers GetTotalPlayers() const
+    {
+        FTotalPlayers Total;
+        Total.Humans = HasTotalPlayers() ? static_cast<int32_t>(TotalPlayers) : 0;
+        Total.Bots = TotalPlayersBots;
+        Total.Total = Total.Humans + Total.Bots;
+        return Total;
+    }
     DefineUProperty(int32_t, TeamsLeft)
     // A large team game's players left on each team (index: the team less HumanPvP_Team1), which the HUD's
     // "<Team>{YourTeamAlive}</> : <EnemyTeam>{EnemyTeamAlive}</>" (3.2 0x2746410, redrawn when PlayersLeft changes) and
@@ -255,6 +284,15 @@ public:
     // the UFunction (12.00 and 12.10 have Battle Lab).
     DefineUFunction(IsBattleLabModePlaylist)
     bool IsBattleLabModePlaylist() const;
+    // The build's own: the tags of the places (biomes, points of interest) at Location, off the POI manager's grid.
+    DefineUFunction(GetPoiGridTagsForLocation)
+    FGameplayTagContainer GetPoiGridTagsForLocation(const FVector& Location) const;
+    // 14.00+: set by the game mode's ApplyPlaylistDataTables from the game data's Default.Collections.Fishing.Enabled.
+    DefineBitfieldUProperty(bFishingCollectionEnabled)
+    static bool HasFishingCollectionEnabled() { return Member_bFishingCollectionEnabled.IsAvailable(); }
+    // 14.60+, the same for Default.Collections.Character.Enabled. True without a row, which 15.00 hasn't.
+    DefineBitfieldUProperty(bCharacterCollectionEnabled)
+    static bool HasCharacterCollectionEnabled() { return Member_bCharacterCollectionEnabled.IsAvailable(); }
     // Makes Playlist the game state's, where the build keeps it. 3.5 to 6.00: CurrentPlaylistData, which replicates as
     // the pointer it is. From 6.01: CurrentPlaylistInfo's BasePlaylist, which FPlaylistPropertyArray::NetDeltaSerialize
     // (6.01 0xEF6450) sends to a connection whose last state has another PlaylistReplicationKey (every new connection
@@ -363,11 +401,14 @@ public:
     // The gravity a new pawn gets (7.30 CL-4834550 0xD4D100, which AFortGameModeAthena::FinishRestartPlayer, 0xD1A0B0,
     // asks before it gives a restarted player's pawn SetGravityJumpMultipliers): the first of the list's mutators that
     // answers, here its active gravity mutators. False when none does, or the build has none.
-    bool GetMutatorGravityData(FGravityMovementData& OutData) const;
+    // For a Pawn, where the build asks by pawn (Finder::ResolveGravityDataForPawnLive), its island's mutators come first.
+    bool GetMutatorGravityData(FGravityMovementData& OutData, const APawn* Pawn = nullptr) const;
     // The health and shield a restarted player's pawn gets from the mutators (the game's own step at the end of
     // AFortGameModeAthena::RestartPlayer): Natives::AFortGameStateAthena_ApplyMutatorHealthAndShield. Core's name
     // (21.40 has only the mutators' FortGameStateAthena_GetMutatorTrackedHealthAndShield).
     bool ApplyMutatorHealthAndShield(AController* Controller);
+    // Sets the match's game difficulty from the playlist's mutator (AFortAthenaMutator_GameDifficulty). Core's name.
+    void ApplyMutatorGameDifficulty();
     // Whether an active AFortAthenaMutator_HealthAndShield (6.01+) is in the mutator list: the playlists whose restart
     // step gives a new pawn its health and shield. Core's helper.
     bool HasActiveHealthAndShieldMutator() const;
@@ -397,6 +438,13 @@ public:
     DefineUProperty(int32_t, CurrentHighScore)
     DefineUProperty(int32_t, CurrentHighScoreTeam)
     static bool HasCurrentHighScore() { return Member_CurrentHighScore.IsAvailable() && Member_CurrentHighScoreTeam.IsAvailable(); }
+    // Whether a mutator keeps the match from giving XP (21.40 0x14901FD30), as a live event's does during its show: the
+    // quest manager's CheckForXPTriggerOnStatEvent asks it. Its loop went from the client builds, the mutators' answer
+    // stayed. Always false on a client and before 11.31.
+    bool IsBlockingXP() const;
+    // Whether a mutator of ContextActor's volume or of the match blocks building there (intact in the build). False where the
+    // build has none that can.
+    bool ShouldBlockBuilding(const AActor* ContextActor) const;
     // KillerPlayerState earned a kill: each active mutator of GameplayMutators hears of it (AFortAthenaMutator::
     // FortGameStateAthena_OnPostEarnedKill, with the player state's controller as 6.31 passes it). 21.40 names only the
     // mutators' side. By the naming of those virtuals (FortGameStateAthena_IsRespawningAllowed is what
@@ -430,6 +478,19 @@ public:
     // replication reads it, so the clients' maps stayed empty and no marker the player placed was drawn (CoreV2 #522).
     DefineUStructProperty(FGameMemberInfoArray, GameMemberInfoArray)
     static bool HasGameMemberInfoArray() { return Member_GameMemberInfoArray.IsAvailable() && FGameMemberInfo::StaticStruct(); }
+    // The numbers of the teams in the match, replicated and in rising order. UFortMiniMapTeamIndicators' colour for an
+    // enemy (7.40 0x1580E00, 11.31 0x2083450) is the entry of MinimapIconColorEnemy_MultiTeam at the enemy team's place
+    // in this list without the player's own (one less for a team above it, hence the order), with 3 teams or more and a
+    // colour for each; else every enemy has MinimapIconColorEnemy. Its writer is stripped: on 7.40, 8.51, 9.41, 10.40,
+    // 11.21 and 11.31 only the constructor, the destructor and the getter (7.40 0xD891E0, 11.31 0x1573760) take its
+    // address. On 11.21 (0x15292D0), 11.31 and 12.00 AFortAthenaMutator_SpecialEvent::ResetWinConditionProgressToZero
+    // also clears the score of each team in it, so of none.
+    DefineUProperty(TArray<uint8_t>, ActiveTeamNums)
+    static bool HasActiveTeamNums() { return Member_ActiveTeamNums.IsAvailable(); }
+    // Core's name (Epic's writer is not in the client builds): TeamNum into ActiveTeamNums, as a player or bot becomes a
+    // game member. No team leaves the list again: the colours go by the place in it and by its length, so in a match of
+    // many teams the enemies would change colour as the last few teams are left (11.00+: a dead bot is no member).
+    void AddActiveTeamNum(uint8_t TeamNum);
     // 8.30's Reboot Vans (replicated): their places, states and cooldowns. The server's writer is stripped (only the game
     // state's constructor and destructor touch the array), so the clients had no vans on their map.
     DefineUStructProperty(FSpawnMachineRepDataArray, SpawnMachineRepData)
@@ -443,6 +504,10 @@ public:
     // another squad or team is removed first, as the clients only hear of added and removed items. Nothing on a build
     // without the array, for a player state without a valid UniqueId, or when the player has no squad yet.
     void AddPlayerStateToGameMemberInfo(AFortPlayerStateAthena* PlayerState);
+    // An item for the clients only, in team 0 and squad 0 (Core's name): each client's HandleGameMemberAdded then looks at
+    // PlayerState again for its teammate markers (see UFortServerBotManagerAthena::OnBotConfigured), while no team or
+    // squad map, the server's among them, lists it. RemovePlayerStateFromGameMemberInfo takes it out.
+    void AddPlayerStateIndicatorToGameMemberInfo(AFortPlayerStateAthena* PlayerState);
     // The other way (Core's name; 21.40 names none): PlayerState's item out of the array, and out of the server's team
     // and squad maps through the item's own remove (FGameMemberInfo::PreReplicatedRemove). Nothing where the remove
     // wasn't found.
@@ -454,8 +519,10 @@ public:
     // AFortGameStateAthena::GetAircraft (0x1323700): Aircrafts[AircraftIndex], null outside it.
     AFortAthenaAircraft* GetAircraft(int32_t AircraftIndex) const;
     // Epic's player bots (11.00+, Phoebe) aboard their team's aircraft, as PlacePlayersInAircraft boards the players
-    // (Core's name for the bots' half of it; 21.40's is UAthenaAIServicePlayerBots::PlacePlayerBotsInAircraft, kept
-    // here as it walks the game state's aircraft and member maps). Nothing where the build has no native bots.
+    // (Core's name for the bots' half of it; 21.40's is UAthenaAIServicePlayerBots::PlacePlayerBotsInAircraft(const
+    // TArray<AFortAthenaAircraft*>&), 0x1536BAA40, whose caller is compiled out of the client). 11.x-13.00 have no
+    // UAthenaAIServicePlayerBots (their bot manager is UFortServerBotManagerAthena, whose PlayerBots only a finder
+    // locates), so it stays here, walking the bot controllers. Nothing where the build has no native bots.
     void PlaceBotsInAircraft();
     // As the drop ends, Epic's player bots still aboard leave through their own UFortAthenaBTService_JumpOffBus, as
     // OnAircraftExitedDropZone forces the players out (Core's name; 21.40's is UAthenaAIServicePlayerBots::
@@ -464,6 +531,25 @@ public:
     // The bots' squads where they leave the warmup without a bus (PlaceBotsInAircraft gives them theirs otherwise): each in
     // its team's squad and the squad's map. How many are in the map.
     int32_t AddBotsToSquads(const TArray<AActor*>& Bots);
+
+    // The playlist's timer (replicated): the server world time it runs out, -1 while none runs. Each client's
+    // OnRep_PlaylistEndTime (12.50 0x1979F20, nothing on the authority) runs its own one-second countdown from it and
+    // broadcasts FinalCountdownStarted/Tick/Finished over the last TotalFinalCountdownTime seconds, which the LTM
+    // countdown widgets (ULTMCountdownWidgetBase, Operation: Payload's UraniumRoundCountdown) show.
+    DefineUProperty(float, PlaylistEndTime)
+    // AFortGameStateAthena::StartPlaylistTimer(float AmountOfTime, bool bUseExistingTimer), intact on the server where
+    // the build has it (12.50 0x1984230, found by its log line): PlaylistSecondsRemainingCount and PlaylistEndTime from
+    // AmountOfTime (the playlist's TimedWinConditionTime when it is 0 or less). 12.50's callers: the game mode's timed
+    // win condition (0x1984180) and AFortAthenaMutator_SpecialEvent::SetMatchTime (0x1B05410).
+    static bool HasPlaylistTimer();
+    void StartPlaylistTimer(float AmountOfTime, bool bUseExistingTimer);
+    // The timer's callback, each second (21.40 0x149030220): it ends a timed match. Stripped from 12.50 on
+    // (HookCallSites); 12.00 has Epic's body (0x1806790).
+    void OnServerPlaylistTimerLooped();
+    // The seconds left when it was paused, as the match ended or by a mutator; -1 while it runs.
+    DefineUProperty(float, SafeZonePauseTime)
+    // 21.40's AFortGameStateAthena::StopPlaylistTimer (0x14903F0B0); 12.50 inlines it into EndPlay (0x1961E79).
+    void StopPlaylistTimer();
 
     // From 6.20: AddManagedCharacterMovementComponent and RemoveManagedCharacterMovementComponent hand a character's
     // movement to the active AI mutator before AFortGameState's own list; the mutator's two are stripped, and their

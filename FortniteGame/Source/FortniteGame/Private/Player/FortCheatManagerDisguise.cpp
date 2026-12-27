@@ -1310,7 +1310,7 @@ static void FollowDisguises()
     FollowDisguisesWorld = World;
     if (World)
     {
-        World->GetTimerManager().SetTimer(FollowDisguisesHandle, FTimerDelegate::CreateLambda([]()
+        World->GetTimerManager().SetTimer(FollowDisguisesHandle, FTimerDelegate::CreateWeakLambda(World, []()
         {
             for (FDisguise& Disguise : Disguises)
             {
@@ -1686,25 +1686,13 @@ static void WearLoadoutCosmetic(AFortPlayerControllerAthena* Controller, FSkin* 
     if (Pawn && Pawn->HasCustomizationLoadout())
     {
         *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(Pawn->GetCosmeticLoadout()) + Offset) = Cosmetic;
-        if (UFunction* OnRepLoadout = AFortPlayerPawnAthena::FindCosmeticLoadoutOnRep())
-        {
-            Reflection::FParams Params(OnRepLoadout);
-            Params.Call(Pawn);
-        }
+        Pawn->CallCosmeticLoadoutOnRep();
         Pawn->ForceNetUpdate();
     }
 
     if (Slot->GetFName() == FName(L"Pickaxe", FNAME_Find))
     {
-        // The harvesting tool the loadout's pickaxe gives (GetLoadoutPickaxe) takes the inventory's one's place.
-        const FFortItemEntry* const Old = Controller->FindPickaxeEntry(nullptr);
-        const UFortWorldItemDefinition* const NewTool = Controller->GetLoadoutPickaxe();
-        if (Old && NewTool && static_cast<UFortItemDefinition*>(Old->ItemDefinition) != NewTool)
-        {
-            const FGuid OldGuid = Old->ItemGuid;
-            Controller->RemoveInventoryItem(OldGuid, 1, true, true);
-            Controller->GiveLoadoutPickaxe();
-        }
+        Controller->SwapLoadoutPickaxe();
     }
     if (Slot->GetFName() == FName(L"Backpack", FNAME_Find))
     {
@@ -2369,7 +2357,7 @@ static void StartScaleReplicationTimer(AActor* Actor)
     }
     StopScaleReplicationTimer();
     ScaleReplicationsWorld = World;
-    World->GetTimerManager().SetTimer(ScaleReplicationsHandle, FTimerDelegate::CreateLambda([]() { TickScaleReplications(); }), ScaleReplicationInterval, true);
+    World->GetTimerManager().SetTimer(ScaleReplicationsHandle, FTimerDelegate::CreateWeakLambda(World, []() { TickScaleReplications(); }), ScaleReplicationInterval, true);
 }
 
 static void ReplicateScale(AActor* Actor)
@@ -2848,7 +2836,7 @@ static void KeepPossessionViews()
     PossessionViewWorld = World;
     if (World)
     {
-        World->GetTimerManager().SetTimer(PossessionViewHandle, FTimerDelegate::CreateLambda([]()
+        World->GetTimerManager().SetTimer(PossessionViewHandle, FTimerDelegate::CreateWeakLambda(World, []()
         {
             for (FPossession& Possession : Possessions)
             {
@@ -3148,11 +3136,7 @@ void UFortCheatManager::PossessPlayer(const FString& Arguments)
     if (OwnerLoadout.IsValid())
     {
         FFortAthenaLoadout::StaticStruct()->CopyScriptStruct(AthenaTarget->GetCosmeticLoadout(), OwnerLoadout.GetStructMemory());
-        if (UFunction* OnRepLoadout = AFortPlayerPawnAthena::FindCosmeticLoadoutOnRep())
-        {
-            Reflection::FParams Params(OnRepLoadout);
-            Params.Call(AthenaTarget);
-        }
+        AthenaTarget->CallCosmeticLoadoutOnRep();
     }
     Target->ForceNetUpdate();
 
@@ -3245,6 +3229,12 @@ namespace
     {
         DefineUnrealStruct(FInterpOffset, FortniteGame)
         DefineUStructArrayProperty(FInterpOffsetData, SamplePoints)
+    };
+
+    // 15.00's sand tunnelling mound (B_SurfaceChange_Sand_BurrowedMound's native parent). An older build has no such class.
+    class ABuildingGameplayActorSandMoundType : public UObject
+    {
+        DefineUnrealClass(ABuildingGameplayActorSandMound, FortniteGame)
     };
 
     // UFortCameraMode_ThirdPerson: the camera sits CameraSpaceForwardDistance along the view (-280 in
@@ -3725,11 +3715,14 @@ static void ScanDisguises(UWorld* World, APawn* LocalPawn)
         {
             continue;
         }
+        // The game's own hidden pawns aren't disguises (#1245): GA_SurfaceChange_Sand_Burrowed hides the pawn and attaches a
+        // mound it owns, whose bounds take in its sand trail, so the camera pulled back while the player moved.
         const TArray<AActor*> Attached = reinterpret_cast<AActorAttachments*>(Pawn)->GetAttachedActors();
         for (int32_t AttachedIndex = 0; AttachedIndex < Attached.Num(); ++AttachedIndex)
         {
             AActor* Child = Attached[AttachedIndex];
-            if (Child && Child->GetOwner() == Pawn && !Child->bHidden && !IsA(Child, APawn::StaticClass()) && !IsA(Child, AFortWeapon::StaticClass()))
+            if (Child && Child->GetOwner() == Pawn && !Child->bHidden && !IsA(Child, APawn::StaticClass()) && !IsA(Child, AFortWeapon::StaticClass())
+                && !IsA(Child, ABuildingGameplayActorSandMoundType::StaticClass()))
             {
                 Consider(Child, Pawn);
             }

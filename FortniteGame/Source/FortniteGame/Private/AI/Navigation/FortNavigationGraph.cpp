@@ -14,6 +14,7 @@
 #include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Math/Transform.h"
+#include "Packed.h"
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
@@ -350,6 +351,17 @@ bool AFortNavigationGraph::ResolveNatives()
             // stores, then call; lea rcx, [rsi+70h]; mov [rsi+68h], rbx.
             Reserve = Reserve ? Reserve : FindPattern(Site, Site + 0x20, { 0xE8, -1, -1, -1, -1, 0x48, 0x8D, -1, 0x70, 0x48, 0x89, -1, 0x68 });
             bConstructPathSearch = Reserve && FindPattern(Reserve, Reserve + 0x20, { 0x48, 0x89, -1, 0x68 }) && PathSearchSize == 0x90;
+        }
+        // 15.00 (CL-14835335 0x1DE0441, 0x1DE8EF4) calls the node pool's constructor and inlines the rest: mov ecx, 90h;
+        // mov [rdi+38h], rbx; call operator new ... call NodePool's constructor; lea rcx, [rbx+70h]; mov [rbx+68h], rsi
+        // (OpenList); lea rdx, [rbx+68h]; ...; mov [rcx+18h], rdx.
+        const std::initializer_list<int32_t> OpenListLayout = { 0xE8, -1, -1, -1, -1, 0x48, 0x8D, -1, 0x70, 0x48, 0x89, -1, 0x68, 0x48, 0x8D, -1, 0x68 };
+        for (uintptr_t Site = bConstructPathSearch ? 0 : FindPattern(Finder::TextBegin(), Finder::TextEnd(), OpenListLayout); Site && !bConstructPathSearch; Site = FindPattern(Site + 1, Finder::TextEnd(), OpenListLayout))
+        {
+            // The pool's own FirstFreeIndex, Elements at +0x10: mov dword [rbx+30h], -1 (0x1DCDC93).
+            const uintptr_t PoolConstructor = FirstCallTarget(Site, 5);
+            bConstructPathSearch = PoolConstructor && FindPattern(PoolConstructor, PoolConstructor + 0x60, { 0xC7, 0x43, 0x30, 0xFF, 0xFF, 0xFF, 0xFF })
+                && FindPattern(Site - 0x30, Site, { 0xB9, 0x90, 0x00, 0x00, 0x00 }) && PathSearchSize == 0x90;
         }
     }
     uintptr_t FloodFill = FindUnique({ 0x40, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0xF9, 0x4D, 0x8B, 0xF0, 0x48, 0x8B, 0x89 });
@@ -752,8 +764,24 @@ int32_t AFortNavigationGraph::LoadTerrainCells(UWorld* World)
 #endif
 }
 
+// Whether the build's cells are FNavGraphCell. GetCellIndex (7.40 0xBF5C00, 14.20 0x1D9E1A0) fills a new block's: mov rax,
+// [rsi+58h] (Cells); lea rcx, [rdi+rdi*4]; inc ebp; movups [rax+rcx*4], xmm0; mov [rax+rcx*4+10h], r12d. Older builds have
+// other code there and are taken as they are; one after 14.20 must show it.
+static bool AreCellsKnown()
+{
+    constexpr uint32_t LastReadChangelist = 14354056;
+    const uintptr_t Function = reinterpret_cast<uintptr_t>(Natives::FNavGraphCells_GetCellIndex);
+    return Packed::Changelist() <= LastReadChangelist
+        || (Function && FindPattern(Function, Function + 0x180, { 0x48, 0x8B, 0x46, 0x58, 0x48, 0x8D, 0x0C, 0xBF, 0xFF, 0xC5, 0x0F, 0x11, 0x04, 0x88, 0x44, 0x89, 0x64, 0x88, 0x10 }));
+}
+
 int32_t AFortNavigationGraph::DecodeTerrainCells(UWorld* World)
 {
+    if (!AreCellsKnown())
+    {
+        UE_LOG(LogFortNavigation, Warning, TEXT("AFortNavigationGraph: the build's cells aren't as Core knows them: the terrain isn't decoded"));
+        return 0;
+    }
     int32_t Loaded = 0;
     for (TObjectIterator<AFortWorldSettings> It; It; ++It)
     {

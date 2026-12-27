@@ -7,6 +7,8 @@
 #include "UObject/WeakObjectPtr.h"
 
 class AFortGameModeAthena;
+class AFortAthenaAIBotController;
+class UBotELOSpawningInfo;
 
 // The match's spawning infos of the bots mutator (11.00+), which InitializeMMRInfos fills; with none no bot spawns.
 // 11.00-12.10 reflect it as FMMRSpawingInfo; 12.21 (CL-12353830) renames it FMMRSpawningBotsRuntimeInfo (same
@@ -76,6 +78,8 @@ public:
     static void ApplyMatchAverageMMR(const class FJsonObject* MatchOptions);
     // Core's: whether this is the mutator SpawnPhoebeMutator placed on a playlist Epic gave no bots (11.00+).
     bool IsForced() const;
+    // Core's: whether World's match has such a mutator.
+    static bool HasForced(class UWorld* World);
     // Core's: hands the forced mutator (if any) to the game mode's spawning policy manager, as its
     // OnGameplayMutatorRegistered would; a no-op when there is none or it already has it.
     static void RegisterForcedMutatorWith(class AFortAthenaSpawningPolicyManager* PolicyManager);
@@ -88,10 +92,27 @@ public:
     // UnpauseWarmupFailSafe, the FTimerManager callback the spawning update arms in the warmup
     // (Phoebe.UnpauseWarmupFailSafeTime, 60 s). Both restored: the build's body, then the game mode's warmup goes on.
     static void HookWarmupUnpause();
+    // 13.00 (CL-13649278): the spawning policy's own spawn (0x1F26AB0) calls OnAllBotsSpawned's slot after each actor, but
+    // this class's spawn override (slot 0x1A2, 0x1EB5FB0) spawns a FortAthenaAISpawnerData's bots with
+    // UFortServerBotManagerAthena::SpawnAI and returns without it, so only the fail safe ended the warmup's wait and the
+    // bots stood still for its 60 s. Epic's server most likely makes the same call after SpawnAI there; the override is
+    // intact, so Core makes it for each such bot from the stripped getter its affiliation component asks
+    // (UFortServerBotManagerAthena::GetServerBotManagerForAffiliation), the tick after, once SpawnAI is through.
+    // The same override drops the UBotELOSpawningInfo it spawns for: the generic path hands the bot to the info's
+    // PostActorSpawn, which configures it with the skill of its MMR bracket (PhoebeMMRSpawning), but SpawnAI's bots all kept
+    // the 1400 of BP_AISpawnerComp_SkillSet_Phoebe, whatever the match's average MMR. 21.40 gives it to them after the spawn
+    // (UAthenaAIServicePlayerBots::OnPlayerBotSpawned -> AFortAthenaAIBotController::OverrideSkill), so this does too.
+    void OnBotSpawnedBySpawnAI(AFortAthenaAIBotController* LastPlayerBot);
 
 private:
+    // The info the running spawning update spawns for (Core's name): the one it stamped last in NextSpawnTime.
+    UBotELOSpawningInfo* GetSpawningInfoBeingSpawned() const;
     static inline TWeakObjectPtr<AFortAthenaMutator_Bots> ForcedMutator;
     static void OnAllBotsSpawnedHK(AFortAthenaMutator_Bots* This);
     static void UnpauseWarmupFailSafeHK(AFortAthenaMutator_Bots* This);
+    // 13.40: the spawning update marks the spawning done where it has no bots to spawn (Natives::..._SpawningDoneCalls),
+    // which clears the fail safe's timer, so the warmup has to go on from there too: ShouldPauseWarmupTime (0x200F500) asks
+    // for the pause only until then. No bots come later, and it runs once: +0x428 ends the update from then on.
+    static void SpawningDoneCall(AFortAthenaMutator_Bots* This);
     static inline void (*OnAllBotsSpawnedOG)(AFortAthenaMutator_Bots* This) = nullptr;
 };

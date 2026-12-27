@@ -11,10 +11,12 @@
 #include "UObject/ScriptDelegates.h"
 #include "UObject/Stack.h"
 
+class AFortPickup;
 class AFortWeapon;
 class UAbilitySystemComponent;
 class UAnimSequenceBase;
 class UFortMontageItemDefinitionBase;
+class UFortStormShieldComponent;
 class UFortWeaponItemDefinition;
 class UGameplayAbility;
 struct FGameplayEffectContextHandle;
@@ -36,7 +38,7 @@ private:
     DefineUProperty(float, SpeedCrouchedSprint)
 };
 
-// Who damaged a pawn and how much (AFortPawn::Damagers, transient, newest last).
+// Who damaged a pawn and how much (AFortPawn::Damagers, transient, one entry per causer in the order each first hit).
 struct FDamagerInfo
 {
     DefineUnrealStruct(FDamagerInfo, FortniteGame)
@@ -69,6 +71,7 @@ class AFortPawn : public APawn
     DefineUFunction(LaunchCharacterJump)
     DefineUFunction(IsDead)
     DefineUFunction(EquipWeaponDefinition)
+    DefineUFunction(ClientInternalEquipWeapon)
     DefineUFunction(TriggerFeedbackEvent)
     DefineUFunction(GetHealth)
     DefineUFunction(GetMaxHealth)
@@ -87,9 +90,15 @@ class AFortPawn : public APawn
 public:
     DefineUProperty(AFortWeapon*, CurrentWeapon)
     static bool HasCurrentWeapon() { return Member_CurrentWeapon.IsAvailable(); }
+    // The pickups flying to the pawn: SetPickupTarget adds one, its arrival takes it off.
+    DefineUProperty(TArray<AFortPickup*>, IncomingPickups)
+    static bool HasIncomingPickups() { return Member_IncomingPickups.IsAvailable(); }
     DefineUProperty(TArray<AFortWeapon*>, CurrentWeaponList)
     DefineUProperty(FMulticastScriptDelegate, OnDied)
     static bool HasOnDied() { return Member_OnDied.IsAvailable(); }
+    // The pawn took a hit, broadcast before its death (12.61 0x2316710: the damager is added at 0x2317F16, this follows).
+    DefineUProperty(FMulticastScriptDelegate, OnDamaged)
+    static bool HasOnDamaged() { return Member_OnDamaged.IsAvailable(); }
     // The pawn landed (FHitResult& Hit), broadcast by the game on the server too. A Blueprint delegate.
     DefineUProperty(FMulticastScriptDelegate, OnPawnLanded)
     static bool HasOnPawnLanded() { return Member_OnPawnLanded.IsAvailable(); }
@@ -109,6 +118,10 @@ public:
     DefineBitfieldUProperty(bPlayedDying)
     // Set on the server as the pawn dies (replicated: HandleIsDying).
     DefineBitfieldUProperty(bIsDying)
+    // Not on 8.51, on 9.41: the pawn of a player who left the match, left standing for a minute.
+    // AFortPlayerControllerAthena::PawnLeavingGame (9.41 0x11BF6A0) sets it as it gives the pawn to an AFortDisconnectedAIController.
+    DefineBitfieldUProperty(bIsDisconnectedPawn)
+    static bool HasIsDisconnectedPawn() { return Member_bIsDisconnectedPawn.IsAvailable(); }
     // EFortMovementStyle: Running 0, Walking 1, Charging 2, Sprinting 3 (replicated).
     DefineUProperty(uint8_t, CurrentMovementStyle)
     // The damage tags of the hit that killed the pawn.
@@ -135,6 +148,9 @@ public:
     DefineUStructProperty(FDataTableRowHandle, PawnStatHandle)
     // Its player state's movement attributes, for a player (replicated with the player state).
     DefineUProperty(UFortMovementSet*, MovementSet)
+    // Created by PostInitializeComponents on the authority outside Athena (see FortStormShieldComponent.h); null elsewhere.
+    DefineUProperty(UFortStormShieldComponent*, StormShieldComponent)
+    static bool HasStormShieldComponent() { return Member_StormShieldComponent.IsAvailable(); }
     // The god cheat's flag (UFortCheatManager::God, 3.3 0xE58C40, toggles it on the possessed pawn): the pawn's damage
     // check (3.3 0xE6AB30) makes every hit 0 while it, or bCanBeDamaged off, says so.
     DefineBitfieldUProperty(bIsInvulnerable)
@@ -185,6 +201,8 @@ public:
     // UFunction (from 4.0); nothing where the build has none.
     void LaunchCharacterJump(FVector LaunchVelocity, bool bXYOverride, bool bZOverride, bool bIgnoreFallDamage, bool bPlayFeedbackEvent);
     AFortWeapon* EquipWeaponDefinition(const UFortWeaponItemDefinition* WeaponData, const FGuid& ItemEntryGuid);
+    // The owning client equips the weapon the server has equipped; none empties its hands.
+    void ClientInternalEquipWeapon(AFortWeapon* Weapon);
     bool EquipDefaultWeapon();
     // Server: takes an ability's weapon out of the pawn's hands and its weapon list, putting the last weapon (or the
     // default one) back in hand when it was held. bDestroyWeapon false leaves the actor to whoever ends its life: an
@@ -267,4 +285,23 @@ public:
     DECLARE_FUNCTION(execMovingEmoteStopped);
     // 8.00 on: MovingEmoteStopped's exec reaches the shared stub; Core's body replaces it.
     static void HookEmoteNatives();
+
+    // Server: a player's equip whose montage stands still is ended when the montage should have (FortPawn.cpp).
+    static void BindEquipMontages(UWorld* World);
+    static void HookEquipMontageNatives();
+
+    // Server: keeps LastHitBy, as APawn::TakeDamage does, for a pawn whose killer is read from its Damagers (a bot's).
+    void BindLastHitBy();
+
+private:
+    void HandleDamaged(AController* InstigatedBy);
+    DECLARE_FUNCTION(execHandleDamaged);
+    static inline UFunction* HandleDamagedFunction = nullptr;
+    void WatchEquipMontage(bool bStarted);
+    void CheckEquipMontage();
+    void HandleEquipMontageWeaponEquipped();
+    DECLARE_FUNCTION(execHandleEquipMontageWeaponEquipped);
+    DECLARE_FUNCTION(execHandleEquipMontageStarted);
+    static inline UFunction* EquipMontageWeaponEquippedFunction = nullptr;
+    static inline UFunction* EquipMontageStartedFunction = nullptr;
 };

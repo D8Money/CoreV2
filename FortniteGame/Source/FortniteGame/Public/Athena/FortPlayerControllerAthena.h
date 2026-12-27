@@ -7,8 +7,10 @@
 #include "Items/FortItemDefinition.h"
 #include "Math/Rotator.h"
 #include "Math/Vector.h"
+#include "Misc/Optional.h"
 #include "Player/FortPlayerController.h"
 #include "Player/FortPlayerControllerZone.h"
+#include "Quests/FortQuestManager.h"
 #include "Templates/Function.h"
 #include "UObject/WeakObjectPtr.h"
 
@@ -26,7 +28,7 @@ class AFortPawn;
 class AFortPlayerPawn;
 class AFortPlayerPawnAthena;
 class AFortPlayerStateAthena;
-class APhysicsObject;
+class AFortPhysicsPawnObject;
 class UAthenaMarkerComponent;
 class UFortControllerComponent_IndicatedActorManagement;
 class UFortControllerComponent_MapDiscoverability;
@@ -244,6 +246,12 @@ public:
     DefineUProperty(UAthenaPlayerMatchReport*, MatchReport)
     // 11.00: the player's XP and accolades in the match (FortPlayerControllerAthenaXPComponent.h).
     DefineOptionalUProperty(UFortPlayerControllerAthenaXPComponent*, XPComponent)
+    // 8.00's Party Assist (replicated to the owner, OnRep_PartyAssistedMemberData; 12.50 +0x30E8): the quests the other
+    // members of the player's squad pinned. The client's challenge list shows them, UFortQuestManager::
+    // IsQuestObjectivePartyAssisted reads them (a helper sees the quest's pickups, UQuestInteractableComponent), and the
+    // assist toast looks its entry up. The server's fill is compiled out (UFortQuestManager::UpdatePartyAssistedMemberData).
+    DefineUStructArrayProperty(FPartyAssistQuestData, PartyAssistedMemberData)
+    static bool HasPartyAssistedMemberData() { return FPartyAssistQuestData::StaticStruct() && FPartyAssistObjectiveData::StaticStruct() && Member_PartyAssistedMemberData.IsAvailable(); }
     // The end-of-match screen's stats (FAthenaMatchStats) and its rewards, which end its "Team Still Alive" wait.
     DefineUFunction(ClientSendMatchStatsForPlayer)
     // 1.11: the screen's place and total players, out of FAthenaMatchStats.
@@ -297,12 +305,14 @@ public:
     UFortWorldItemDefinition* GetLoadoutPickaxe();
     // 1.8: puts the class's default loadout's glider and pickaxe where the loadout, and Pawn's copy of it, have none.
     void FillEmptyLoadout(AFortPlayerPawnAthena* Pawn);
-    // Core's: the emotes the controller's and the pawn's loadouts hold (#547).
-    void LogLoadoutEmotes(AFortPlayerPawnAthena* Pawn);
     const UFortHero* GetOrInitializeHero();
     const UFortHero* SetupHero();
     void SetupBackpackSize();
     void GiveLoadoutPickaxe();
+    // The loadout's pickaxe, changed during the match, takes the old one's place. Core's name (21.40 names none).
+    void SwapLoadoutPickaxe();
+    // False in a playlist whose players start with no pickaxe (Party Royale's). Core's name (21.40 names none).
+    bool PlaylistRequiresPickaxe() const;
     // The guided tutorial's pickaxe (10.20 to 11.11), given at login, ahead of the StartingItems. Core's name (21.40
     // names none).
     void GiveTutorialPickaxe();
@@ -332,12 +342,15 @@ public:
 
     // RPCs that only fill the sender's own player state: a squadmate the player's client calls a friend (from 3.0,
     // AFortPlayerStateAthena::FriendsInSquad) and the player's Anonymous Mode setting (from 7.30, bUsingAnonymousMode),
-    // which replaced Streamer Mode (6.x to 7.20, bUsingStreamerMode).
+    // which replaced Streamer Mode (6.x to 7.20, bUsingStreamerMode), and their Anonymous Character Mode setting (10.40
+    // on hand, bUsingAnonymousCharacterMode).
     DefineUFunction(ServerSendSquadFriend)
     DefineUFunction(ServerEnableAnonymousMode)
+    DefineUFunction(ServerEnableAnonymousCharacterMode)
     DefineUFunction(ServerEnableStreamerMode)
     void ServerSendSquadFriend_Implementation(AFortPlayerStateAthena* FriendInSquad);
     void ServerEnableAnonymousMode_Implementation();
+    void ServerEnableAnonymousCharacterMode_Implementation();
     void ServerEnableStreamerMode_Implementation();
     // 9.20 on: the player's answer to the match abandon dialog (Leave Match or Continue Match), for their own player
     // state's MatchAbandonState (AFortGameModeAthena::RespondToAbandonMatch).
@@ -345,12 +358,17 @@ public:
     void ServerRespondToAbandonMatch_Implementation(bool bAbandon);
     // Where the build strips them: their _Implementation slots hold the shared empty function (7.30's ServerSendSquadFriend
     // 0x41B and ServerEnableAnonymousMode 0x419, in every Athena controller class; ServerEnableStreamerMode 7.10 0x413;
-    // ServerRespondToAbandonMatch 9.21 0x41A, 9.41 0x41C).
+    // ServerRespondToAbandonMatch 9.21 0x41A, 9.41 0x41C; ServerEnableAnonymousCharacterMode 10.40 0x45F).
     static void HookPlayerStateRpcVTables();
     // The player's pick among a mutator's offered items (12.21 Spy Games' perk panel, UInfiltrationPerkSelectionPanel::
     // OnSelectionMade). 12.21 (CL-12353830): exec 0xFFFF800960015BB0, _Implementation slot 0x493 the shared empty function.
     DefineUFunction(ServerSelectMutatorItem)
-    void ServerSelectMutatorItem_Implementation(AFortAthenaMutator* Mutator, int32_t ItemIndex);
+    // A mutator's own event to its client side (AFortGameplayMutator::OnMutatorClientEvent).
+    DefineUFunction(ClientMutatorEvent)
+    // AFortPlayerControllerZone's, whole in 14.20 (0x2B3C030): views an actor or a pawn CanSpectateActor lets through,
+    // spectating from then on where bAllowStateChange.
+    DefineUFunction(ServerSpectateActor)
+    void ServerSelectMutatorItem_Implementation(AFortAthenaMutator* Mutator, int32_t ItemIndex, int32_t PayloadData);
 
     // Creative (from 7.00; FortPlayerControllerAthenaCreative.cpp). The player's islands, replicated from their creative
     // profile, the last one they used, their rift of the hub and the island space it is linked to.
@@ -402,7 +420,7 @@ public:
     // The player's island space: the one they stand in when it is theirs to edit, else their rift's.
     AFortVolume* GetCreativeVolume();
     // Restored _Implementations (7.00's are the shared empty function: slots 0x419, 0x437, 0x439, 0x43D, 0x43F, 0x441).
-    void ServerGiveCreativeItem_Implementation(const FFortItemEntry& CreativeItem);
+    void ServerGiveCreativeItem_Implementation(const FFortItemEntry& CreativeItem, const FGuid& ItemToRemoveGuid);
     void ServerReloadCreativePlot_Implementation();
     void ServerStopSavingCreativePlot_Implementation();
     void ResetMyCurrentCreativePlot_Implementation();
@@ -422,6 +440,8 @@ public:
     // game's start is AFortMinigame::DelayedTeleportPlayer's.
     DefineUProperty(bool, bNextRespawnInAir)
     static bool HasNextRespawnInAir() { return Member_bNextRespawnInAir.IsAvailable(); }
+    DefineUProperty(FText, ClientRespawnText)
+    static bool HasClientRespawnText() { return Member_ClientRespawnText.IsAvailable(); }
     DefineUProperty(FText, ClientIslandTravelText)
     DefineUProperty(FText, ClientTravelToCreativeHubText)
     DefineUFunction(ClientStartRespawnPreparation)
@@ -429,6 +449,10 @@ public:
     // sides, then ServerRestartPlayer, the skydive, and DeathInfo cleared.
     DefineUFunction(RespawnPlayerAfterDeath)
     DefineUFunction(ServerSetRespawnData)
+    // Core's: another place for a player who waits to respawn, as the build does it for the waiting players when the safe
+    // zone changes (14.10 0x1FC5F70: SetRespawnData 0x20B4800, then the client's notice 0x2040FB0). False for a player who
+    // isn't waiting, or who is about to come back.
+    bool UpdateRespawnPlace(const FVector& Location, const FRotator& Rotation);
     static bool HasDelayedTeleport();
     bool IsDelayedTeleporting() const { return Member_bDelayedTeleporting.IsAvailable() && static_cast<bool>(bDelayedTeleporting); }
     // The HUD's texts (from 7.10), null where the build has none.
@@ -482,6 +506,14 @@ public:
     DefineUFunction(GetInventorySpace)
     int32_t GetInventorySpace() const;
     DECLARE_FUNCTION(execReduceDroppableResources);
+    // 5.41 to 7.40 have the cheat here (exec, protected); from 8.xx it is UFortCheatManager's.
+    DefineUFunction(TeleportToMapMarker)
+    static bool HasTeleportToMapMarker() { return FindStaticFunction_TeleportToMapMarker() != nullptr; }
+    void TeleportToMapMarker();
+    DECLARE_FUNCTION(execTeleportToMapMarker);
+    // Core's name: the player's own marker, by whatever the build keeps it in (the MarkerComponent, or the player state's
+    // MapIndicatorPos up to 7.40, which has no height).
+    TOptional<FVector> GetMapMarkerPosition() const;
     DECLARE_FUNCTION(execGetInventorySpace);
     DECLARE_FUNCTION(execClearDroppableItems);
     DECLARE_FUNCTION(execRemoveDroppableItems);
@@ -493,6 +525,9 @@ public:
     // Modulator's GE_Toy_SpeedAdjust comes off the player state's ability system, and a flying player stops flying through
     // the game's own ServerCreativeStopFly and ClientCreativeStopFly (#512). Nothing where the build has neither.
     void ResetCreativeMovementState();
+    // Core's too, from the same two places: the Mutator Zone's effects, which stay on the player state's ability system when
+    // the zone's own exit check refuses the player.
+    void RemoveMutatorZoneEffects();
     // AFortPlayerControllerGameplay's (7.30+) check while flying, which StartFly binds into VerifyAllowedToFlyTimerHandle
     // (FortPlayerControllerAthenaCreative.cpp). Restored where StartFly's bind takes the stripped method (#889).
     DefineUFunction(OnVerifyAllowedToFly)
@@ -517,6 +552,8 @@ public:
     // 9.00 to 9.30; 9.40 replaces it with ClientCreativePhoneCreated (12.00's client: 0x...90D124D0 slots the phone while
     // bIsCreativeModeEnabled is set).
     DefineUFunction(ClientEnsureCreativePhoneIsInProperSlot)
+    // 7.40+: the player has left the island they were on; the client's OnClientLeaveIsland takes its start panel down.
+    DefineUFunction(ClientAlertLeaveIsland)
     DefineUFunction(ClientCreativePhoneCreated)
     // 8.40 to 11.50 (BlueprintAuthorityOnly). 12.00 (CL-11556442) has no UFunction and no native writer of the bit.
     DefineUFunction(SetIsCreativeModeEnabled)
@@ -536,6 +573,11 @@ public:
     UCreativeUserContentManager* GetCreativeUserContentManager() const;
     // IsCreativeModeEnabled: the player may edit the island they are on.
     bool IsCreativeModeEnabledOnServer();
+
+    // Whether the player may create where they are (14.20 0x206E8D0): no island, Battle Lab, an island without a level
+    // save, or their edit permission. True on a build without the UFunction.
+    DefineUFunction(CanPlayerCreateInCurrentVolume)
+    bool CanPlayerCreateInCurrentVolume();
     void GrantCreativePhoneItemDefLoadedCallback();
     DECLARE_FUNCTION(execGrantCreativePhoneItemDefLoadedCallback);
     // Core's handler of OnCreativeModeEnabledChangedDelegate (bound at each Possess): the phone's load as the creative
@@ -555,6 +597,10 @@ public:
     static bool HasIsCreativeModeEnabled() { return Member_bIsCreativeModeEnabled.IsAvailable(); }
     DECLARE_FUNCTION(execHandleCreativePermissionsChanged);
     DECLARE_FUNCTION(execHandleClientVolumeChanged);
+    // Core's, bound to the volume manager's OnClientExitVolume at each Possess: ClientAlertLeaveIsland for this player.
+    void ClientAlertLeaveIsland();
+    void HandleClientExitVolume(APlayerState* Client, AFortVolume* Volume);
+    DECLARE_FUNCTION(execHandleClientExitVolume);
 
     void ClientCycleQuickBarToCreativeItem(const FGuid& CreativeItemGuid, const UFortWorldItemDefinition* CreativeItemDef);
     // Restored where the build strips both halves of the RPC (7.20: its exec, 0x175C530, calls the return-zero stub as
@@ -569,9 +615,13 @@ public:
     // CreativeIslands, which replicates to them (the rift's "Set Rift Destination" list and the island menu read it), and
     // their last used one (the profile's last_used_plot stat) into LastUsedCreativeIsland.
     void LoadCreativePlots();
+    // The player's creative profile on the server (AFortPlayerController::CreativeModeProfile), null without one.
+    UMcpProfile* GetCreativeProfile() const;
     static void ReleaseCreativePortal(AFortPlayerState* PlayerState);
     // Whether the world's match is a Creative playlist's (bEnableCreativeMode, from 6.01).
     static bool IsCreativeMatch(const UObject* WorldContextObject);
+    // Core's: the player's team goes out of the match, in this place.
+    void PlaceTeamOut(AFortGameStateAthena* GameState, int32_t Place);
     // From 7.00, where the build strips them: the Creative RPCs above, and the redirect of ServerLoadPlotForPortal's
     // stripped call.
     static void HookCreativeVTables();
@@ -617,9 +667,9 @@ public:
     // the hit here. The server's own hit handler (0x11D75D0) only queues a player-controlled pawn's hit for this RPC.
     // Its _Implementation is the shared empty function (9.21 slot 0x41E; _Validate 0x1138570 is the game's).
     DefineUFunction(SendPhysicsBallHitToServer)
-    // 21.40's signature but for the physics object (the builds' APhysicsObject, 21.40's AFortPhysicsPawnObject) and
+    // 21.40's signature but for the physics object (APhysicsObject until 13.20) and
     // ClientBallState, which Core only forward-declares and so takes by reference.
-    void SendPhysicsBallHitToServer_Implementation(APhysicsObject* PhysicsObject, const float ClientPing, APawn* HittingPawn, const FVector VelocityOfHitter, const FVector HitNormal,
+    void SendPhysicsBallHitToServer_Implementation(AFortPhysicsPawnObject* PhysicsObject, const float ClientPing, APawn* HittingPawn, const FVector VelocityOfHitter, const FVector HitNormal,
         const FTimeStampedPhysicsPawnState& ClientBallState);
 
     // 7.10's (CL-4667333) island tools (PongooDev/CoreV2#488; FortPlayerControllerAthenaCreativeIslands.cpp): Publish
@@ -686,10 +736,6 @@ private:
 public:
 
     static void HookCallSites();
-    // PawnPendingDestroy (9.00 slot 0xD6, 11.11 slot 0xD7), in the safe zones phase, where the player may not respawn: their
-    // pawn is destroyed without having died (it fell out of the world), so they leave the match. 9.00 makes
-    // RemoveFromAlivePlayers' call itself; 10.40 and 11.11 strip a call of the game mode's with the player alone.
-    static void PawnPendingDestroyRemovalCall(AFortGameModeAthena* GameMode, AFortPlayerControllerAthena* PlayerController);
     // Restores the pawn-death handler (OnPawnDied) and the Athena part of PrepareDeathReport where the build strips them
     // (1.9.1), and ServerSuicide (7.40).
     static void HookVTables();
@@ -712,11 +758,12 @@ private:
     static inline void (*ServerPlaySquadQuickChatMessage_ImplementationOG)(AFortPlayerControllerAthena* This, FAthenaQuickChatActiveEntry* ChatEntry, void* SenderID) = nullptr;
     static void ServerSendSquadFriend_ImplementationHK(AFortPlayerControllerAthena* This, AFortPlayerStateAthena* FriendInSquad);
     static void ServerEnableAnonymousMode_ImplementationHK(AFortPlayerControllerAthena* This);
+    static void ServerEnableAnonymousCharacterMode_ImplementationHK(AFortPlayerControllerAthena* This);
     static void ServerEnableStreamerMode_ImplementationHK(AFortPlayerControllerAthena* This);
     static void ServerRespondToAbandonMatch_ImplementationHK(AFortPlayerControllerAthena* This, bool bAbandon);
-    static void ServerSelectMutatorItem_ImplementationHK(AFortPlayerControllerAthena* This, AFortAthenaMutator* Mutator, int32_t ItemIndex);
+    static void ServerSelectMutatorItem_ImplementationHK(AFortPlayerControllerAthena* This, AFortAthenaMutator* Mutator, int32_t ItemIndex, int32_t PayloadData);
 
-    static void ServerGiveCreativeItem_ImplementationHK(AFortPlayerControllerAthena* This, const FFortItemEntry& CreativeItem);
+    static void ServerGiveCreativeItem_ImplementationHK(AFortPlayerControllerAthena* This, const FFortItemEntry& CreativeItem, const FGuid& ItemToRemoveGuid);
     static void ServerReloadCreativePlot_ImplementationHK(AFortPlayerControllerAthena* This);
     static void ServerStopSavingCreativePlot_ImplementationHK(AFortPlayerControllerAthena* This);
     static void ResetMyCurrentCreativePlot_ImplementationHK(AFortPlayerControllerAthena* This);
@@ -729,13 +776,11 @@ private:
     static void ServerToggleAutoRestartMinigame_ImplementationHK(AFortPlayerControllerAthena* This);
     static void ServerCreativeSetFlightSpeedIndex_ImplementationHK(AFortPlayerControllerAthena* This, int32_t Index);
     static void ServerCreativeSetFlightSprint_ImplementationHK(AFortPlayerControllerAthena* This, bool bSprint);
-    static void SendPhysicsBallHitToServer_ImplementationHK(AFortPlayerControllerAthena* This, APhysicsObject* PhysicsObject, float ClientPing, APawn* HittingPawn,
+    static void SendPhysicsBallHitToServer_ImplementationHK(AFortPlayerControllerAthena* This, AFortPhysicsPawnObject* PhysicsObject, float ClientPing, APawn* HittingPawn,
         const FVector& VelocityOfHitter, const FVector& HitNormal, const FTimeStampedPhysicsPawnState& ClientBallState);
     // The creative profile's ItemsUpdatedDelegate (its query's answer, or a command that changed its plots): the islands
     // again, and the last used one into the player's rift if it has none yet.
     void OnCreativeProfileItemsUpdated(int64_t UpdateArgument);
-    // The player's creative profile on the server (AFortPlayerController::CreativeModeProfile), null without one.
-    UMcpProfile* GetCreativeProfile() const;
 
 
     // FortPlayerControllerAthenaDeath.cpp: 1.9's AFortPlayerControllerAthena::OnPawnDied (0x42DB20), which 1.9.1 strips.

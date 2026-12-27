@@ -14,6 +14,15 @@
 
 class AFortPlayerStateAthena;
 
+// 14.30 on: the event a player's match counts for, as ClientNotifyMatchEntered takes it there.
+struct FEventTournamentIds
+{
+    DefineUnrealStruct(FEventTournamentIds, FortniteGame)
+    DefineUProperty(FString, EventId)
+    DefineUProperty(FString, WindowId)
+    DefineUProperty(FString, GroupId)
+};
+
 // The banner a Battle Royale player shows in the match (from 1.10: the elimination screen's), their loadout's.
 struct FPlayerBannerInfo
 {
@@ -32,6 +41,12 @@ class EDeathCause
     // A DBNO player who bled out, or whom the storm or a fall finished while down (ToDeathCause with bWasDBNO).
     DefineUEnumValue(DBNOTimeout)
     DefineUEnumValue(Unspecified)
+    // Removals that aren't deaths; RemoveFromAlivePlayers asks no mutator about them (12.50+).
+    DefineUEnumValue(Banhammer)
+    DefineUEnumValue(RemovedFromGame)
+    DefineUEnumValue(LoggedOut)
+    DefineUEnumValue(TeamSwitchSuicide)
+    DefineUEnumValue(WonMatch)
 };
 
 // 9.20 on: where a player's team is in the match abandon process (AFortGameModeAthena::StartMatchAbandonProcess).
@@ -80,6 +95,10 @@ struct FDeathInfo
     DefineUProperty(int32_t, DeathCircumstance)
     // 8.30 (CL-5793395) drops DeathCircumstance for the damage's tags, which its DBNO handling (0xFAD994) copies in.
     DefineUProperty(FGameplayTagContainer, DeathTags)
+    // From 14.10 (CL-14312695, 0x50 to 0x90 bytes): the gameplay tags the finisher's (or downer's) pawn and the dead
+    // player's own had, which the knock (0x207D830) asks their ability systems for (0x207DFE8, 0x207E0A3).
+    DefineUProperty(FGameplayTagContainer, FinisherOrDownerTags)
+    DefineUProperty(FGameplayTagContainer, VictimTags)
 
 public:
     static bool HasDowner() { return Member_Downer.IsAvailable(); }
@@ -88,6 +107,8 @@ public:
     static bool HasInitialized() { return Member_bInitialized.IsAvailable(); }
     static bool HasDeathCircumstance() { return Member_DeathCircumstance.IsAvailable(); }
     static bool HasDeathTags() { return Member_DeathTags.IsAvailable(); }
+    static bool HasPawnTags() { return Member_FinisherOrDownerTags.IsAvailable() && Member_VictimTags.IsAvailable(); }
+    static void GetPawnTags(AFortPawn* Pawn, FGameplayTagContainer& OutTags);
     static bool IsReadable()
     {
         return Member_FinisherOrDowner.IsAvailable() && Member_bDBNO.IsAvailable();
@@ -119,8 +140,10 @@ struct FFortRespawnData
     DefineUProperty(FVector, RespawnLocation)
     // Where a delayed Creative teleport (#497) faces the player, with its RespawnLocation.
     DefineUProperty(FRotator, RespawnRotation)
+    DefineUProperty(float, RespawnCameraDistance)
 
 public:
+    static bool HasRespawnCameraDistance() { return Member_RespawnCameraDistance.IsAvailable(); }
     static bool IsReadable()
     {
         return Member_bRespawnDataAvailable.IsAvailable() && Member_bClientIsReady.IsAvailable() && Member_bServerIsReady.IsAvailable() && Member_RespawnLocation.IsAvailable();
@@ -159,6 +182,16 @@ class ETeamMemberState
     DefineUEnumValue(None)
 };
 
+// The event of OnPawnDiedDelegate.
+struct FPawnDamageData
+{
+    DefineUnrealStruct(FPawnDamageData, FortniteGame)
+    DefineUProperty(AActor*, DamagedActor)
+    DefineUProperty(float, Damage)
+    DefineUProperty(AController*, InstigatedBy)
+    DefineUProperty(AActor*, DamageCauser)
+};
+
 // Battle Royale's player state (from 1.7.2).
 class AFortPlayerStateAthena : public AFortPlayerStateZone
 {
@@ -169,11 +202,11 @@ public:
     // copies a callout to TeamMemberState, starts the timer that ends it (0xA70710: the server sets the replicated one
     // back to None, a client its TeamMemberState) and tells the HUD (its team member state delegate).
     DefineUProperty(uint8_t, ReplicatedTeamMemberState)
-    DefineUFunction(OnRep_ReplicatedTeamMemberState)
     static bool HasTeamMemberState() { return Member_ReplicatedTeamMemberState.IsAvailable(); }
-    // 21.40's AFortPlayerStateAthena::SetTeamMemberState, server only: the callout, replicated, its OnRep run here for
-    // the timer that ends it.
+    // 21.40's AFortPlayerStateAthena::SetTeamMemberState, server only: the callout, replicated, until
+    // ResetTeamMemberState a second later.
     void SetTeamMemberState(uint8_t NewState);
+    void ResetTeamMemberState();
 
     // The player's team, copied from its AFortTeamInfo when it joins one (0x44AB80).
     DefineUProperty(EFortTeam, TeamIndex)
@@ -259,6 +292,11 @@ public:
     DefineBitfieldUProperty(bUsingAnonymousMode)
     static bool HasUsingAnonymousMode() { return Member_bUsingAnonymousMode.IsAvailable(); }
 
+    // Anonymous Character Mode (10.40 on hand): replicated to everyone, the next bit of the same byte (10.40 +0xF28 mask
+    // 0x8; bUsingAnonymousMode 0x4). Only AFortPlayerControllerAthena::ServerEnableAnonymousCharacterMode sets it.
+    DefineBitfieldUProperty(bUsingAnonymousCharacterMode)
+    static bool HasUsingAnonymousCharacterMode() { return Member_bUsingAnonymousCharacterMode.IsAvailable(); }
+
     // Streamer Mode (6.x to 7.20, before Anonymous Mode): replicated to everyone (7.10 +0xED8 mask 0x4). Only
     // AFortPlayerControllerAthena::ServerEnableStreamerMode sets it. Each client's player name (7.10 0xC8FB70) shows a
     // player of another team who has it as "Streamer" (Athena.StreamerMode_Streamer) with their PlayerId
@@ -341,7 +379,9 @@ public:
     // and TournamentUIExtensions (ShowdownScoringHUD) for any other, only with both ids (0x1A91C10), and looks only once.
     DefineUFunction(ClientNotifyMatchEntered)
     static bool TakesMatchEnteredWindow();
-    void ClientNotifyMatchEntered(const FString& EventId, const FString& EventWindowId);
+    // 13.40 (CL-14113327) adds EventGroupId, the event's eventGroup; left out on the builds without it. 14.30 (CL-14456520) has
+    // them in one struct, EventIds, with a SubGroupId that Core leaves empty: what Epic had in it isn't known.
+    void ClientNotifyMatchEntered(const FString& EventId, const FString& EventWindowId, const FString& EventGroupId);
     // Whether the match is a tournament's: its playlist a Showdown one (UFortPlaylist::IsShowdownPlaylist).
     bool IsTournamentMatch();
 
@@ -396,7 +436,7 @@ public:
     // The player state's own store of a death (6.02 0xC4A090, 6.01 0xC478B0; the 21.40 exports don't name it, the name is
     // Core's): InDeathInfo copied whole over DeathInfo and bInitialized set, which is what makes it a death to the game's
     // own code (IsPlayerDead, IsRespawningAllowed's storm rule, FinishRestartPlayer's move to the respawn place). The
-    // build's own function, called; only where Finder::ResolveSetDeathInfoLive found it (from 6.01).
+    // build's own function, called; only where Finder::ResolveSetDeathInfoLive found it (from 5.41).
     // 10.00 (CL-7704164) inlines it into its one caller (AFortPlayerStateAthena_SetDeathInfoInlined): Core's SetDeathInfo
     // does what the inlined copy does there.
     static bool HasSetDeathInfo()
@@ -405,6 +445,15 @@ public:
             && FDeathInfo::StaticStruct() != nullptr;
     }
     void SetDeathInfo(const FDeathInfo& InDeathInfo);
+    // Core's: the death of a pawn no player controller has (a player bot's, a leaver's still standing), which
+    // AFortPlayerControllerAthena::OnPawnDied stores for a player's. Returns the eliminator: the downer or InstigatedBy, by
+    // the player state, or by the pawn where there is none; null for nobody. The eliminator's client is told of the kill.
+    AActor* StoreDeath(AFortPawn* DeadPawn, AController* InstigatedBy);
+
+    // From 15.00: the bounties' Blueprints hear of the target's and the hunters' deaths by it.
+    DefineUProperty(FMulticastScriptDelegate, OnPawnDiedDelegate)
+    // Core's name: OnPawnDiedDelegate's broadcast, which no code left in the build makes.
+    void BroadcastPawnDied(AFortPawn* DeadPawn, AFortPlayerStateAthena* Eliminator, AActor* DamageCauser, float Damage);
 
     // From 6.00 (CL-4402180) the squad bar's states are the death info's: the player state's GetDeathInfo, IsPlayerDead
     // and IsSquadDead are new there, and the HUD's team member widget (UAthenaPlayerInfoBase::SetPlayerState, 6.00
@@ -444,6 +493,14 @@ public:
     // playlist's elimination points are scored in OnRep_Kills, so there the server, whose points count, calls it itself
     // (the Unreal way to run a RepNotify on the server).
     void SetKillScore(int32_t NewKillScore);
+
+    // 21.40's AFortPlayerStateAthena::IncrementKillStreak (?IncrementKillStreak@AFortPlayerStateAthena@@QEAAXXZ
+    // 0x149191760, its server body stripped to `ret 0`): one more elimination in the player's run (KillStreak, which the
+    // quest condition context reads as Athena.KillStreak), which KillStreakHandle ends the game mode's KillStreakTime
+    // later. Only where the build has both (11.00 on; Natives::AFortPlayerStateAthena_KillStreak).
+    void IncrementKillStreak();
+    // 21.40's ResetKillStreak (0x1491A79A0, client-kept: mov dword [this+10ACh], 0; ret), KillStreakHandle's timer.
+    void ResetKillStreak();
 
     // Whether the match's playlist scores its players' events: Score Royale's FirstToGoalScore (IsScoringPlaylist).
     bool IsScoringMatch();

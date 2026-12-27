@@ -1,22 +1,43 @@
 #include "pch.h"
 #include "FortGlobals.h"
+#include "Packed.h"
 #include "Abilities/FortAbilitySet.h"
+#include "Abilities/FortGameplayAbility.h"
 #include "AbilitySystemComponent.h"
 #include "AbilitySystemInterface.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
+#include "Athena/FortGameModeAthena.h"
 #include "Athena/GameDataBR.h"
+#include "Engine/Engine.h"
 #include "STW/GameDataSTW.h"
 #include "FortKismetLibrary.h"
 #include "GameFramework/Actor.h"
 #include "Heroes/FortHero.h"
 #include "Heroes/FortHeroType.h"
 #include "Hooks.h"
+#include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
+#include "ReflectionParams.h"
+#include "Templates/Casts.h"
 #include "UObject/Class.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
+
+UFortGlobals* UFortGlobals::Get()
+{
+    UObject* const Singleton = GEngine ? static_cast<UObject*>(GEngine->GameSingleton) : nullptr;
+    return Singleton && StaticClass() && Singleton->IsA(StaticClass()) ? static_cast<UFortGlobals*>(Singleton) : nullptr;
+}
+
+bool UFortGlobals::IsBROnly()
+{
+    UFunction* const Function = FindStaticFunction_IsBROnly();
+    UObject* const Default = Function && StaticClass() ? StaticClass()->GetDefaultObject(false) : nullptr;
+    Reflection::FParams Params(Function);
+    return Default && Params.Call(Default) && Params.Take<bool>(L"ReturnValue");
+}
 
 void UFortGlobals::ApplyHeroEffectsAndAbilities(UFortHero* Hero, IAbilitySystemInterface* AbilitySystem, TArray<FActiveGameplayEffectHandle>& OutEffectHandles, FScriptArray& OutAbilitySetHandles)
 {
@@ -24,33 +45,10 @@ void UFortGlobals::ApplyHeroEffectsAndAbilities(UFortHero* Hero, IAbilitySystemI
     EquipGenericPlayerAbilitySet(AbilitySystem, OutAbilitySetHandles);
 }
 
-// #1094 diagnostics (12.21 ninja took fall damage): what the game's grant gave. A ninja's class kit
-// (HCGD_Ninja's Kit_Perk_C_Ninja_MantisLeap_T01) applies GE_Perk_C_Ninja_MantisLeap_FallImmune, which owns
-// Gameplay.Status.ImmuneFallingDamage; 12.21's UFortHeroGameplayDefinition grant (CL-12353830 +0x2386CD0) is intact.
-static void LogHeroGrant(UFortHero* Hero, IAbilitySystemInterface* AbilitySystem, int32_t EffectsBefore, int32_t EffectsAfter)
-{
-#if WITH_SERVER_CODE
-    UAbilitySystemComponent* const AbilitySystemComponent = AbilitySystem ? AbilitySystem->GetAbilitySystemComponent() : nullptr;
-    AActor* const OwnerActor = AbilitySystemComponent ? AbilitySystemComponent->OwnerActor : nullptr;
-    if (!OwnerActor || OwnerActor->Role != ROLE_Authority)
-    {
-        return;
-    }
-    FGameplayTagContainer Owned;
-    AbilitySystemComponent->GetOwnedGameplayTags(Owned);
-    FGameplayTag FallImmuneTag;
-    FallImmuneTag.TagName = FName(L"Gameplay.Status.ImmuneFallingDamage", FNAME_Find);
-    UE_LOG(LogFort, Log, TEXT("ApplyHeroEffectsAndAbilities: %s's hero %s (%s): %d effects applied, falling damage immunity %s"), *GetNameSafe(OwnerActor), *GetNameSafe(Hero),
-        *GetNameSafe(Hero ? Hero->GetHeroTypeBP() : nullptr), EffectsAfter - EffectsBefore, FallImmuneTag.IsValid() && Owned.HasTag(FallImmuneTag) ? TEXT("yes") : TEXT("no"));
-#endif
-}
-
 void UFortGlobals::ApplyHeroEffectsAndAbilities(UFortCampaignHeroLoadoutItem* HeroLoadout, UFortHero* Hero, IAbilitySystemInterface* AbilitySystem, TArray<FActiveGameplayEffectHandle>& OutEffectHandles,
     FScriptArray& OutAbilitySetHandles)
 {
-    const int32_t EffectsBefore = OutEffectHandles.Num();
     ApplyHeroEffectsAndAbilitiesWithLoadoutOG(HeroLoadout, Hero, AbilitySystem, OutEffectHandles, OutAbilitySetHandles);
-    LogHeroGrant(Hero, AbilitySystem, EffectsBefore, OutEffectHandles.Num());
     EquipGenericPlayerAbilitySet(AbilitySystem, OutAbilitySetHandles);
 }
 
@@ -97,13 +95,61 @@ static void LogGrantSkipped(AActor* OwnerFallback, const TCHAR* Reason)
     }
 }
 
+#if WITH_SERVER_CODE
+// A passive ability starts once, as it is given (UFortGameplayAbility::OnGiveAbility, 21.40 0x1489FDBA0), and works on the
+// pawn it started on. The player's set is given once (bHasAll below), so one given on the warmup island kept the pawn the
+// bus replaced: 14.00's GA_Quest_Awakening_HightowerDate_VR applied Doctor Doom's awakening to it at the Victory Royale. The
+// set's passives start again on the pawn just possessed, where OnGiveAbility starts them on the server
+// (NetExecutionPolicy ServerInitiated and ServerOnly: that one alone in 14.00's set).
+// 🟡 What Epic's server does here isn't in any client exe.
+static void RestartPassiveAbilities(UAbilitySystemComponent* AbilitySystemComponent, const TArray<UClass*>& Abilities)
+{
+    // From 14.00 (CL-14211474): what the older builds' sets do when started twice wasn't read, and they lack this one.
+    if (Packed::Changelist() < 14211474 || !UFortGameplayAbility::HasActivationType())
+    {
+        return;
+    }
+    for (UClass* const AbilityClass : Abilities)
+    {
+        UFortGameplayAbility* const Default = AbilityClass ? Cast<UFortGameplayAbility>(AbilityClass->GetDefaultObject()) : nullptr;
+        const int32_t NetExecutionPolicy = Default ? Default->GetNetExecutionPolicyValue() : -1;
+        if (!Default || !(Default->ActivationType == EFortGameplayAbilityActivation::GetPassive()) || NetExecutionPolicy < 2)
+        {
+            continue;
+        }
+        FGameplayAbilitySpec* Spec = AbilitySystemComponent->FindAbilitySpecFromClass(AbilityClass);
+        if (!Spec)
+        {
+            continue;
+        }
+        const FGameplayAbilitySpecHandle Handle = Spec->Handle;
+        TArray<UGameplayAbility*> Active;
+        for (const TArray<UGameplayAbility*>* Instances : { &static_cast<const TArray<UGameplayAbility*>&>(Spec->ReplicatedInstances), &static_cast<const TArray<UGameplayAbility*>&>(Spec->NonReplicatedInstances) })
+        {
+            for (UGameplayAbility* const Instance : *Instances)
+            {
+                if (Instance && Instance->IsActive())
+                {
+                    Active.Add(Instance);
+                }
+            }
+        }
+        for (UGameplayAbility* const Instance : Active)
+        {
+            Instance->K2_EndAbility();
+        }
+        const bool bActivated = AbilitySystemComponent->TryActivateAbility(Handle);
+        UE_LOG(LogFort, Log, TEXT("InitializePlayerGameplayAbilities: the passive %s starts again on the new pawn (%d ended, %s)"), *AbilityClass->GetName(), Active.Num(), bActivated ? TEXT("active") : TEXT("not activated"));
+    }
+}
+#endif
+
 void UFortGlobals::InitializePlayerGameplayAbilities(IAbilitySystemInterface* PlayerStateOrProxy, AActor* OwnerFallback)
 {
 #if WITH_SERVER_CODE
-    // 8.00 (CL-5203069): AFortGameState::ApplyHomebaseEffectsOnPlayerSetup (0x1053430) calls ApplyHeroEffectsAndAbilities
-    // only when its subgame test (0x109C0B0, ESubGame::Campaign) passes, so in Battle Royale the restored grant there
-    // (EquipGenericPlayerAbilitySet) never ran and players had no GAS_DefaultPlayer: no jump, sprint or the rest.
-    // 7.30 (0xFF45F0) made the call in every mode. Save the World still gets the set from ApplyHeroEffectsAndAbilities.
+    // The game's own function is intact (12.61 0x1EC76E0, 12.00 0xFFFF800890851E00 in its IDB, 21.40 0x149E8C800), but
+    // its only callers left in every client exe are the bots' (21.40 AFortAthenaAIBotController::InitializeGameplayAttributes
+    // 0x1533C7190; 12.61 0x168F1D0): the player's call is server code, compiled out (see AFortPlayerController::Possess).
     if (!Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly || !PlayerStateOrProxy)
     {
         LogGrantSkipped(OwnerFallback, !PlayerStateOrProxy ? TEXT("no ability system interface") : TEXT("the campaign-only finder isn't set"));
@@ -128,12 +174,18 @@ void UFortGlobals::InitializePlayerGameplayAbilities(IAbilitySystemInterface* Pl
     // (GAS_AthenaPlayer) and the others GenericPlayerAbilitySet, by UFortGlobals::GetSubGame (0x128A980) == Athena; 8.30
     // (0x1276010) gives GenericPlayerAbilitySet only. GA_Rift_Athena_Skydive is only in GAS_AthenaPlayer on 8.40, so with
     // GAS_DefaultPlayer a rift's Abilities.Generic.Rift.Trigger found no ability and the player fell standing (#613).
-    // Core calls this only in Battle Royale and Creative (AFortGameModeAthena), the Athena sub game.
-    // 10.10 (CL-7955722) keeps the Athena set as UGameDataBR::PlayerAbilitySetBR.
+    // 10.10 (CL-7955722) keeps the Athena set as UGameDataBR::PlayerAbilitySetBR. Every other sub game gets the game
+    // data's GenericPlayerAbilitySet (21.40 UGameDataSTW::GenericPlayerAbilitySet; 12.61 its game data +0xF98).
+    // Battle Royale and Creative (AFortGameModeAthena) are the Athena sub game.
     UFortAssetManager& AssetManager = UFortAssetManager::Get();
     UFortGameData* GameData = AssetManager.GetGameData();
+    UGameDataSTW* const GameDataSTW = AssetManager.GetGameDataSTW();
     UFortAbilitySet* PlayerAbilitySet = nullptr;
-    if (UGameDataBR* GameDataBR = AssetManager.GetGameDataBR())
+    if (!AFortGameModeAthena::GetCurrent(OwnerActor))
+    {
+        PlayerAbilitySet = GameDataSTW ? GameDataSTW->GenericPlayerAbilitySet.LoadSynchronous() : GameData ? GameData->GenericPlayerAbilitySet.LoadSynchronous() : nullptr;
+    }
+    else if (UGameDataBR* GameDataBR = AssetManager.GetGameDataBR())
     {
         PlayerAbilitySet = GameDataBR->PlayerAbilitySetBR.LoadSynchronous();
     }
@@ -141,7 +193,7 @@ void UFortGlobals::InitializePlayerGameplayAbilities(IAbilitySystemInterface* Pl
     {
         PlayerAbilitySet = GameData->AthenaPlayerAbilitySet.LoadSynchronous();
     }
-    if (!PlayerAbilitySet && GameData && !AssetManager.GetGameDataSTW())
+    if (!PlayerAbilitySet && GameData && !GameDataSTW)
     {
         PlayerAbilitySet = GameData->GenericPlayerAbilitySet.LoadSynchronous();
     }
@@ -165,6 +217,10 @@ void UFortGlobals::InitializePlayerGameplayAbilities(IAbilitySystemInterface* Pl
     }
     if (bHasAll)
     {
+        if (AFortGameModeAthena::GetCurrent(OwnerActor))
+        {
+            RestartPassiveAbilities(AbilitySystemComponent, Abilities);
+        }
         return;
     }
 
@@ -181,6 +237,19 @@ void UFortGlobals::InitializePlayerGameplayAbilities(IAbilitySystemInterface* Pl
 
 void UFortGlobals::Hook()
 {
+    // 8.00 (CL-5203069) on, the exe has UFortGlobals::InitializePlayerGameplayAbilities, which gives every player the
+    // generic set on possession (Core's AFortPlayerController::Possess runs it in every sub game), and the game's
+    // ApplyHeroEffectsAndAbilities runs only for the Save the World hero (ApplyHomebaseEffectsOnPlayerSetup; its two other
+    // callers are client tooltips' UI proxy actors, 12.61 0x25657D0 and 0x512C470): nothing to add there.
+    if (Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly)
+    {
+        Log::Info(L"UFortGlobals::ApplyHeroEffectsAndAbilities: not detoured; players get the generic ability set on possession (InitializePlayerGameplayAbilities)");
+        return;
+    }
+    // Fallback before 8.00: no InitializePlayerGameplayAbilities code is left to mirror (7.40 keeps only its log string,
+    // with no reference), and the player pawn's ability system can still be its own (1.x) rather than the player
+    // state's, so the generic set goes on the ability system the game's hero grant was given, right after it. That grant
+    // runs in every mode there (7.30 ApplyHomebaseEffectsOnPlayerSetup 0xFF45F0); Epic's player grant site is compiled out.
     // 7.00 (CL-4629139) takes the hero loadout first: the detour has to read the game's arguments where they are (#472).
     if (Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesTakesHeroLoadout)
     {

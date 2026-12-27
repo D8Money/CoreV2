@@ -7,7 +7,9 @@
 #include "Athena/AI/AthenaNavSystem.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
+#include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/CoreGalileoMeshRoot.h"
+#include "Athena/CorePapayaMeshRoot.h"
 #include "Athena/CoreSnowMeshRoot.h"
 #include "Athena/FortAthenaAircraft.h"
 #include "Athena/FortAthenaMapInfo.h"
@@ -16,7 +18,14 @@
 #include "Athena/FortAthenaVehicleSpawner.h"
 #include "Athena/FortControllerComponent_MapDiscoverability.h"
 #include "Athena/FortPlaylistAthena.h"
+#if WITH_SERVER_CODE
+#include "FortDagwoodVehicle.h"
+#endif
+#include "FortGameFeaturePluginManager.h"
+#include "FortGlobals.h"
+#include "FortKismetLibrary.h"
 #include "FortRuntimeOptions.h"
+#include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
 #include "Athena/FortSafeZoneIndicator.h"
 #include "Athena/Mutators/FortAthenaMutator_Ashton.h"
@@ -26,6 +35,8 @@
 #include "Athena/Mutators/FortAthenaMutator_DadBro.h"
 #include "Athena/Mutators/FortAthenaMutator_Encounter.h"
 #include "Athena/Mutators/FortAthenaMutator_GG.h"
+#include "Athena/Mutators/FortAthenaMutator_Gibson.h"
+#include "Athena/Mutators/FortAthenaMutator_Heist.h"
 #include "Athena/Mutators/FortAthenaMutator_SpawningPolicyData.h"
 #include "Athena/FortAthenaSpawningPolicyManager.h"
 #include "Athena/Mutators/FortAthenaMutator_Wax.h"
@@ -46,16 +57,21 @@
 #include "Pawns/FortAIPawn.h"
 #include "Pawns/FortPawn.h"
 #include "Player/FortControllerComponent_Aircraft.h"
+#include "Player/FortControllerComponent_InventoryService.h"
 #include "Misc/Char.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Athena/FortGameSessionDedicatedAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
+#include "Athena/FortPlayerPawnAthena.h"
 #include "Athena/FortPlayerControllerAthenaXPComponent.h"
 #include "Creative/FortCreativePortalManager.h"
 #include "Creative/FortVolume.h"
 #include "Athena/FortPlayerStateAthena.h"
+#include "Athena/Mutators/FortAthenaMutator_Payback.h"
+#include "Athena/Mutators/FortAthenaMutator_PlayerMarker.h"
+#include "Athena/Mutators/FortAthenaMutator_RoundHelper.h"
 #include "BackendRequest.h"
 #include "Packed.h"
 #include "Building/BuildingSMActor.h"
@@ -63,16 +79,22 @@
 #include "CoreGlobals.h"
 #include "Engine/DataTable.h"
 #include "Engine/EngineTypes.h"
+#include "Engine/Level.h"
+#include "Engine/LevelStreaming.h"
 #include "Engine/NetConnection.h"
 #include "Engine/NetDriver.h"
 #include "Engine/ReplicationDriver.h"
 #include "Engine/World.h"
+#if WITH_SERVER_CODE
+#include "ArsenicCorePlayerComponent.h"
+#endif
 #include "GameFramework/Controller.h"
 #include "GameFramework/GameSession.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 #include "GameThread.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/IConsoleManager.h"
 #include "Math/Rotator.h"
 #include "Math/UnrealMathUtility.h"
@@ -96,6 +118,7 @@
 #include "Player/FortCheatManager.h"
 #include "ReflectionParams.h"
 #include "ReplicationGraph.h"
+#include "RemoteControlledPawn/FortRemoteControlledPawnAthena.h"
 #include "Templates/Casts.h"
 #include "Templates/SharedPointer.h"
 #include "Templates/UnrealTemplate.h"
@@ -108,6 +131,13 @@
 #include "UObject/UObjectIterator.h"
 #include "UObject/WeakObjectPtr.h"
 #include "Logging/LogMacros.h"
+#if WITH_SERVER_CODE
+#include "FortAthenaMutator_CobaltHighTower.h"
+#endif
+
+#if WITH_SERVER_CODE
+#include "FortPlayerConversationComponent.h"
+#endif
 
 // Core's helpers declared ahead of the members and file statics that call them.
 static void StartTimeElapsedStatEvents(AFortGameModeAthena* GameMode);
@@ -115,6 +145,10 @@ static void ReportGamePhaseStep(AFortGameModeAthena* GameMode, const wchar_t* Ev
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortGameModeAthena, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFortGameModeAthena)
+
+// 5.41 (CL-4363240): the first build whose own IsRespawningAllowed Core asks without a reflected bAllowRespawning.
+// Older 5.x game modes weren't read, so those builds keep the playlist rule (AFortGameModeAthena::IsRespawningAllowed).
+static constexpr uint32_t FirstOwnRespawnRuleChangelist = 4363240;
 
 FString AFortGameModeAthena::DefaultMatchURL()
 {
@@ -223,44 +257,33 @@ static AFortAthenaMapInfo* FindMapInfo(UWorld* World)
     return nullptr;
 }
 
-// Keeps a share of the world's placed ContainerClass between the two spawn percents, picked at random once a match,
-// and destroys the rest, picked at random. A treasure chest's are percents: the map info's TreasureChest floats
-// (Default__DefaultMapInfo_C, Value 1 on 2.4.2 to 7.00) read AthenaGameData's Default.TreasureChest rows, percents in
-// every playlist's game data of the builds read for CoreV2 #216 (2.4.2, 2.5, 3.0 to 3.5, 6.21 to 7.00): 50 and 70,
-// Blitz 80 and 90, Sky Supply 1 and 1 on 3.0 to 3.3 and 0 and 0 on 3.5. An ammo box's rows are fractions (0.65 and
-// 0.8) read through the map info's own scale (65 and 80 on 6.30), so its value is read by its size: over 1 a percent.
-// Read that way, Sky Supply's 1% of the chests was every chest.
-// Excluded: the classes of the other spawn infos (TreasureChestSpawnInfos), whose own percents roll their containers even
-// where they are children of ContainerClass.
-static void ApplySpawnPercent(UWorld* World, UClass* ContainerClass, const FScalableFloat& MinSpawnPercent, const FScalableFloat& MaxSpawnPercent, bool bPercent, const wchar_t* What,
-    const TArray<UClass*>& Excluded = TArray<UClass*>())
+// The world's placed containers. One walk of every object there is, for all the spawn percents (about 45 ms on 13.00).
+static TArray<ABuildingContainer*> GetPlacedContainers(UWorld* World)
 {
-    if (!ContainerClass)
-    {
-        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the map info has no %s class, every placed one spawns"), What);
-        return;
-    }
-    const auto ToFraction = [bPercent](float Value) { return FMath::Clamp(bPercent || Value > 1.0f ? Value / 100.0f : Value, 0.0f, 1.0f); };
-    const float MinFraction = ToFraction(MinSpawnPercent.GetValueAtLevel(0.0f));
-    const float MaxFraction = ToFraction(MaxSpawnPercent.GetValueAtLevel(0.0f));
-    const float SpawnFraction = MinFraction + (FMath::Max(MaxFraction, MinFraction) - MinFraction) * FMath::FRand();
-
     TArray<ABuildingContainer*> Containers;
     for (TObjectIterator<ABuildingContainer> It; It; ++It)
     {
         ABuildingContainer* Container = *It;
-        if (Container->GetWorld() == World && !Container->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) && Container->IsA(ContainerClass) && !Container->bDestroyed
-            && !Excluded.ContainsByPredicate([Container, ContainerClass](UClass* Other) { return Other && Other != ContainerClass && Container->IsA(Other); }))
+        if (Container->GetWorld() == World && !Container->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)))
         {
             Containers.Add(Container);
         }
     }
-    const int32_t Placed = Containers.Num();
-    const int32_t Kept = FMath::RoundToInt(static_cast<float>(Placed) * SpawnFraction);
-    for (int32_t Index = Placed - 1; Index > 0; --Index)
-    {
-        Swap(Containers[Index], Containers[FMath::Rand() % (Index + 1)]);
-    }
+    return Containers;
+}
+
+// False while a streamed level isn't in the world yet: its containers can still be at the world's origin
+// (WaitForLevelShown, Building/BuildingContainer.cpp), outside any Hot Spot, and initialize again as it is shown.
+static bool IsInShownLevel(const ABuildingContainer* Container)
+{
+    ULevel* const Level = ULevel::HasIsVisible() ? Container->GetLevel() : nullptr;
+    UWorld* const World = Level ? Container->GetWorld() : nullptr;
+    return !World || Level == World->PersistentLevel || Level->bIsVisible;
+}
+
+// Destroys the containers from FirstIndex on, as ones the match doesn't spawn. Returns how many.
+static int32_t CullContainers(const TArray<ABuildingContainer*>& Containers, int32_t FirstIndex)
+{
     // ABuildingActor's K2_DestroyActor override kills the building (bDestroyed, hidden; it replicates) rather than
     // destroying the actor. It has no loot tier from then on, as a container that rolled no loot.
     // From 10.10 a container's OnDeathServer opens it as it dies (Finder::ContainerOpensOnDestruction), unless the
@@ -272,7 +295,7 @@ static void ApplySpawnPercent(UWorld* World, UClass* ContainerClass, const FScal
         Finder::ResolveBuildingRestorationLive(ABuildingSMActor::EditingPlayerOffset());
     }
     int32_t Destroyed = 0;
-    for (int32_t Index = Kept; Index < Placed; ++Index)
+    for (int32_t Index = FirstIndex; Index < Containers.Num(); ++Index)
     {
         ABuildingContainer* Container = Containers[Index];
         const FName LootTierKey = static_cast<FName>(Container->ContainerLootTierKey);
@@ -291,7 +314,146 @@ static void ApplySpawnPercent(UWorld* World, UClass* ContainerClass, const FScal
         Container->ContainerLootTierKey = Container->bDestroyed ? FName() : LootTierKey;
         Destroyed += Container->bDestroyed ? 1 : 0;
     }
+    return Destroyed;
+}
+
+// The placed containers of ContainerClass that still stand, without the children that are of an Excluded class: a child
+// of ContainerClass, not a parent (15.00's spawn infos have Tiered_Safe_Athena and its parent Tiered_Chest_Athena).
+static TArray<ABuildingContainer*> GetStandingContainers(const TArray<ABuildingContainer*>& PlacedContainers, UClass* ContainerClass, const TArray<UClass*>& Excluded)
+{
+    TArray<ABuildingContainer*> Containers;
+    for (ABuildingContainer* const Container : PlacedContainers)
+    {
+        // An earlier spawn percent may have taken it.
+        if (!Container->IsPendingKill() && Container->IsA(ContainerClass) && !Container->bDestroyed
+            && !Excluded.ContainsByPredicate([Container, ContainerClass](UClass* Other) { return Other && Other != ContainerClass && Other->IsChildOf(ContainerClass) && Container->IsA(Other); }))
+        {
+            Containers.Add(Container);
+        }
+    }
+    return Containers;
+}
+
+// Keeps a share of the world's placed ContainerClass between the two spawn percents, picked at random once a match,
+// and destroys the rest, picked at random. A treasure chest's are percents: the map info's TreasureChest floats
+// (Default__DefaultMapInfo_C, Value 1 on 2.4.2 to 7.00) read AthenaGameData's Default.TreasureChest rows, percents in
+// every playlist's game data of the builds read for CoreV2 #216 (2.4.2, 2.5, 3.0 to 3.5, 6.21 to 7.00): 50 and 70,
+// Blitz 80 and 90, Sky Supply 1 and 1 on 3.0 to 3.3 and 0 and 0 on 3.5. An ammo box's rows are fractions (0.65 and
+// 0.8) read through the map info's own scale (65 and 80 on 6.30), so its value is read by its size: over 1 a percent.
+// Read that way, Sky Supply's 1% of the chests was every chest.
+// Excluded: the classes of the other spawn infos (TreasureChestSpawnInfos), whose own percents roll their containers even
+// where they are children of ContainerClass.
+static void ApplySpawnPercent(const TArray<ABuildingContainer*>& PlacedContainers, UClass* ContainerClass, const FScalableFloat& MinSpawnPercent, const FScalableFloat& MaxSpawnPercent, bool bPercent, const wchar_t* What,
+    const TArray<UClass*>& Excluded = TArray<UClass*>())
+{
+    if (!ContainerClass)
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the map info has no %s class, every placed one spawns"), What);
+        return;
+    }
+    const auto ToFraction = [bPercent](float Value) { return FMath::Clamp(bPercent || Value > 1.0f ? Value / 100.0f : Value, 0.0f, 1.0f); };
+    const float MinFraction = ToFraction(MinSpawnPercent.GetValueAtLevel(0.0f));
+    const float MaxFraction = ToFraction(MaxSpawnPercent.GetValueAtLevel(0.0f));
+    const float SpawnFraction = MinFraction + (FMath::Max(MaxFraction, MinFraction) - MinFraction) * FMath::FRand();
+
+    TArray<ABuildingContainer*> Containers = GetStandingContainers(PlacedContainers, ContainerClass, Excluded);
+    const int32_t Placed = Containers.Num();
+    const int32_t Kept = FMath::RoundToInt(static_cast<float>(Placed) * SpawnFraction);
+    for (int32_t Index = Placed - 1; Index > 0; --Index)
+    {
+        Swap(Containers[Index], Containers[FMath::Rand() % (Index + 1)]);
+    }
+    const int32_t Destroyed = CullContainers(Containers, Kept);
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d of %d %s spawn (%.0f%%, spawn percents %.0f-%.0f%%), %d destroyed"), Placed - Destroyed, Placed, What, SpawnFraction * 100.0f, MinFraction * 100.0f, MaxFraction * 100.0f, Destroyed);
+}
+
+// The entry of Details for VehicleClass: its own, else the first of a parent class, else null.
+static const FVehicleClassDetails* FindVehicleClassDetails(const TStructArray<FVehicleClassDetails>& Details, UClass* VehicleClass)
+{
+    const FVehicleClassDetails* Found = nullptr;
+    for (int32_t Index = 0; VehicleClass && Index < Details.Num(); ++Index)
+    {
+        UClass* DetailClass = Details[Index].GetVehicleClass();
+        if (DetailClass == VehicleClass)
+        {
+            return &Details[Index];
+        }
+        if (!Found && DetailClass && VehicleClass->IsChildOf(DetailClass))
+        {
+            Found = &Details[Index];
+        }
+    }
+    return Found;
+}
+
+// 5.0 to 7.10: the vehicles the map info's VehicleClassDetails doesn't keep in this match. These builds have the list and
+// its percents, and no code that reads it (5.41 +0x3D8, 6.00 +0x3B8: no function walks it; the same search finds 7.40's
+// ShouldSpawnVehicle, 0xD582E0), so the roll went with the server code and every placed vehicle stayed. Best guess at
+// Epic's: 7.20's ShouldSpawnVehiclePostPlaylistLoad, the oldest body a client has (0xD19C10), at the moment Core gives
+// that one. Two differences, as 5.x and 6.x paks weren't at hand: the world's vehicles are taken rather than the
+// spawner Blueprint's, and a vehicle that isn't listed stays (7.20: goes). An entry without a row keeps its vehicles too:
+// one never filled in (Value 0), and one whose row is missing (Value alone, 1: up to 1 is read as a fraction, as for the
+// ammo boxes). A row that reads 0 takes them all, as in 7.20: 14.00's paks still have the game data of modes from then,
+// Team Rumble's with no shopping cart (golf cart and Quadcrasher 10), Slide's and the tournaments' with no land vehicle.
+// The log line gives each class's percents.
+static void RollListedVehicles(AFortGameModeAthena* GameMode)
+{
+    UWorld* World = GameMode->GetWorld();
+    UClass* VehicleBaseClass = AFortAthenaVehicle::StaticClass();
+    AFortAthenaMapInfo* MapInfo = World && VehicleBaseClass ? FindMapInfo(World) : nullptr;
+    if (!MapInfo || MapInfo->VehicleClassDetails.Num() == 0)
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the map info lists no vehicles, every placed one stays"));
+        return;
+    }
+    TArray<AActor*> Vehicles;
+    for (TObjectIterator<AActor> It; It; ++It)
+    {
+        AActor* Vehicle = *It;
+        if (Vehicle->GetWorld() == World && !Vehicle->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) && Vehicle->IsA(VehicleBaseClass) && !Vehicle->IsPendingKill())
+        {
+            Vehicles.Add(Vehicle);
+        }
+    }
+    // Per vehicle class: how many were placed, and how many of them stay.
+    TMap<FName, TPair<int32_t, int32_t>> Classes;
+    // Per listed vehicle class: its minimum and maximum as the build's data gives them.
+    TMap<FName, TPair<float, float>> Percents;
+    int32_t Destroyed = 0;
+    for (AActor* Vehicle : Vehicles)
+    {
+        TPair<int32_t, int32_t>& Counts = Classes.FindOrAdd(Vehicle->GetClass()->GetFName());
+        ++Counts.Key;
+        if (const FVehicleClassDetails* Details = FindVehicleClassDetails(MapInfo->VehicleClassDetails, Vehicle->GetClass()))
+        {
+            const FScalableFloat& Min = Details->VehicleMinSpawnPercent;
+            const FScalableFloat& Max = Details->VehicleMaxSpawnPercent;
+            const float MinValue = Min.GetValueAtLevel(0.0f);
+            const float MaxValue = Max.GetValueAtLevel(0.0f);
+            Percents.FindOrAdd(Vehicle->GetClass()->GetFName()) = TPair<float, float>(MinValue, MaxValue);
+            const float Scale = MaxValue > 1.0f ? 0.01f : 1.0f;
+            const float MinPercent = FMath::Clamp(MinValue * Scale, 0.0f, 1.0f);
+            const float MaxPercent = FMath::Clamp(MaxValue * Scale, 0.0f, 1.0f);
+            const float SpawnPercent = FMath::FRand() * (MaxPercent - MinPercent) + MinPercent;
+            // Only a row can make 0 of a Value that isn't.
+            const bool bHasPercent = MaxValue > 0.0f || static_cast<float>(Max.Value) != 0.0f;
+            if (bHasPercent && SpawnPercent < FMath::FRand() && Vehicle->Destroy())
+            {
+                ++Destroyed;
+                continue;
+            }
+        }
+        ++Counts.Value;
+    }
+    FString ClassesText;
+    for (const TPair<FName, TPair<int32_t, int32_t>>& Pair : Classes)
+    {
+        ClassesText += FString::Printf(L"%s%s %d of %d", ClassesText.IsEmpty() ? L"" : L", ", *Pair.Key.ToString(), Pair.Value.Value, Pair.Value.Key);
+        const TPair<float, float>* ClassPercents = Percents.Find(Pair.Key);
+        ClassesText += ClassPercents ? FString::Printf(L" (percents %g to %g)", ClassPercents->Key, ClassPercents->Value) : FString(L" (not listed)");
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d of %d placed vehicles spawn (the map info's %d vehicle spawn percents), %d destroyed%s%s"), Vehicles.Num() - Destroyed, Vehicles.Num(),
+        MapInfo->VehicleClassDetails.Num(), Destroyed, ClassesText.IsEmpty() ? L"" : L": ", *ClassesText);
 }
 
 // The map's placed vehicles this match doesn't keep (#498). 7.20's placed vehicle spawners (Athena_VehicleSpawner_C,
@@ -303,12 +465,20 @@ static void ApplySpawnPercent(UWorld* World, UClass* ContainerClass, const FScal
 // shopping cart and golf cart (20%), the Quadcrasher (100%), the Stormwing (80%) and, as the native
 // FortAthenaJackalVehicle that no spawner spawns, the Driftboard (0%): no Driftboard stays. Not in Creative, whose
 // islands' vehicles are the players' own.
-// From 7.30 the spawners roll the playlist's percents themselves (ShouldSpawnVehicle, RollGatedPlacedVehicles), and
-// builds with neither function (1.1 to 7.10) have nothing to roll.
+// From 7.30 the spawners roll the playlist's percents themselves (ShouldSpawnVehicle, RollGatedPlacedVehicles). 5.0 to
+// 7.10 have the map info's list but neither function (RollListedVehicles), and 1.1 to 4.5 have no list to roll.
 static void ApplyVehicleSpawnPercents(AFortGameModeAthena* GameMode)
 {
-    if (!AFortGameModeAthena::HasShouldSpawnVehiclePostPlaylistLoad() || AFortPlayerControllerAthena::IsCreativeMatch(GameMode))
+    if (AFortPlayerControllerAthena::IsCreativeMatch(GameMode))
     {
+        return;
+    }
+    if (!AFortGameModeAthena::HasShouldSpawnVehiclePostPlaylistLoad())
+    {
+        if (!AFortGameModeAthena::HasShouldSpawnVehicle() && !AFortAthenaVehicleSpawner::HasNativeSpawnVehicle() && AFortAthenaMapInfo::HasVehicleClassDetails())
+        {
+            RollListedVehicles(GameMode);
+        }
         return;
     }
     UClass* SpawnerClass = FindObject<UClass>(nullptr, L"/Game/Athena/DrivableVehicles/Athena_VehicleSpawner.Athena_VehicleSpawner_C");
@@ -346,7 +516,47 @@ static void ApplyVehicleSpawnPercents(AFortGameModeAthena* GameMode)
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d of %d placed vehicles spawn (ShouldSpawnVehiclePostPlaylistLoad), %d destroyed"), Placed - Destroyed, Placed, Destroyed);
 }
 
-static void ApplySpawnPercents(AFortGameModeAthena* GameMode)
+// Whether a kind of container whose spawn percents are both 0 keeps every placed one: the playlist didn't make them 0
+// (AFortAthenaMapInfo::IsZeroedByPlaylist). Says so in the log.
+static bool KeepsAllAtZero(const FScalableFloat& MinSpawnPercent, const FScalableFloat& MaxSpawnPercent, const FString& What)
+{
+    if (MinSpawnPercent.GetValueAtLevel(0.0f) > 0.0f || MaxSpawnPercent.GetValueAtLevel(0.0f) > 0.0f)
+    {
+        return false;
+    }
+    const bool bKeepsAll = !AFortAthenaMapInfo::IsZeroedByPlaylist(MaxSpawnPercent);
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s placed %s spawns (spawn percents 0, base %g, -1 when it has no row)"), bKeepsAll ? L"every" : L"no", *What,
+        AFortAthenaMapInfo::GetBaseSpawnValue(MaxSpawnPercent));
+    return bKeepsAll;
+}
+
+// The chests of a kind kept at 0 (KeepsAllAtZero) whose loot group has rows that all weigh 0 in the match's tables: Epic's
+// data gives them neither a spawn percent nor loot, and they would open onto nothing. On 13.40 and 14.00 the faction
+// chests in Solid Gold, Close Encounters, Sneaky, 50v50SAU and Antares, and the Blue and Red ones in Knockout (Cobalt, Mira).
+static void CullChestsWithoutLoot(const TArray<ABuildingContainer*>& PlacedContainers, UClass* ContainerClass, const TArray<UClass*>& Excluded, const FString& What)
+{
+    if (!ContainerClass)
+    {
+        return;
+    }
+    const TArray<ABuildingContainer*> Containers = GetStandingContainers(PlacedContainers, ContainerClass, Excluded);
+    TArray<ABuildingContainer*> Empty;
+    for (ABuildingContainer* const Container : Containers)
+    {
+        if (Container->IsLootTierGroupZeroed())
+        {
+            Empty.Add(Container);
+        }
+    }
+    if (Empty.Num() > 0)
+    {
+        const int32_t Destroyed = CullContainers(Empty, 0);
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d of %d %s have no loot in this mode (every row of their loot group weighs 0), %d destroyed"), Empty.Num(), Containers.Num(), *What, Destroyed);
+    }
+}
+
+// The spawn percents of the match's playlist, for PlacedContainers.
+static void ApplySpawnPercents(AFortGameModeAthena* GameMode, TArray<ABuildingContainer*> PlacedContainers)
 {
     UWorld* World = GameMode->GetWorld();
     AFortAthenaMapInfo* MapInfo = AFortAthenaMapInfo::StaticClass() ? FindMapInfo(World) : nullptr;
@@ -355,21 +565,45 @@ static void ApplySpawnPercents(AFortGameModeAthena* GameMode)
         return;
     }
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the chests' and ammo boxes' spawn percents are playlist %d's"), static_cast<int32_t>(GameMode->CurrentPlaylistId));
+    // The Hot Spots' containers have percents of their own, which no client code reads, as with the others'. The places are
+    // the build's pick: AFortPoiManager::BuildPOIGrid (9.41 0x1207650, 10.40 0x1298380), from OnPlaylistDataLoaded, which
+    // the game state calls before it broadcasts OnCurrentPlaylistLoaded (9.41 0x1192754 then 0x119F380, 10.40 0x1218BFA
+    // then 0x1225580): known from the tick after that broadcast on. Its GoldenPoiPercents are the chance of none (level 0)
+    // and the weights of one, two and three places.
+    if (AFortAthenaMapInfo::HasGoldenPoiSpawnPercents() && AFortAthenaMapInfo::HasTreasureChestSpawnPercent() && AFortAthenaMapInfo::HasAmmoBoxSpawnPercent()
+        && MapInfo->GoldenPoiTreasureChestMaxSpawnPercent.GetValueAtLevel(0.0f) > 1.0f && MapInfo->GoldenPoiAmmoBoxMaxSpawnPercent.GetValueAtLevel(0.0f) > 0.0f)
+    {
+        TArray<ABuildingContainer*> GoldenContainers;
+        TArray<ABuildingContainer*> OtherContainers;
+        for (ABuildingContainer* const Container : PlacedContainers)
+        {
+            const bool bGolden = UFortKismetLibrary::IsActorWithinGoldenPOI(reinterpret_cast<UObject*>(GameMode), reinterpret_cast<AActor*>(Container));
+            (bGolden ? GoldenContainers : OtherContainers).Add(Container);
+        }
+        if (GoldenContainers.Num() > 0)
+        {
+            ApplySpawnPercent(GoldenContainers, MapInfo->TreasureChestClass, MapInfo->GoldenPoiTreasureChestMinSpawnPercent, MapInfo->GoldenPoiTreasureChestMaxSpawnPercent, true, L"Hot Spot treasure chests");
+            ApplySpawnPercent(GoldenContainers, MapInfo->AmmoBoxClass, MapInfo->GoldenPoiAmmoBoxMinSpawnPercent, MapInfo->GoldenPoiAmmoBoxMaxSpawnPercent, false, L"Hot Spot ammo boxes");
+            PlacedContainers = MoveTemp(OtherContainers);
+        }
+    }
     if (AFortAthenaMapInfo::HasTreasureChestSpawnPercent())
     {
-        ApplySpawnPercent(World, MapInfo->TreasureChestClass, MapInfo->TreasureChestMinSpawnPercent, MapInfo->TreasureChestMaxSpawnPercent, true, L"treasure chests");
+        ApplySpawnPercent(PlacedContainers, MapInfo->TreasureChestClass, MapInfo->TreasureChestMinSpawnPercent, MapInfo->TreasureChestMaxSpawnPercent, true, L"treasure chests");
     }
     if (AFortAthenaMapInfo::HasAmmoBoxSpawnPercent())
     {
-        ApplySpawnPercent(World, MapInfo->AmmoBoxClass, MapInfo->AmmoBoxMinSpawnPercent, MapInfo->AmmoBoxMaxSpawnPercent, false, L"ammo boxes");
+        ApplySpawnPercent(PlacedContainers, MapInfo->AmmoBoxClass, MapInfo->AmmoBoxMinSpawnPercent, MapInfo->AmmoBoxMaxSpawnPercent, false, L"ammo boxes");
     }
     // 12.21 and 12.30 (FFortTreasureChestSpawnInfo, FFortAmmoBoxSpawnInfo; the 21.40 PDB still has them) keep a list per
     // kind instead, read the same way: their DefaultMapInfo has Tiered_Chest_Athena at Default.TreasureChest (100%),
     // Tiered_Ammo_Athena at Default.AmmoBox (65-70%), and the two faction chests at Default.FactionTreasure, which is 0.
-    // Season 12's faction chests stood in the henchmen's bases on Epic's servers (#1083 is about their loot), so
-    // whatever brought them back is in the stripped server code too: a kind whose percents are both 0 keeps every
-    // placed one, as before. The golden POI percents (Default.TreasureChest.GoldenPoi.*: 50-70%) go with the places the
-    // game state's GoldenPoiLocationTags name, which only that code picks, so every chest gets the normal percents.
+    // Season 12's faction chests stood in the henchmen's bases on Epic's servers (#1083 is about their loot). On 13.30
+    // the default playlists' own game data (OverrideGameData, OverrideGameDataDuo, OverrideGameDataSquad) sets that row to
+    // 100, over a base of 0. So a kind at 0 keeps every placed one where the base is 0 too, and has none where the playlist
+    // made it 0: 13.30's Swap, Race, Goose, Infiltration and others have no chests or ammo boxes. The
+    // golden POI percents (Default.TreasureChest.GoldenPoi.*: 50-70%) are left alone: Default.GoldenPoi.Percents is 100 at
+    // level 0 there, so BuildPOIGrid picks no Hot Spot.
     if (AFortAthenaMapInfo::HasTreasureChestSpawnInfos())
     {
         const TStructArray<FFortTreasureChestSpawnInfo>& Infos = MapInfo->TreasureChestSpawnInfos;
@@ -382,12 +616,12 @@ static void ApplySpawnPercents(AFortGameModeAthena* GameMode)
         {
             const FFortTreasureChestSpawnInfo& Info = Infos[Index];
             const FString What = Info.TreasureChestClass ? Info.TreasureChestClass->GetName() : FString(TEXT("treasure chest"));
-            if (Info.TreasureChestMinSpawnPercent.GetValueAtLevel(0.0f) <= 0.0f && Info.TreasureChestMaxSpawnPercent.GetValueAtLevel(0.0f) <= 0.0f)
+            if (KeepsAllAtZero(Info.TreasureChestMinSpawnPercent, Info.TreasureChestMaxSpawnPercent, What))
             {
-                UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: every placed %s spawns (its spawn percents are 0, left to code the build doesn't have)"), *What);
+                CullChestsWithoutLoot(PlacedContainers, Info.TreasureChestClass, Classes, What);
                 continue;
             }
-            ApplySpawnPercent(World, Info.TreasureChestClass, Info.TreasureChestMinSpawnPercent, Info.TreasureChestMaxSpawnPercent, true, *What, Classes);
+            ApplySpawnPercent(PlacedContainers, Info.TreasureChestClass, Info.TreasureChestMinSpawnPercent, Info.TreasureChestMaxSpawnPercent, true, *What, Classes);
         }
     }
     if (AFortAthenaMapInfo::HasAmmoBoxSpawnInfos())
@@ -402,15 +636,13 @@ static void ApplySpawnPercents(AFortGameModeAthena* GameMode)
         {
             const FFortAmmoBoxSpawnInfo& Info = Infos[Index];
             const FString What = Info.AmmoBoxClass ? Info.AmmoBoxClass->GetName() : FString(TEXT("ammo box"));
-            if (Info.AmmoBoxMinSpawnPercent.GetValueAtLevel(0.0f) <= 0.0f && Info.AmmoBoxMaxSpawnPercent.GetValueAtLevel(0.0f) <= 0.0f)
+            if (KeepsAllAtZero(Info.AmmoBoxMinSpawnPercent, Info.AmmoBoxMaxSpawnPercent, What))
             {
-                UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: every placed %s spawns (its spawn percents are 0, left to code the build doesn't have)"), *What);
                 continue;
             }
-            ApplySpawnPercent(World, Info.AmmoBoxClass, Info.AmmoBoxMinSpawnPercent, Info.AmmoBoxMaxSpawnPercent, false, *What, Classes);
+            ApplySpawnPercent(PlacedContainers, Info.AmmoBoxClass, Info.AmmoBoxMinSpawnPercent, Info.AmmoBoxMaxSpawnPercent, false, *What, Classes);
         }
     }
-    ApplyVehicleSpawnPercents(GameMode);
 }
 
 static AFortGameStateAthena* AthenaGameStateOf(AFortGameModeAthena* GameMode)
@@ -434,8 +666,14 @@ namespace
         bool bPawnsBound = false;
         // ApplyContainerSpawnPercents left the spawn percents to the bus.
         bool bSpawnPercentsWaitForAircraft = false;
+        // SpawnMapItemsFromPlaylist rolled these containers (the bus rolls the later ones) and placed the llamas, for
+        // this playlist.
+        TSet<FWeakObjectPtr> PlaylistRolledContainers;
+        bool bPlaylistSpawnedLlamas = false;
+        int32_t PlaylistRolledFor = -1;
         bool bAircraftHandled = false;
-        // A player left since the last CheckMatchPlayers (HandlePlayerStateDestroyed): the game's Logout took them out of
+        // A player left since the last CheckMatchPlayers (HandlePlayerStateDestroyed), or died where the build's own handler
+        // takes them out (PrepareAlivePlayerRemoval): the game's Logout took them out of
         // the alive players, which is one of the moments the game checks the win.
         bool bPlayerLeft = false;
         // The tick after GamePhaseChanged (RunGamePhase); where it can't be bound, CheckGamePhase's.
@@ -479,6 +717,7 @@ static UFunction* CurrentPlaylistLoadedHandler = nullptr;
 static UFunction* PawnDiedHandler = nullptr;
 static UFunction* PlayerStateDestroyedHandler = nullptr;
 static UFunction* PawnDestroyedHandler = nullptr;
+static UFunction* PlayerDestroyedHandler = nullptr;
 
 static FMatchEvents& MatchEventsOf(const AFortGameModeAthena* GameMode)
 {
@@ -544,6 +783,7 @@ static void RollGatedPlacedVehicles(AFortGameModeAthena* GameMode)
     }
     int32_t Placed = 0;
     int32_t Destroyed = 0;
+    TArray<AFortAthenaVehicle*> SpawnedVehicles;
     // Per vehicle class: how many spawned, and how many of them stay.
     TMap<FName, TPair<int32_t, int32_t>> Classes;
     for (const FWeakObjectPtr& WeakVehicle : Vehicles)
@@ -563,7 +803,15 @@ static void RollGatedPlacedVehicles(AFortGameModeAthena* GameMode)
             continue;
         }
         ++Counts.Value;
+        SpawnedVehicles.Add(static_cast<AFortAthenaVehicle*>(Vehicle));
     }
+#if WITH_SERVER_CODE
+    for (AFortAthenaVehicle* const Vehicle : SpawnedVehicles)
+    {
+        Vehicle->InitServerCriticalHealth();
+    }
+    UFortDagwoodVehicleManager::MakeShareInoperable(SpawnedVehicles);
+#endif
     FString ClassesText;
     for (const TPair<FName, TPair<int32_t, int32_t>>& Pair : Classes)
     {
@@ -648,27 +896,24 @@ static void TakeGatedPlacedVehicles(AFortGameModeAthena* GameMode)
     }
 }
 
-// The signature of Class's Blueprint delegate PropertyName (its UMulticastDelegateProperty's SignatureFunction), or
-// null where the class has no such delegate.
-static const UFunction* DelegateSignature(UClass* Class, const wchar_t* PropertyName)
-{
-    const UProperty* Property = Class ? Class->FindPropertyByName(FName(PropertyName)) : nullptr;
-    return Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-        ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
-}
-
-// Core's: Epic's call to AFortAthenaMapInfo::SpawnLlamas went with the stripped server code. 3.3 keeps no call to it
-// (no call to the shared empty function has the map info as this), so it can't be redirected. The llamas are placed
-// when the bus is under way (HandleGamePhaseChanged), the match's playlist final by then: their quantity rows are
-// AthenaGameData's, which a playlist's own game data replaces (as for the spawn percents), and the match's playlist
-// comes with its assignment.
+// Core's: Epic calls AFortAthenaMapInfo::SpawnLlamas from the game mode's OnPlaylistDataLoaded, after the safe zone
+// locations (21.40 0x148FD22D3 calls 0x148F141F0, an empty body; the empty calls on the map info at 5.41 0xBF4731, 6.00
+// 0xC28971, 7.40 0xD4C321, 8.51 0xFA8153 and 10.40 0x11D1CE4 are there too). 3.3 keeps no call to it
+// (no call to the shared empty function has the map info as this), so it can't be redirected. From 4.4 the llamas are
+// placed the tick after OnCurrentPlaylistLoaded, which follows OnPlaylistDataLoaded (SpawnMapItemsFromPlaylist). Before
+// it, and where that didn't happen, when the bus is under way (HandleGamePhaseChanged), the match's playlist final by
+// then: their quantity rows are AthenaGameData's, which a playlist's own game data replaces (as for the spawn percents),
+// and the match's playlist comes with its assignment.
 //
 // The Creative hub has none (#1140): its map info is DefaultMapInfo_C too and the Creative game data
 // (AthenaCompositeGD_Creative) answers Default.Llamas.QuantityMin/Max with 100, but no Creative playlist ever had Supply
-// Llamas, so Epic's stripped caller skipped Creative-mode playlists (bEnableCreativeMode, from 6.01). Best guess: the
-// caller is gone from every build (no "SPAWNLLAMA" or LlamaQuantity reader left in 12.41), and Creative's playlists also
-// skip the aircraft (bSkipAircraft), whose phase may be where Epic placed them. Battle Lab (bEnableCreativeMode,
+// Llamas, so Epic's stripped code skipped Creative-mode playlists (bEnableCreativeMode, from 6.01; a best guess, as no
+// LlamaQuantity reader is left in 12.41). Battle Lab (bEnableCreativeMode,
 // Athena.BattleLab) keeps its llamas as before: it is a Battle Royale sandbox on its own island, not the hub.
+//
+// Party Royale has none either (#1213): its own OverrideGameData answers 100 too (13.40's and 14.00's paks),
+// next to rows that take its chests and ammunition away, and the mode has no weapons or materials to find. A best guess
+// as well: its playlists are not Creative-mode ones, so they are told by their GameType.
 static void SpawnMapLlamas(AFortGameModeAthena* GameMode)
 {
     AFortGameStateAthena* GameState = AFortAthenaMapInfo::HasLlamas() ? AthenaGameStateOf(GameMode) : nullptr;
@@ -676,6 +921,11 @@ static void SpawnMapLlamas(AFortGameModeAthena* GameMode)
     if (Playlist && UFortPlaylistAthena::HasEnableCreativeMode() && Playlist->bEnableCreativeMode && !GameState->IsBattleLabModePlaylist())
     {
         UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: no Supply Llamas, %s is a Creative-mode playlist"), *GetNameSafe(Playlist));
+        return;
+    }
+    if (Playlist && Playlist->IsSocialGameType())
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: no Supply Llamas, %s is a social playlist"), *GetNameSafe(Playlist));
         return;
     }
     if (AFortAthenaMapInfo* MapInfo = GameState ? static_cast<AFortAthenaMapInfo*>(GameState->MapInfo) : nullptr)
@@ -689,7 +939,16 @@ void AFortGameModeAthena::ApplyContainerSpawnPercents()
 #if WITH_SERVER_CODE
     // AFortAthenaMapInfo's TreasureChestClass and AmmoBoxClass with their Min/MaxSpawnPercent (from 1.7.2). The code that
     // read them is server-only and no client build has it (Core-Docs Athena-Gameplay-1.7.2.md §2.4), so every placed chest
-    // spawned: on Epic's servers 50 to 70% of them did (#205).
+    // spawned: on Epic's servers 50 to 70% of them did (#205). Still none in 12.00, 12.61 or 21.40 (the percents' names
+    // are only reflection strings). 21.40 has the function's name, AFortAthenaMapInfo::UpdateBuildingContainerSpawns
+    // (0x148F362B0, an empty body): UpdateLootForBuildingContainers calls it right after UpdateVendingMachines, so from
+    // 4.4 the containers roll where the machines do, once the match's playlist is in (SpawnMapItemsFromPlaylist). On
+    // builds that roll at the world's creation, best guess at Epic's moment: each container's
+    // ABuildingContainer::WorldReady (21.40 0x149553B60, 12.61 0xFFFF80099AC13270, 12.00 0xFFFF80089058C640, 10.40 0xFFFF800893D6D7C0, 7.40 0xFFFF8009E1262A30:
+    // the older two only set flag bits on authority, no roll), whose 21.40 Athena-game-mode block casts the game
+    // state, sets its flags and ends on OnBecomeRelevant (the bots' loot octree, not a roll: BuildingContainer.h); the
+    // world manager calls it on every placed actor just before the game
+    // mode's FinishWorldInitialization, so the roll here, one world-wide pass right after, is the same moment.
     if (FParse::Param(FCommandLine::Get(), L"SpawnAllLoot"))
     {
         return;
@@ -698,15 +957,16 @@ void AFortGameModeAthena::ApplyContainerSpawnPercents()
     // own game data replaces them: ApplyPlaylistDataTables copies its GameData over AthenaGameData ("Patched Game Data
     // with %s", 3.2 0x9AEF10, the curve table at the playlist class default +0x360), as Teams of 20's does (#238: chests
     // 60-80%, ammo boxes 75-90%). The world starts on the map URL's playlist and the match's comes with its assignment,
-    // so on those builds the percents wait for the bus, when the playlist is the match's and its game data in place
-    // (HandleGamePhaseChanged). Nobody is near the map's containers then (the bus flies at AthenaGameData's
-    // Default.Aircraft.Height, 80000 on 3.2).
+    // so on those builds the percents wait for the match's playlist (from 4.4, SpawnMapItemsFromPlaylist), else for the
+    // bus, when the playlist is the match's and its game data in place (HandleGamePhaseChanged). Nobody is near the map's
+    // containers then (the bus flies at AthenaGameData's Default.Aircraft.Height, 80000 on 3.2).
     if (Finder::ResolvePlaylistDataTablesLive())
     {
         MatchEventsOf(this).bSpawnPercentsWaitForAircraft = true;
         return;
     }
-    ApplySpawnPercents(this);
+    ApplySpawnPercents(this, GetPlacedContainers(GetWorld()));
+    ApplyVehicleSpawnPercents(this);
 #endif
 }
 
@@ -767,6 +1027,12 @@ static bool ShouldSpawnVehicleFromItemDefinition(UClass* VehicleClass)
 #endif
 }
 
+void AFortGameModeAthena::JumpToSafeZonePhase()
+{
+    Reflection::FParams Params(FindStaticFunction_JumpToSafeZonePhase(), true);
+    Params.Call(this);
+}
+
 bool AFortGameModeAthena::ShouldSpawnVehicle(UClass* VehicleClass)
 {
 #if WITH_SERVER_CODE
@@ -795,21 +1061,7 @@ bool AFortGameModeAthena::ShouldSpawnVehicle(UClass* VehicleClass)
         {
             return false;
         }
-        const TStructArray<FVehicleClassDetails>& Details = MapInfo->VehicleClassDetails;
-        const FVehicleClassDetails* Found = nullptr;
-        for (int32_t Index = 0; Index < Details.Num(); ++Index)
-        {
-            UClass* DetailClass = Details[Index].VehicleClass.Get();
-            if (DetailClass == VehicleClass)
-            {
-                Found = &Details[Index];
-                break;
-            }
-            if (!Found && DetailClass && VehicleClass->IsChildOf(DetailClass))
-            {
-                Found = &Details[Index];
-            }
-        }
+        const FVehicleClassDetails* Found = FindVehicleClassDetails(MapInfo->VehicleClassDetails, VehicleClass);
         if (!Found)
         {
             return false;
@@ -846,15 +1098,6 @@ bool AFortGameModeAthena::ShouldSpawnVehiclePostPlaylistLoad(UClass* VehicleClas
         return true;
     }
     return Params.Take<bool>(L"ReturnValue");
-}
-
-void AFortGameModeAthena::SpawnBGAConsumables()
-{
-#if WITH_SERVER_CODE
-    // The spawners roll from the playlist's tables (21.40's spawner waits for them: bAthenaPostApplyPlaylistDataTables).
-    ApplyPlaylistDataTablesOnce();
-    ABGAConsumableSpawner::SpawnWorldConsumables(GetWorld());
-#endif
 }
 
 static FName RedirectFactionTreasureGroup(const AFortGameModeAthena* GameMode, FName TierGroup);
@@ -944,6 +1187,11 @@ APawn* AFortGameModeAthena::SpawnDefaultPawnFor_Implementation(AController* NewP
     if (AFortPlayerControllerAthena* AthenaController = !Aircraft && NewPlayer ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(NewPlayer)) : nullptr)
     {
         AthenaController->StopSpectatingOnDeath();
+        AFortAthenaMutator_Payback::NotifyDeadStateChanged(AthenaGameStateOf(this), Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(AthenaController->PlayerState))), false);
+    }
+    if (!Aircraft)
+    {
+        FCoreAthenaBotManager::NotifyNativeBotRestarted(NewPlayer);
     }
     // A respawn in the safe zones phase (4.2's Playground, #308): ChoosePlayerStart (4.2 0xA0AE70) gives the engine's
     // player start, on the warmup island, and RespawnPlayerAfterDeath (0xA57AD0) has the new pawn BeginSkydiving there.
@@ -959,16 +1207,20 @@ APawn* AFortGameModeAthena::SpawnDefaultPawnFor_Implementation(AController* NewP
     // ResurrectionLocation), and FinishRestartPlayer (0xF08870) leaves the pawn there unless the van reboots in the air.
     AFortPlayerStateAthena* SpawnState = NewPlayer ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(NewPlayer->PlayerState))) : nullptr;
     const bool bRebooting = SpawnState && AFortPlayerStateAthena::HasResurrection() && SpawnState->bResurrectingNow;
-    if (!Aircraft && !bRebooting && StartSpot && NewPlayer && FDeathInfo::HasDeathLocation() && AFortPlayerStateAthena::HasEliminator())
+    // Operation: Infiltration's players restart at their side's start (FortGameModeAthena_ChoosePlayerStartCustom, 14.10
+    // 0x2176B70), and its FortGameModeAthena_OnFinishRestartPlayer (0x2177440) clears the respawn place.
+    const bool bRoundStart = !Aircraft && AFortAthenaMutator_RoundHelper::IsUsedSpawnSlot(StartSpot);
+    if (!Aircraft && !bRebooting && !bRoundStart && StartSpot && NewPlayer && FDeathInfo::HasDeathLocation() && AFortPlayerStateAthena::HasEliminator())
     {
         UWorld* SpotWorld = GetWorld();
         AFortGameStateAthena* GameState = SpotWorld ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(SpotWorld->GetGameState())) : nullptr;
         AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(NewPlayer->PlayerState)));
-        // From 6.01 the death is stored as the game stores one (AFortPlayerControllerAthena::OnPawnDied), and the game's
-        // own FinishRestartPlayer (6.02 0xBC7430, 6.01 0xBC5DB0) then moves the pawn spawned here: TeleportTo the respawn
-        // place the death handler worked out (6.02's RespawnData; 6.01 works it out there), a mutator's (Disco
-        // Domination's, by the team's side of the current circle) or else the death's location, raised by the
-        // playlist's RespawnHeight where the playlist has bRespawnInAir, up to 55000. That place comes from the stored
+        // From 6.00 the death is stored as the game stores one (AFortPlayerControllerAthena::OnPawnDied), and the game's
+        // own FinishRestartPlayer (6.02 0xBC7430, 6.01 0xBC5DB0, 6.00 0xFFFF80091AE2C080) then moves the pawn spawned here:
+        // TeleportTo the respawn place the death handler worked out (6.02's RespawnData; 6.01 and 6.00 work it out there,
+        // 6.00 0xFFFF80091AE25130 always in the air), a mutator's (Disco Domination's, by the team's side of the current
+        // circle) or else the death's location, raised by the playlist's RespawnHeight (6.00: 50000 without a playlist)
+        // where the playlist has bRespawnInAir, up to 55000. That place comes from the stored
         // DeathLocation, not from where this pawn is, so the height isn't added twice: Playground's ends where it is
         // spawned here, Disco Domination's at the mutator's place. The spawn in the air stays, as where the pawn is
         // left should that move fail (TeleportTo checks the place), and it is given whenever the game will make the
@@ -983,7 +1235,14 @@ APawn* AFortGameModeAthena::SpawnDefaultPawnFor_Implementation(AController* NewP
             RespawnLocation = DeathLocation + FVector(0.0f, 0.0f, RespawnHeight);
             if (bStoredDeath && AFortPlayerStateAthena::HasRespawnData() && AthenaState->RespawnData.bRespawnDataAvailable)
             {
-                const FFortRespawnData& RespawnData = AthenaState->RespawnData;
+                FFortRespawnData& RespawnData = AthenaState->RespawnData;
+                // Knockout's intact CalculateRespawnData (14.60 0x21BB2F0) knows the shield alone, not the walls inside it (#1247).
+                const AFortAthenaMutator_Cobalt* const Knockout = AFortAthenaMutator_Cobalt::GetCurrent(this);
+                const AAthenaCobaltStormShield* const Shield = Knockout ? Knockout->GetStormShieldForTeam(static_cast<uint8_t>(AthenaState->TeamIndex)) : nullptr;
+                if (Shield)
+                {
+                    RespawnData.RespawnLocation = Knockout->KeepInsideWalls(reinterpret_cast<const AActor*>(Shield)->GetTransform().GetLocation(), RespawnData.RespawnLocation);
+                }
                 const FVector Place = RespawnData.RespawnLocation;
                 // FinishRestartPlayer makes the move once both sides are ready (RespawnPlayerAfterDeath waits for that).
                 const bool bClientIsReady = RespawnData.bClientIsReady;
@@ -1035,7 +1294,9 @@ APawn* AFortGameModeAthena::SpawnDefaultPawnFor_Implementation(AController* NewP
             // ServerThankBusDriverCheck: its server-side caller is stripped. Both ways off the bus come here, the jump
             // (ServerAttemptAircraftJump -> ServerRestartPlayer) and OnAircraftExitedDropZone's forced drop (0x17B7460:
             // RestartPlayer for each player still aboard); ExitAircraft (0x1AE77B0, intact) doesn't call it. Best guess at
-            // Epic's place.
+            // Epic's place. No client calls it either: 21.40's RPC (0x1484A57B0) has no native caller (ServerThankBusDriver
+            // has one, OnEmotePicker), and 13.00's Athena_PlayerController, AthenaAircraft, AthenaHUD and AthenaHUDMenu
+            // Blueprints don't name it, so the stat isn't sent twice.
             if (AFortPlayerControllerAthena* Leaving = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(NewPlayer)))
             {
                 Leaving->ServerThankBusDriverCheck();
@@ -1140,8 +1401,8 @@ namespace
         bool bStayingDeath = false;
         AFortPlayerStateAthena* StayingDeathEliminator = nullptr;
         FVector StayingDeathLocation;
-        // The other teams' players they eliminated who came back (NoteRespawnDeath), one at each elimination. EliminatedBy
-        // has only the eliminations that took a player out, and only a player's first.
+        // The other teams' players they eliminated who came back or had left (NoteRespawnDeath, NoteEliminatedAgain), one
+        // at each elimination. EliminatedBy has only a player's last one, which took them out.
         int32_t RespawnKills = 0;
         // 8.50's Endgame: "hero" or "villain" (the Chitauri and Thanos), for the backend's win challenges of each side
         // (win_athena_ashton_side_a, Athena.LTM.Ashton.Hero; _side_b, Athena.LTM.Ashton.Villain). Empty in other modes.
@@ -1150,9 +1411,18 @@ namespace
         // TotalXPAccum) and its accolades (PlayerAccolades, EndBattleRoyaleGame's Medals) as the report's JSON; -1 and
         // empty on builds without them.
         int32_t AccoladeXp = -1;
+        // The Supercharged XP those events took (EndBattleRoyaleGame's RestedXPAccum); -1 where the XP component has none.
+        int32_t RestedXPAccum = -1;
         FString Accolades;
         // The player's AthenaRank event went (AFortGameModeAthena::SendRankStatEvent), once their place was known.
         bool bRankSent = false;
+        // What a placement challenge can ask of the player besides the place (PlacementSourceTags), as they were placed or,
+        // if they were out before, as they died; the backend holds it against the source tags of the placement rows.
+        FGameplayTagContainer SourceTags;
+        // 11.00+: their match ended while they were in it (NotePlayerOut).
+        bool bOut = false;
+        // They left the match alive as the last of their team, so leaving gave them their place (K2_OnLogout).
+        bool bLeftAsLast = false;
         bool bReported = false;
         // 🟡 Core's own: a player bot (MatchBotKeyOf), reported for Core-Backend's tournament and Arena leaderboards
         // (its "Bots count on leaderboards"). Its name, and its UniqueId where that is an account id (12.21+, CoreV2 #1129).
@@ -1172,19 +1442,6 @@ namespace
     };
 }
 
-// An MCP account id is 32 hex digits (an invalid id's ToString is "INVALID").
-static bool IsAccountId(const FString& Id)
-{
-    for (int32_t Index = 0; Index < Id.Len(); ++Index)
-    {
-        if (!FChar::IsHexDigit(Id[Index]))
-        {
-            return false;
-        }
-    }
-    return !Id.IsEmpty() && Id.Len() <= 64;
-}
-
 // The player state's account id, or empty for a bot: from 12.21 a Phoebe bot's UniqueId is its name row's account id
 // (BotsUniqueIDUseValidAccountID, CoreV2 #1129), so bots are told apart by bIsABot.
 static FString AccountIdOf(const APlayerState* PlayerState)
@@ -1194,7 +1451,7 @@ static FString AccountIdOf(const APlayerState* PlayerState)
         return FString();
     }
     const FString Id = PlayerState->UniqueId.ToString();
-    return IsAccountId(Id) ? Id : FString();
+    return BackendRequest::IsAccountId(Id) ? Id : FString();
 }
 
 // 🟡 Core's own: a player bot's key among the match's results, by its name (each bot of a match has its own, CoreV2
@@ -1294,6 +1551,313 @@ static void NotifyTournamentStatsFinal(AFortGameModeAthena* GameMode, const TArr
         *Playlist->PlaylistNameText(), Told);
 }
 
+// A match report the backend didn't take is kept and sent again: the server reports each player once, so with the backend
+// down (it restarts, its PC is busy) the match's stats, XP and wins were gone. Epic's server sent each player's athena
+// profile the command EndBattleRoyaleGame, which has no caller left; how it was sent again wasn't found in the 21.40 PDB.
+// The report may already count when its answer was only late or lost: it is sent again then only to a backend that counts a
+// player's match once (its warmup answer's resultsOnce).
+// A player's catches and challenge progress are MCP commands of their own (SendPlayerProgress, KeepPlayerProgress) and go
+// the same way, to a backend that counts those once (progressOnce).
+static const TCHAR* const MatchResultsUrl = TEXT("/fortnite/api/game/v2/battleroyale/recordresults");
+
+namespace
+{
+    struct FMatchReport
+    {
+        FString What;
+        FString Url = MatchResultsUrl;
+        FString Body;
+        // The accounts it reports and their match, to tell the players still here.
+        TArray<FString> Reported;
+        FWeakObjectPtr GameMode;
+        // The report's file, for the server's next start, from its sending until its answer (to a backend that counts it once,
+        // else only once it is kept), and when it was made. The file stays open while this server has the report: no other
+        // server can open it, and it is free again once this process ends, however it does.
+        FString Path;
+        HANDLE File = INVALID_HANDLE_VALUE;
+        FDateTime Made;
+
+        bool IsResults() const { return Url.Equals(MatchResultsUrl); }
+    };
+}
+
+// The reports to send again, oldest first.
+static TArray<TSharedPtr<FMatchReport, ESPMode::ThreadSafe>> KeptMatchReports;
+static FTimerHandle KeptMatchReportsTimer;
+static FWeakObjectPtr KeptMatchReportsWorld;
+static int32_t KeptMatchReportsFailures = 0;
+static bool bSendingKeptMatchReport = false;
+static bool bBackendCountsResultsOnce = false;
+static bool bBackendCountsProgressOnce = false;
+static constexpr float KeptMatchReportDelays[] = { 5.0f, 10.0f, 20.0f, 40.0f, 60.0f };
+// Core-Backend remembers a counted match for a day (stats/store.js rememberedMatchMs): well within it.
+static constexpr double KeptMatchReportHours = 12.0;
+
+static bool IsMatchReportTooOld(const FMatchReport& Report)
+{
+    return FDateTime::UtcNow().SecondsSince(Report.Made) >= KeptMatchReportHours * 3600.0;
+}
+
+static void SendMatchReport(const TSharedPtr<FMatchReport, ESPMode::ThreadSafe>& Report, bool bKept);
+static UWorld* MatchReportsWorld();
+
+// MatchReports in Core.dll's folder, kept between the server's launches.
+static FString MatchReportsDirectory()
+{
+    const FString Directory = FPlatformProcess::GetModulesDirectory();
+    return Directory.IsEmpty() ? FString() : Directory + L"MatchReports\\";
+}
+
+// The file is the backend's address, a line break and the report (UTF-8), with its URL's line between them when it isn't
+// the match's results: <UTC ticks made>-<process id>-<number>.report.
+static void SaveMatchReport(FMatchReport& Report)
+{
+    static int32_t NumSaved = 0;
+    static bool bWarned = false;
+    const FString Directory = MatchReportsDirectory();
+    if (Directory.IsEmpty() || Report.File != INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    CreateDirectoryW(*Directory, nullptr);
+    Report.Path = Directory + FString::Printf(TEXT("%lld-%u-%d.report"), static_cast<long long>(Report.Made.GetTicks()), GetCurrentProcessId(), ++NumSaved);
+    Report.File = CreateFileW(*Report.Path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const FString Text = FString(Configuration::Get().Backend.c_str()) + L"\n" + (Report.IsResults() ? FString() : Report.Url + L"\n") + Report.Body;
+    const FTCHARToUTF8 Utf8(*Text, Text.Len());
+    const DWORD Size = static_cast<DWORD>(Utf8.Length());
+    DWORD Written = 0;
+    if (Report.File == INVALID_HANDLE_VALUE || !WriteFile(Report.File, Utf8.Get(), Size, &Written, nullptr) || Written != Size)
+    {
+        const DWORD Error = GetLastError();
+        UE_CLOG(!bWarned, LogFortGameModeAthena, Warning, TEXT("%s: can't save %s (error %u), so reports are lost if the server closes before the backend has them"), *Report.What, *Report.Path, Error);
+        bWarned = true;
+    }
+}
+
+static void DeleteMatchReport(FMatchReport& Report)
+{
+    if (Report.File != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(Report.File);
+        Report.File = INVALID_HANDLE_VALUE;
+        DeleteFileW(*Report.Path);
+    }
+}
+
+// The reports a server that has closed left behind, for this backend.
+static void LoadKeptMatchReports()
+{
+    static bool bLoaded = false;
+    const FString Directory = MatchReportsDirectory();
+    if (bLoaded || Directory.IsEmpty())
+    {
+        return;
+    }
+    bLoaded = true;
+    const FString Start = FString(Configuration::Get().Backend.c_str()) + L"\n";
+    WIN32_FIND_DATAW Found;
+    const HANDLE Search = FindFirstFileW(*(Directory + L"*.report"), &Found);
+    for (bool bMore = Search != INVALID_HANDLE_VALUE; bMore; bMore = FindNextFileW(Search, &Found))
+    {
+        const TSharedPtr<FMatchReport, ESPMode::ThreadSafe> Report = MakeShared<FMatchReport, ESPMode::ThreadSafe>();
+        Report->Path = Directory + Found.cFileName;
+        Report->Made.Ticks = _wcstoi64(Found.cFileName, nullptr, 10);
+        // Fails while another server on this PC has it.
+        Report->File = CreateFileW(*Report->Path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (Report->File == INVALID_HANDLE_VALUE)
+        {
+            continue;
+        }
+        if (IsMatchReportTooOld(*Report))
+        {
+            DeleteMatchReport(*Report);
+            continue;
+        }
+        TArray<uint8_t> Bytes;
+        const DWORD Size = GetFileSize(Report->File, nullptr);
+        DWORD Got = 0;
+        FString Text;
+        if (Size > 0 && Size <= 4 * 1024 * 1024)
+        {
+            Bytes.AddZeroed(static_cast<int32_t>(Size) + 1);
+            if (ReadFile(Report->File, Bytes.GetData(), Size, &Got, nullptr) && Got == Size)
+            {
+                Text = FString(FUTF8ToTCHAR(reinterpret_cast<const char*>(Bytes.GetData()), static_cast<int32_t>(Size)).Get());
+            }
+        }
+        if (!Text.StartsWith(*Start))
+        {
+            // Another backend's: left for a server that uses it.
+            CloseHandle(Report->File);
+            continue;
+        }
+        Report->What = TEXT("Battle Royale results of a match before this server's start");
+        Report->Body = Text.Mid(Start.Len());
+        const int32_t UrlEnd = Report->Body.StartsWith(L"/") ? Report->Body.Find(L"\n", ESearchCase::CaseSensitive) : INDEX_NONE;
+        if (UrlEnd != INDEX_NONE)
+        {
+            Report->What = TEXT("A player's progress in a match before this server's start");
+            Report->Url = Report->Body.Left(UrlEnd);
+            Report->Body = Report->Body.Mid(UrlEnd + 1);
+        }
+        int32_t At = 0;
+        while (At < KeptMatchReports.Num() && KeptMatchReports[At]->Made.GetTicks() <= Report->Made.GetTicks())
+        {
+            ++At;
+        }
+        KeptMatchReports.Insert(Report, At);
+    }
+    if (Search != INVALID_HANDLE_VALUE)
+    {
+        FindClose(Search);
+    }
+    if (KeptMatchReports.Num() > 0)
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale results: %d reports of matches before this server's start are sent again"), KeptMatchReports.Num());
+    }
+}
+
+static void SendKeptMatchReports()
+{
+    if (!bSendingKeptMatchReport && KeptMatchReports.Num() > 0)
+    {
+        bSendingKeptMatchReport = true;
+        SendMatchReport(KeptMatchReports[0], true);
+    }
+}
+
+// The next try, on the timers of the world playing now (the game instance's from the builds that have it there). A world
+// change starts it anew (StartMatchResults).
+static void SetKeptMatchReportsTimer(UWorld* World)
+{
+    if (World && KeptMatchReports.Num() > 0)
+    {
+        if (KeptMatchReportsWorld.Get() != reinterpret_cast<UObject*>(World))
+        {
+            // Another world's timers may give the old handle to a timer of their own.
+            KeptMatchReportsTimer = FTimerHandle();
+            KeptMatchReportsWorld = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+        }
+        const float Delay = KeptMatchReportDelays[FMath::Min<int32_t>(KeptMatchReportsFailures, static_cast<int32_t>(_countof(KeptMatchReportDelays)) - 1)];
+        World->GetTimerManager().SetTimer(KeptMatchReportsTimer, FTimerDelegate::CreateLambda([]() { SendKeptMatchReports(); }), Delay, false);
+    }
+}
+
+static void KeepMatchReport(const TSharedPtr<FMatchReport, ESPMode::ThreadSafe>& Report)
+{
+    SaveMatchReport(*Report);
+    KeptMatchReports.Add(Report);
+    // With others kept before it, their timer or answer brings the next try.
+    if (KeptMatchReports.Num() == 1)
+    {
+        KeptMatchReportsFailures = 0;
+        SetKeptMatchReportsTimer(MatchReportsWorld());
+    }
+}
+
+// On the game thread.
+static void MatchReportAnswered(const TSharedPtr<FMatchReport, ESPMode::ThreadSafe>& Report, bool bKept, uint32_t Status, bool bSent, const FString& Answer)
+{
+    AFortGameModeAthena* const GameMode = static_cast<AFortGameModeAthena*>(Report->GameMode.Get());
+    const bool bRecorded = Status == 200;
+    const bool bCountsOnce = Report->IsResults() ? bBackendCountsResultsOnce : bBackendCountsProgressOnce;
+    const bool bAgain = !bRecorded && (!bSent || (bCountsOnce && (Status == 0 || Status >= 500)));
+    if (!bKept && Report->IsResults())
+    {
+        // The players' end-of-match screens don't wait for a backend that is away.
+        SendMatchRewards(GameMode, Report->Reported, bRecorded ? Answer : FString());
+    }
+    if (bRecorded && Report->IsResults())
+    {
+        NotifyTournamentStatsFinal(GameMode, Report->Reported);
+    }
+    if (bKept)
+    {
+        bSendingKeptMatchReport = false;
+        KeptMatchReports.RemoveSingle(Report);
+        if (!bAgain || IsMatchReportTooOld(*Report))
+        {
+            DeleteMatchReport(*Report);
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("%s: %s, %d still kept"), *Report->What, bRecorded ? L"sent, the backend is back" : L"given up", KeptMatchReports.Num());
+            KeptMatchReportsFailures = 0;
+            SendKeptMatchReports();
+            return;
+        }
+        // One the backend can't take doesn't hold up the others.
+        KeptMatchReports.Insert(Report, bSent ? KeptMatchReports.Num() : 0);
+        ++KeptMatchReportsFailures;
+    }
+    else if (bAgain)
+    {
+        UE_LOG(LogFortGameModeAthena, Warning, TEXT("%s: the backend didn't take them (HTTP %u), so they are kept and sent again"), *Report->What, Status);
+        KeepMatchReport(Report);
+        return;
+    }
+    else
+    {
+        DeleteMatchReport(*Report);
+        if (bRecorded)
+        {
+            // The backend is there: no need to wait for the timer.
+            SendKeptMatchReports();
+        }
+        return;
+    }
+    SetKeptMatchReportsTimer(MatchReportsWorld());
+}
+
+static void SendMatchReport(const TSharedPtr<FMatchReport, ESPMode::ThreadSafe>& Report, bool bKept)
+{
+    if (!bKept)
+    {
+        Report->Made = FDateTime::UtcNow();
+        // A server closed before the answer leaves the file to its next start, which sends the report again: only to a
+        // backend that counts it once, as it may have it already.
+        if (Report->IsResults() ? bBackendCountsResultsOnce : bBackendCountsProgressOnce)
+        {
+            SaveMatchReport(*Report);
+        }
+    }
+    FString Body = Report->Body;
+    if (Report->Url.Contains(L"/UpdateQuests?"))
+    {
+        // The game's own UpdateQuests had no id to know this one by: the backend looks for the same progress at the time it
+        // was sent.
+        const int32_t SentSecondsAgo = FMath::Max(static_cast<int32_t>(FDateTime::UtcNow().SecondsSince(Report->Made)), 0);
+        Body = Body.Left(Body.Len() - 1) + FString::Printf(TEXT(",\"sentSecondsAgo\":%d}"), SentSecondsAgo);
+    }
+    BackendRequest::PostReport(Report->What, Report->Url, Body, FFortMcpConfig::DedicatedServerClientId,
+        FFortMcpConfig::DedicatedServerClientSecret, [Report, bKept](uint32_t Status, bool bSent, const FString& Answer)
+    {
+        GameThread::Enqueue([Report, bKept, Status, bSent, Answer]() { MatchReportAnswered(Report, bKept, Status, bSent, Answer); });
+    });
+}
+
+void AFortGameModeAthena::SendPlayerProgress(const FString& What, const FString& Url, const FString& Body)
+{
+    const TSharedPtr<FMatchReport, ESPMode::ThreadSafe> Report = MakeShared<FMatchReport, ESPMode::ThreadSafe>();
+    Report->What = What;
+    Report->Url = Url;
+    Report->Body = Body;
+    SendMatchReport(Report, false);
+}
+
+bool AFortGameModeAthena::KeepPlayerProgress(const FString& What, const FString& Url, const FString& Body, const FDateTime& Sent)
+{
+    if (!bBackendCountsProgressOnce)
+    {
+        return false;
+    }
+    const TSharedPtr<FMatchReport, ESPMode::ThreadSafe> Report = MakeShared<FMatchReport, ESPMode::ThreadSafe>();
+    Report->What = What;
+    Report->Url = Url;
+    Report->Body = Body;
+    Report->Made = Sent;
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("%s: no answer from the backend was heard, so it is kept and sent again"), *What);
+    KeepMatchReport(Report);
+    return true;
+}
+
 // Whether the death the player state holds is still the one NoteWarmupDeath or NoteRespawnDeath saw (same eliminator,
 // same place).
 static bool IsStayingDeath(const FMatchPlayer& Player, AFortPlayerStateAthena* AthenaState)
@@ -1364,6 +1928,36 @@ static FMatchPlayer* UpdateMatchPlayer(FMatchResults& Results, AFortPlayerStateA
     return &Player;
 }
 
+// An accolade earned Count times, as the report has it.
+static FString AccoladeJson(UFortAccoladeItemDefinition* Definition, const FString& TemplateId, int32_t Count)
+{
+    // A once-a-day accolade (bOnlyAllowOncePerDay) carries its XP each time, so the backend, which holds the day's
+    // punch card, can leave out one the account already has today.
+    const bool bOncePerDay = Definition && UFortAccoladeItemDefinition::HasOnlyAllowOncePerDay() && Definition->bOnlyAllowOncePerDay;
+    // 12.20+: the XP it gives other tracks, by type (Spy Games' faction XP: the MCP adds it to the PlayerTech item whose
+    // definition's SecondaryXpSource is the type, as EndBattleRoyaleGame did with the match's accolades).
+    FString SecondaryXp;
+    if (Definition && UFortAccoladeItemDefinition::HasSecondaryXpValues())
+    {
+        TStructArray<FAccoladeSecondaryXpType>& Values = Definition->SecondaryXpValues;
+        for (int32_t ValueIndex = 0; ValueIndex < Values.Num(); ++ValueIndex)
+        {
+            FAccoladeSecondaryXpType& Value = Values[ValueIndex];
+            const FGameplayTag Type = Value.Type;
+            const FScalableFloat& Amount = Value.XpAmount;
+            const int32_t Xp = FMath::Max(static_cast<int32_t>(Amount.GetValueAtLevel(0.0f)), 0);
+            if (Type.IsValid() && Xp > 0)
+            {
+                SecondaryXp += FString::Printf(TEXT("%s{\"type\":\"%s\",\"xp\":%d}"), SecondaryXp.IsEmpty() ? TEXT("") : TEXT(","), *Type.TagName.ToString(), Xp);
+            }
+        }
+    }
+    return FString::Printf(TEXT("{\"templateId\":\"%s\",\"count\":%d,\"medal\":%s%s%s}"), *TemplateId, Count,
+        Definition && Definition->GetAccoladeType() == EFortAccoladeType::GetMedal() ? TEXT("true") : TEXT("false"),
+        bOncePerDay ? *FString::Printf(TEXT(",\"oncePerDay\":true,\"xp\":%d"), FMath::Max(Definition->GetAccoladeXpValue(), 0)) : TEXT(""),
+        SecondaryXp.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"secondaryXp\":[%s]"), *SecondaryXp));
+}
+
 // 11.00: the player's XP events in the match from their XP component (FortPlayerControllerAthenaXPComponent.h), while
 // their controller is here: each accolade's template id, count and whether it is a medal (EFortAccoladeType::Medal,
 // which punches the daily punch card).
@@ -1376,11 +1970,12 @@ static void UpdateMatchAccolades(FMatchPlayer& Player, AFortPlayerStateAthena* A
     {
         return;
     }
-    // Without the Supercharged XP the events took (EndBattleRoyaleGame's TotalXPAccum less RestedXPAccum): the
-    // backend adds it from the athena profile's rested_xp itself.
+    // Without the Supercharged XP the events took (EndBattleRoyaleGame's TotalXPAccum less RestedXPAccum), which goes
+    // beside it: the backend takes it from the athena profile's rested_xp. It can't tell it from the total, since an
+    // accolade tagged Accolade.Metadata.NoRestedXPContribution takes none.
     Player.AccoladeXp = FMath::Max<int32_t>(XPComponent->TotalXpEarned - XPComponent->GetRestedXPAccum(), 0);
+    Player.RestedXPAccum = XPComponent->HasRestedXPMultiplier() ? XPComponent->GetRestedXPAccum() : -1;
     Player.Accolades = FString();
-    const uint8_t Medal = EFortAccoladeType::GetMedal();
     TStructArray<FAthenaAccolades>& Accolades = XPComponent->PlayerAccolades;
     for (int32_t Index = 0; Index < Accolades.Num(); ++Index)
     {
@@ -1400,32 +1995,78 @@ static void UpdateMatchAccolades(FMatchPlayer& Player, AFortPlayerStateAthena* A
         {
             continue;
         }
-        // A once-a-day accolade (bOnlyAllowOncePerDay) carries its XP each time, so the backend, which holds the day's
-        // punch card, can leave out one the account already has today.
-        const bool bOncePerDay = Definition && UFortAccoladeItemDefinition::HasOnlyAllowOncePerDay() && Definition->bOnlyAllowOncePerDay;
-        // 12.20+: the XP it gives other tracks, by type (Spy Games' faction XP: the MCP adds it to the PlayerTech item whose
-        // definition's SecondaryXpSource is the type, as EndBattleRoyaleGame did with the match's accolades).
-        FString SecondaryXp;
-        if (Definition && UFortAccoladeItemDefinition::HasSecondaryXpValues())
-        {
-            TStructArray<FAccoladeSecondaryXpType>& Values = Definition->SecondaryXpValues;
-            for (int32_t ValueIndex = 0; ValueIndex < Values.Num(); ++ValueIndex)
-            {
-                FAccoladeSecondaryXpType& Value = Values[ValueIndex];
-                const FGameplayTag Type = Value.Type;
-                const FScalableFloat& Amount = Value.XpAmount;
-                const int32_t Xp = FMath::Max(static_cast<int32_t>(Amount.GetValueAtLevel(0.0f)), 0);
-                if (Type.IsValid() && Xp > 0)
-                {
-                    SecondaryXp += FString::Printf(TEXT("%s{\"type\":\"%s\",\"xp\":%d}"), SecondaryXp.IsEmpty() ? TEXT("") : TEXT(","), *Type.TagName.ToString(), Xp);
-                }
-            }
-        }
-        Player.Accolades += FString::Printf(TEXT("%s{\"templateId\":\"%s\",\"count\":%d,\"medal\":%s%s%s}"), Player.Accolades.IsEmpty() ? TEXT("") : TEXT(","), *TemplateId,
-            static_cast<int32_t>(Accolade.Count), Definition && Definition->GetAccoladeType() == Medal ? TEXT("true") : TEXT("false"),
-            bOncePerDay ? *FString::Printf(TEXT(",\"oncePerDay\":true,\"xp\":%d"), FMath::Max(Definition->GetAccoladeXpValue(), 0)) : TEXT(""),
-            SecondaryXp.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"secondaryXp\":[%s]"), *SecondaryXp));
+        Player.Accolades += (Player.Accolades.IsEmpty() ? TEXT("") : TEXT(",")) + AccoladeJson(Definition, TemplateId, Accolade.Count);
     }
+}
+
+// The player's source tags the placement challenges ask for: the outfit's (Cosmetics.QuestsMetaData.*: 14.00's "win as
+// Doctor Doom"), a quest ability's (Granted.Athena.Quest.*: 12.60's "after landing at Dirty Docks"), Quest.Metadata.* and
+// the thanked bus driver (9.30's "thank the Bus Driver and finish top 20").
+// The quest manager's hold the outfit's while the pawn lives: AddCosmeticGameplayTagsToAbilityComponent (14.00 0x2940B70)
+// gives them with the loadout, and the death takes them off (0x296E5E0) after OnPawnDied (0x29977D0). With the outfit's
+// other Cosmetics tags, by which the backend knows that the outfit was read. Only the thanks on a build without those quest tags.
+static FGameplayTagContainer PlacementSourceTags(AFortPlayerControllerAthena* Controller, AFortPawn* Pawn)
+{
+    FGameplayTagContainer Tags;
+#if WITH_SERVER_CODE
+    if (!Controller)
+    {
+        return Tags;
+    }
+    // As SendRankStatEvent's: the player state keeps it for the whole match.
+    const FGameplayTag ThankedBusDriver{ FName(L"Gameplay.Action.Player.ThankBusDriver", FNAME_Find) };
+    AFortPlayerStateAthena* const PlayerState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState)));
+    if (!ThankedBusDriver.TagName.IsNone() && PlayerState && AFortPlayerStateAthena::HasThankedBusDriver() && PlayerState->bThankedBusDriver)
+    {
+        Tags.AddTag(ThankedBusDriver);
+    }
+    if (FName(L"Cosmetics.QuestsMetaData", FNAME_Find).IsNone())
+    {
+        return Tags;
+    }
+    FGameplayTagContainer SourceTags;
+    FGameplayTagContainer ContextTags;
+    UFortRegisteredPlayerInfo* const PlayerInfo = static_cast<UFortRegisteredPlayerInfo*>(reinterpret_cast<AFortPlayerController*>(Controller)->MyPlayerInfo);
+    if (UFortQuestManager* const QuestManager = PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr)
+    {
+        QuestManager->GetSourceAndContextTags(SourceTags, ContextTags);
+    }
+    AFortPlayerPawnAthena* const PlayerPawn = Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(Pawn));
+    FFortAthenaLoadout* const Loadout = PlayerPawn && PlayerPawn->HasCustomizationLoadout() ? PlayerPawn->GetCosmeticLoadout() : nullptr;
+    if (UAthenaCharacterItemDefinition* const Character = Loadout ? static_cast<UAthenaCharacterItemDefinition*>(Loadout->Character) : nullptr)
+    {
+        SourceTags.AppendTags(reinterpret_cast<UFortItemDefinition*>(Character)->GameplayTags);
+    }
+    for (const FGameplayTag& Tag : SourceTags.GameplayTags)
+    {
+        const FString Name = Tag.TagName.ToString();
+        if (Name.StartsWith(TEXT("Cosmetics.")) || Name.StartsWith(TEXT("Granted.Athena.Quest.")) || Name.StartsWith(TEXT("Quest.Metadata.")))
+        {
+            Tags.AddTag(Tag);
+        }
+    }
+#endif
+    return Tags;
+}
+
+// The tags' names as the elements of a JSON array.
+static FString TagsJson(const FGameplayTagContainer& Tags)
+{
+    FString Json;
+    for (const FGameplayTag& Tag : Tags.GameplayTags)
+    {
+        const FString Name = Tag.TagName.ToString();
+        bool bPlain = !Name.IsEmpty() && Name != TEXT("None");
+        for (int32_t Index = 0; bPlain && Index < Name.Len(); ++Index)
+        {
+            bPlain = FChar::IsAlnum(Name[Index]) || Name[Index] == L'.' || Name[Index] == L'_' || Name[Index] == L'-';
+        }
+        if (bPlain)
+        {
+            Json += FString::Printf(TEXT("%s\"%s\""), Json.IsEmpty() ? TEXT("") : TEXT(","), *Name);
+        }
+    }
+    return Json;
 }
 
 // The match's quest context as a JSON array of tag names: the game mode's GameContextTags, which every stat event of the
@@ -1450,21 +2091,53 @@ static FString MatchContextTagsJson(AFortGameModeAthena* GameMode)
         return FString();
     }
     GameMode->AddPlaylistContextTag(Context);
-    FString Json;
-    for (const FGameplayTag& Tag : Context.GameplayTags)
+    return TagsJson(Context);
+}
+
+// Whether the player is still on the server: their controller owns their player state. A leaver's state goes with them, or
+// stays with the AFortDisconnectedAIController that has their pawn (13.00 0x1DE0360) without being owned by a player.
+static bool IsPlayerHere(AGameStateBase* GameState, const FString& AccountId)
+{
+    for (APlayerState* PlayerState : GameState->PlayerArray)
     {
-        const FString Name = Tag.TagName.ToString();
-        bool bPlain = !Name.IsEmpty() && Name != TEXT("None");
-        for (int32_t Index = 0; bPlain && Index < Name.Len(); ++Index)
+        AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        if (AthenaState && AccountIdOf(AthenaState) == AccountId)
         {
-            bPlain = FChar::IsAlnum(Name[Index]) || Name[Index] == L'.' || Name[Index] == L'_' || Name[Index] == L'-';
-        }
-        if (bPlain)
-        {
-            Json += FString::Printf(TEXT("%s\"%s\""), Json.IsEmpty() ? TEXT("") : TEXT(","), *Name);
+            AFortPlayerControllerAthena* Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(AthenaState->GetOwner()));
+            if (Controller && !Controller->IsDisconnecting())
+            {
+                return true;
+            }
         }
     }
-    return Json;
+    return false;
+}
+
+// The match's playlist for the warmup report (Core-Backend #352: the panel's player bots by game mode) and the match's results
+// (14.10's Playlist_Hightower has Playlist_Respawn_24's id, 280, so only the name tells them apart): the game mode's
+// CurrentPlaylistId, the MCP id its match was assigned, and its CurrentPlaylistName where the build reflects one
+// (5.30's assignment names the playlist and leaves the id 0). Only a name's own characters go in the JSON.
+static FString ReportedPlaylist(AFortGameModeAthena* GameMode)
+{
+    const int32_t PlaylistId = GameMode ? static_cast<int32_t>(GameMode->CurrentPlaylistId) : 0;
+    FString Name;
+    if (GameMode && AFortGameMode::HasCurrentPlaylistName())
+    {
+        const FName PlaylistName = GameMode->CurrentPlaylistName;
+        if (!PlaylistName.IsNone())
+        {
+            const FString Text = PlaylistName.ToString();
+            for (int32_t Index = 0; Index < Text.Len(); ++Index)
+            {
+                const wchar_t Char = Text[Index];
+                if ((Char < 0x80 && FChar::IsAlnum(Char)) || Char == L'_' || Char == L'-' || Char == L'.')
+                {
+                    Name.AppendChar(Char);
+                }
+            }
+        }
+    }
+    return FString::Printf(TEXT(",\"playlistId\":%d%s"), FMath::Max(PlaylistId, 0), Name.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"playlistName\":\"%s\""), *Name));
 }
 
 // Brings the players up to date from their player states and reports those whose team has a place.
@@ -1526,7 +2199,15 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
         if (Player.Place > 0 && !Player.bRankSent)
         {
             Player.bRankSent = true;
-            GameMode->SendRankStatEvent(Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(AthenaState->GetOwner())));
+            AFortPlayerControllerAthena* const Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(AthenaState->GetOwner()));
+            GameMode->SendRankStatEvent(Controller);
+            // Without a living pawn the tags of the last death stay (NoteDeathSourceTags): the death took the outfit's off, and in
+            // a respawn mode (Team Rumble) the match can be decided while the player waits to come back.
+            AFortPawn* const Pawn = Controller ? Cast<AFortPawn>(reinterpret_cast<UObject*>(reinterpret_cast<AController*>(Controller)->GetPawn())) : nullptr;
+            if (Pawn && !Pawn->IsDead())
+            {
+                Player.SourceTags = PlacementSourceTags(Controller, Pawn);
+            }
         }
         UpdateMatchAccolades(Player, AthenaState);
     }
@@ -1540,6 +2221,21 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
             {
                 Player.Place = Other.Place;
             }
+        }
+    }
+
+    // The end of the match places players only (13.00 0x1D63820): one who was out and left before it, with only the build's
+    // bots of their team still in, has the place it gave the team.
+    AFortGameStateAthena* const EndedGameState = AthenaGameStateOf(GameMode);
+    const bool bEnded = EndedGameState && EndedGameState->GamePhase >= EAthenaGamePhase::GetEndGame() && AFortPlayerState::HasPlayerTeam() && FCoreAthenaBotManager::HasNativePlayerBots();
+    for (auto& [AccountId, Player] : Results.Players)
+    {
+        for (int32_t Index = 0; bEnded && Player.Place == 0 && !Player.bReported && !IsPlayerHere(GameState, AccountId) && Index < PlayerArray.Num(); ++Index)
+        {
+            AFortPlayerStateAthena* const Other = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerArray[Index]));
+            AFortTeamInfo* const Team = Other && static_cast<uint8_t>(Other->TeamIndex) == Player.Team ? static_cast<AFortTeamInfo*>(Other->PlayerTeam) : nullptr;
+            const AFortTeamInfoAthena* const AthenaTeam = Team ? Cast<AFortTeamInfoAthena>(reinterpret_cast<UObject*>(Team)) : nullptr;
+            Player.Place = AthenaTeam ? AthenaTeam->GetTeamPlacement() : 0;
         }
     }
 
@@ -1563,13 +2259,34 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
             UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: bot %s placed %d with %d kills, %d s alive"), *Player.DisplayName, Player.Place, Player.Kills, Player.SecondsAlive);
             continue;
         }
+        // 11.00+: a player who left the match alive loses its XP with its challenge progress (owner's rule; SendEndOfMatchQuests
+        // has the test), whether the build killed their pawn, someone eliminated the one they left behind or their team got
+        // its place later. A tournament's or the Arena's team scores the eliminations of all its players from the report, so
+        // there they stay in it without XP. Before 11.00 the same for a player whose own leaving gave the team its place.
+        if ((UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress() || Player.bLeftAsLast) && !Player.bOut && !IsPlayerHere(GameState, AccountId))
+        {
+            AFortGameStateAthena* AthenaGameState = AFortGameStateAthena::HasCurrentPlaylist() ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GameState)) : nullptr;
+            UFortPlaylistAthena* Playlist = AthenaGameState ? AthenaGameState->GetCurrentPlaylist() : nullptr;
+            const bool bTeamScores = Playlist && Playlist->IsShowdownPlaylist();
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s left the match alive (place %d): %s"), *AccountId, Player.Place, bTeamScores ? L"reported without XP, for the team's score" : L"not reported");
+            if (!bTeamScores)
+            {
+                continue;
+            }
+            Player.AccoladeXp = 0;
+            Player.RestedXPAccum = 0;
+            Player.Accolades = FString();
+        }
         Reported.Add(AccountId);
-        Body += FString::Printf(TEXT("%s{\"accountId\":\"%s\",\"place\":%d,\"kills\":%d,\"botKills\":%d,\"secondsAlive\":%d%s%s%s}"), Count++ > 0 ? TEXT(",") : TEXT(""),
+        const FString SourceTags = TagsJson(Player.SourceTags);
+        Body += FString::Printf(TEXT("%s{\"accountId\":\"%s\",\"place\":%d,\"kills\":%d,\"botKills\":%d,\"secondsAlive\":%d%s%s%s%s}"), Count++ > 0 ? TEXT(",") : TEXT(""),
             *AccountId, Player.Place, FMath::Max(Player.Kills, 0), Player.BotKills, FMath::Max(Player.SecondsAlive, 0),
             Player.PlayersOutlived >= 0 ? *FString::Printf(TEXT(",\"playersOutlived\":%d"), Player.PlayersOutlived) : TEXT(""),
             Player.Side ? *FString::Printf(TEXT(",\"side\":\"%s\""), Player.Side) : TEXT(""),
-            Player.AccoladeXp >= 0 ? *FString::Printf(TEXT(",\"accoladeXp\":%d,\"accolades\":[%s]"), Player.AccoladeXp, *Player.Accolades) : TEXT(""));
-        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s placed %d with %d kills, %d s alive"), *AccountId, Player.Place, Player.Kills, Player.SecondsAlive);
+            Player.AccoladeXp >= 0 ? *FString::Printf(TEXT(",\"accoladeXp\":%d%s,\"accolades\":[%s]"), Player.AccoladeXp,
+                Player.RestedXPAccum >= 0 ? *FString::Printf(TEXT(",\"restedXp\":%d"), Player.RestedXPAccum) : TEXT(""), *Player.Accolades) : TEXT(""),
+            SourceTags.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"sourceTags\":[%s]"), *SourceTags));
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s placed %d with %d kills, %d s alive, source tags [%s]"), *AccountId, Player.Place, Player.Kills, Player.SecondsAlive, *SourceTags);
     }
 
     // The end-of-match screen of each player still here whose place is final, its kills counted above: their stats
@@ -1585,35 +2302,58 @@ static void CheckMatchResults(AFortGameModeAthena* GameMode, FMatchResults& Resu
             if (AFortPlayerController* Controller = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(AthenaState->GetOwner())))
             {
                 Controller->SendMatchStatsForPlayer();
+                // 11.00+: the medals earned since their team went out (the First Match medal), or all of the winner's.
+                AFortPlayerControllerAthena* const AthenaController = UFortPlayerControllerAthenaXPComponent::IsAvailable()
+                    ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller)) : nullptr;
+                if (UFortPlayerControllerAthenaXPComponent* const XPComponent = AthenaController
+                    ? static_cast<UFortPlayerControllerAthenaXPComponent*>(AthenaController->XPComponent) : nullptr)
+                {
+                    XPComponent->SendEndOfMatchMedals();
+                    // And the quest progress it held, for one still in as the match ended: 13.00's StartEndGamePhaseTeam
+                    // (0x1D63820) places the losing teams of a respawn mode too, whose players would lose it by leaving
+                    // before the backend's answer (SendEndBattleRoyaleMatchForPlayer).
+                    if (Reported.Contains(AccountId))
+                    {
+                        UFortRegisteredPlayerInfo* const PlayerInfo = static_cast<UFortRegisteredPlayerInfo*>(Controller->MyPlayerInfo);
+                        XPComponent->SendEndOfMatchQuests(PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr);
+                    }
+                }
             }
         }
     }
     if (Count > 0)
     {
-        const int32_t PlaylistId = GameMode->CurrentPlaylistId;
         const FString ContextTags = MatchContextTagsJson(GameMode);
-        const FWeakObjectPtr WeakGameMode(GameMode);
-        BackendRequest::PostJson(FString::Printf(TEXT("Battle Royale results of %d players"), Count), TEXT("/fortnite/api/game/v2/battleroyale/recordresults"),
-            FString::Printf(TEXT("{\"playlistId\":%d,\"results\":[%s],\"countWins\":%s,\"matchId\":\"%s\"%s}"), PlaylistId, *Body,
-                Results.bCountWins ? TEXT("true") : TEXT("false"), *Results.MatchId,
-                ContextTags.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"contextTags\":[%s]"), *ContextTags)),
-            FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret, [WeakGameMode, Reported](uint32_t Status, const FString& Answer)
-        {
-            GameThread::Enqueue([WeakGameMode, Reported, bRecorded = Status == 200, Answer = Status == 200 ? Answer : FString()]()
-            {
-                AFortGameModeAthena* ReportedGameMode = static_cast<AFortGameModeAthena*>(WeakGameMode.Get());
-                SendMatchRewards(ReportedGameMode, Reported, Answer);
-                if (bRecorded)
-                {
-                    NotifyTournamentStatsFinal(ReportedGameMode, Reported);
-                }
-            });
-        });
+        const TSharedPtr<FMatchReport, ESPMode::ThreadSafe> Report = MakeShared<FMatchReport, ESPMode::ThreadSafe>();
+        Report->What = FString::Printf(TEXT("Battle Royale results of %d players"), Count);
+        Report->Body = FString::Printf(TEXT("{\"results\":[%s],\"countWins\":%s,\"matchId\":\"%s\",\"build\":%u%s%s%s}"), *Body,
+            Results.bCountWins ? TEXT("true") : TEXT("false"), *Results.MatchId, Packed::Changelist(), *ReportedPlaylist(GameMode), *AFortGameModeAthena::MatchSourceJson(),
+            ContextTags.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"contextTags\":[%s]"), *ContextTags));
+        Report->Reported = MoveTemp(Reported);
+        Report->GameMode = FWeakObjectPtr(GameMode);
+        SendMatchReport(Report, false);
     }
 }
 
 // This world's match results (StartMatchResults).
 static TSharedPtr<FMatchResults> MatchResults;
+
+static UWorld* MatchReportsWorld()
+{
+    AFortGameModeAthena* const GameMode = MatchResults ? static_cast<AFortGameModeAthena*>(MatchResults->GameMode.Get()) : nullptr;
+    return GameMode ? GameMode->GetWorld() : nullptr;
+}
+
+FString AFortGameModeAthena::MatchSourceJson()
+{
+    UWorld* const World = MatchReportsWorld();
+    const FString SessionId = GetGameSessionId(World ? World : static_cast<UWorld*>(GWorld));
+    if (SessionId.IsEmpty())
+    {
+        return FString();
+    }
+    return FString::Printf(TEXT(",\"sessionId\":\"%s\"%s"), *SessionId, World ? *FString::Printf(TEXT(",\"sessionMatchId\":\"%s\""), *MatchResults->MatchId) : TEXT(""));
+}
 
 static FMatchResults* MatchResultsOf(const AFortGameModeAthena* GameMode)
 {
@@ -1658,14 +2398,14 @@ void AFortGameModeAthena::NotifyMatchEntered(AFortPlayerController* Player, cons
 #if WITH_SERVER_CODE
     AFortPlayerStateAthena* PlayerState = Player ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Player->PlayerState))) : nullptr;
     const FString Id = AccountId;
-    if (!PlayerState || !IsAccountId(Id) || !AFortPlayerStateAthena::TakesMatchEnteredWindow() || !PlayerState->IsTournamentMatch())
+    if (!PlayerState || !BackendRequest::IsAccountId(Id) || !AFortPlayerStateAthena::TakesMatchEnteredWindow() || !PlayerState->IsTournamentMatch())
     {
         return;
     }
     const FWeakObjectPtr WeakPlayerState(PlayerState);
     const FWeakObjectPtr WeakGameMode(this);
     BackendRequest::PostJson(TEXT("Tournament window of a player"), TEXT("/fortnite/api/game/v2/battleroyale/matchentered"),
-        FString::Printf(TEXT("{\"playlistId\":%d,\"accountId\":\"%s\",\"build\":%u}"), static_cast<int32_t>(CurrentPlaylistId), *Id, Packed::Changelist()),
+        FString::Printf(TEXT("{\"playlistId\":%d,\"accountId\":\"%s\",\"build\":%u%s}"), static_cast<int32_t>(CurrentPlaylistId), *Id, Packed::Changelist(), *MatchSourceJson()),
         FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret, [WeakPlayerState, WeakGameMode, Id](uint32_t Status, const FString& Body)
     {
         GameThread::Enqueue([WeakPlayerState, WeakGameMode, Id, Answer = Status == 200 ? Body : FString()]()
@@ -1683,7 +2423,8 @@ void AFortGameModeAthena::NotifyMatchEntered(AFortPlayerController* Player, cons
                 UE_LOG(LogFortGameModeAthena, Warning, TEXT("Tournament: the backend has no event window for %s in this match, so their client shows no scoring HUD"), *Id);
                 return;
             }
-            EnteredState->ClientNotifyMatchEntered(EventId, EventWindowId);
+            const FString EventGroupId = BackendRequest::JsonField(Answer, L"eventGroupId");
+            EnteredState->ClientNotifyMatchEntered(EventId, EventWindowId, EventGroupId.Equals(TEXT("null")) ? FString() : EventGroupId);
 
             for (int32_t Index = TournamentPlayers.Num() - 1; Index >= 0; --Index)
             {
@@ -1742,6 +2483,30 @@ void AFortGameModeAthena::ReportTournamentPlacement()
 #endif
 }
 
+// 12.00+: Creative's playtime medals (Medal_Creative_Playtime_0 to _4), the only rows of the XP table for its context. Epic's
+// server sent a match's XP with EndBattleRoyaleGame, whose caller is stripped; Core's stand-in, the match's results, needs a
+// place, and a Creative match only ends by leaving. So each goes as it is earned, under an id of its own: the backend counts it
+// once however often it is sent.
+void AFortGameModeAthena::ReportCreativeXP(AFortPlayerControllerAthena* Controller, UFortAccoladeItemDefinition* Definition, const FString& TemplateId, int32_t Xp, int32_t RestedXp)
+{
+#if WITH_SERVER_CODE
+    const FString AccountId = Controller ? AccountIdOf(static_cast<APlayerState*>(Controller->PlayerState)) : FString();
+    if (AccountId.IsEmpty() || Xp <= 0)
+    {
+        return;
+    }
+    const FGuid ReportGuid = FGuid::NewGuid();
+    const TSharedPtr<FMatchReport, ESPMode::ThreadSafe> Report = MakeShared<FMatchReport, ESPMode::ThreadSafe>();
+    Report->What = FString::Printf(TEXT("Creative XP of %s"), *AccountId);
+    Report->Body = FString::Printf(TEXT("{\"playlistId\":%d,\"results\":[{\"accountId\":\"%s\",\"xpOnly\":true,\"accoladeXp\":%d%s,\"accolades\":[%s]}],\"matchId\":\"%08X%08X%08X%08X\"%s}"),
+        static_cast<int32_t>(CurrentPlaylistId), *AccountId, Xp,
+        RestedXp >= 0 ? *FString::Printf(TEXT(",\"restedXp\":%d"), RestedXp) : TEXT(""), *AccoladeJson(Definition, TemplateId, 1), ReportGuid.A, ReportGuid.B, ReportGuid.C, ReportGuid.D, *MatchSourceJson());
+    Report->GameMode = FWeakObjectPtr(this);
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Creative: %s earned %s, its %d XP goes to the backend"), *AccountId, *TemplateId, Xp);
+    SendMatchReport(Report, false);
+#endif
+}
+
 void AFortGameModeAthena::StartMatchResults()
 {
 #if WITH_SERVER_CODE
@@ -1761,6 +2526,9 @@ void AFortGameModeAthena::StartMatchResults()
     const FGuid MatchGuid = FGuid::NewGuid();
     Results->MatchId = FString::Printf(TEXT("%08X%08X%08X%08X"), MatchGuid.A, MatchGuid.B, MatchGuid.C, MatchGuid.D);
     MatchResults = Results;
+    LoadKeptMatchReports();
+    KeptMatchReportsFailures = 0;
+    SetKeptMatchReportsTimer(GetWorld());
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: reporting the match's results to %s (%s%s)"), Configuration::Get().Backend.c_str(),
         Results->bCountWins ? L"with its wins" : L"its wins through the build's recordwin",
         AFortPlayerStateAthena::CountsKills() ? L"" : AFortPlayerStateAthena::HasEliminator() ? L", kills counted by Core" : L", no kills: no DeathInfo");
@@ -1787,6 +2555,8 @@ namespace
         // The match's playlist is in (HandleCurrentPlaylistLoaded), so a report from here on is of its mode. The game state's
         // bPlaylistDataIsLoaded is only set after that broadcast (11.01 CL-9728272 0x1335B33 after 0x1335AE6).
         bool bMatchPlaylist = false;
+        // A report of the match's mode has come back, answered or not (MakeServerBotManager waits for it).
+        bool bMatchPlaylistReported = false;
         // The backend has no such route (one from before Core-Backend #122): it isn't asked again.
         bool bUnsupported = false;
         // The bus has left and the backend has heard so.
@@ -1841,6 +2611,8 @@ namespace
         bool bWarnedNoTeam = false;
         TSet<FString> LateIds;
         TSet<FString> Settled;
+        // The last look at the late players was in the warmup.
+        bool bWarmupLook = false;
         // 1.11: the squads Core gave late players (PlaceLatePlayerInSquad).
         TSet<uint8_t> LateSquads;
         // A large team game's late players who fill and the players' squad with room they were reserved a place by
@@ -1985,7 +2757,7 @@ static TArray<FString> ConnectedAccounts(AFortGameModeAthena* GameMode)
             // Shortened: the log is shared in issues.
             const FString Shown = Id.Len() > 8 ? Id.Left(4) + L"..." + Id.RightChop(Id.Len() - 4) : Id;
             ConnectionIds += FString::Printf(TEXT("%s%s"), ConnectionIds.IsEmpty() ? TEXT("") : TEXT(", "), !Connection ? TEXT("none") : !bValid ? TEXT("invalid") : Id.IsEmpty() ? TEXT("empty") : *Shown);
-            if (IsAccountId(Id))
+            if (BackendRequest::IsAccountId(Id))
             {
                 Ids.AddUnique(Id);
             }
@@ -2005,7 +2777,7 @@ static TArray<FString> ConnectedAccounts(AFortGameModeAthena* GameMode)
             continue;
         }
         const FString Id = AthenaState->UniqueId.IsValid() ? AthenaState->UniqueId.ToString() : FString();
-        if (IsAccountId(Id))
+        if (BackendRequest::IsAccountId(Id))
         {
             Ids.AddUnique(Id);
         }
@@ -2101,33 +2873,10 @@ static bool JsonBotsModeOff(const FString& Json, FString& OutMode)
     return true;
 }
 
-// The match's playlist for the warmup report (Core-Backend #352: the panel's player bots by game mode): the game mode's
-// CurrentPlaylistId, the MCP id its match was assigned, and its CurrentPlaylistName where the build reflects one
-// (5.30's assignment names the playlist and leaves the id 0). Only a name's own characters go in the JSON.
-static FString ReportedPlaylist(AFortGameModeAthena* GameMode)
-{
-    const int32_t PlaylistId = GameMode ? static_cast<int32_t>(GameMode->CurrentPlaylistId) : 0;
-    FString Name;
-    if (GameMode && AFortGameMode::HasCurrentPlaylistName())
-    {
-        const FName PlaylistName = GameMode->CurrentPlaylistName;
-        if (!PlaylistName.IsNone())
-        {
-            const FString Text = PlaylistName.ToString();
-            for (int32_t Index = 0; Index < Text.Len(); ++Index)
-            {
-                const wchar_t Char = Text[Index];
-                if ((Char < 0x80 && FChar::IsAlnum(Char)) || Char == L'_' || Char == L'-' || Char == L'.')
-                {
-                    Name.AppendChar(Char);
-                }
-            }
-        }
-    }
-    return FString::Printf(TEXT(",\"playlistId\":%d%s"), FMath::Max(PlaylistId, 0), Name.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"playlistName\":\"%s\""), *Name));
-}
-
 static void WarmupAnswered(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Watch);
+#if WITH_SERVER_CODE
+static void MakeServerBotManager(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState, bool bPlaylistMutatorOnly);
+#endif
 
 static void ReportWarmup(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Watch, const FString& Phase, const TArray<FString>& AccountIds, float SecondsLeft,
     const FString& Playlist, bool bMatchPlaylist)
@@ -2160,6 +2909,9 @@ static void ReportWarmup(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Wa
         const bool bIsNull = Seconds.Equals(TEXT("null"));
         const bool bAnswered = bIsNull || (!Seconds.IsEmpty() && Seconds[0] >= L'0' && Seconds[0] <= L'9');
         const int32_t WarmupSeconds = bAnswered && !bIsNull ? FMath::Clamp(FCString::Atoi(*Seconds), 0, 3600) : 0;
+        // Whether a match report sent again counts once (MatchReportAnswered); a backend from before it says nothing.
+        const bool bResultsOnce = bAnswered && BackendRequest::JsonField(Body, L"resultsOnce").Equals(TEXT("true"));
+        const bool bProgressOnce = bAnswered && BackendRequest::JsonField(Body, L"progressOnce").Equals(TEXT("true"));
         const bool bLateJoin = bAnswered && BackendRequest::JsonField(Body, L"lateJoin").Equals(TEXT("true"));
         const bool bOpen = bAnswered && BackendRequest::JsonField(Body, L"open").Equals(TEXT("true"));
         const int32_t MaxPlayers = bAnswered ? FMath::Clamp(FCString::Atoi(*BackendRequest::JsonField(Body, L"maxPlayers")), 0, 1000) : 0;
@@ -2180,7 +2932,7 @@ static void ReportWarmup(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Wa
         const FString StormPercent = bAnswered ? BackendRequest::JsonField(Body, L"stormDestructionPercent") : FString();
         const int32_t MegaStormPercent = !StormPercent.IsEmpty() && StormPercent[0] >= L'0' && StormPercent[0] <= L'9'
             ? FMath::Clamp(FCString::Atoi(*StormPercent), 0, 100) : -1;
-        GameThread::Enqueue([Watch, AccountIds, Status, bAnswered, WarmupSeconds, bLateJoin, bOpen, MaxPlayers, Parties = MoveTemp(Parties), bBots, BotSettings, NoFill = MoveTemp(NoFill),
+        GameThread::Enqueue([Watch, AccountIds, Status, bAnswered, bResultsOnce, bProgressOnce, WarmupSeconds, bLateJoin, bOpen, MaxPlayers, Parties = MoveTemp(Parties), bBots, BotSettings, NoFill = MoveTemp(NoFill),
             MegaStormPercent, bMatchPlaylist, bModeOff, BotsModeOff = MoveTemp(BotsModeOff), bTakenBotNames, TakenBotNames = MoveTemp(TakenBotNames)]() mutable
         {
             Watch->bAsking = false;
@@ -2209,6 +2961,8 @@ static void ReportWarmup(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Wa
             }
             if (bAnswered)
             {
+                bBackendCountsResultsOnce = bResultsOnce;
+                bBackendCountsProgressOnce = bProgressOnce;
                 Watch->WarmupSeconds = WarmupSeconds;
                 Watch->bAnswered = true;
                 Watch->bLateJoin = bLateJoin;
@@ -2222,6 +2976,7 @@ static void ReportWarmup(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& Wa
                 }
                 Watch->MegaStormPercent = MegaStormPercent;
             }
+            Watch->bMatchPlaylistReported = Watch->bMatchPlaylistReported || bMatchPlaylist;
             WarmupAnswered(Watch);
         });
     });
@@ -2410,6 +3165,29 @@ static void KeepSessionRoom(AFortGameModeAthena* GameMode, FWarmupWatch& Watch, 
     }
 }
 
+// Creative: the game mode takes its playlist's MaxPlayers (Playlist_PlaygroundV2's 16, with bAllowJoinInProgress) once
+// the match has left the warmup (#1227). The assignment sets MaxPlayerCount to the players it reserved, one for a player
+// alone, and PreLogin (14.20 0x2009100) turns everyone past it away ("Match is full"), so a friend who had their place
+// from the reservation beacon (AFortGameSession::AllowFriendsToJoin) never got in. Not before: UpdateWarmupPhase
+// (14.20 0x202B690) shortens the countdown by a percent of MaxPlayerCount. Core's place: Epic's
+// OnGivenMatchAssignment, which sets it, is stripped, and nothing else in 14.20 but InitGame writes it.
+static void OpenCreativeMatch(AFortGameModeAthena* GameMode)
+{
+    AFortGameStateAthena* GameState = AthenaGameStateOf(GameMode);
+    if (!GameState || !AFortGameModeAthena::HasMaxPlayerCount() || !UFortPlaylistAthena::HasMaxPlayers() || !AFortPlayerControllerAthena::IsCreativeMatch(GameMode))
+    {
+        return;
+    }
+    const int32_t Capacity = MatchCapacity(GameMode);
+    const int32_t PlaylistRoom = GameState->GetCurrentPlaylist()->MaxPlayers;
+    const int32_t Room = Capacity > 0 ? FMath::Min(PlaylistRoom, Capacity) : PlaylistRoom;
+    if (Room > GameMode->MaxPlayerCount)
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Creative: the match takes up to %d players from now on (MaxPlayerCount was %d)"), Room, static_cast<int32_t>(GameMode->MaxPlayerCount));
+        GameMode->MaxPlayerCount = Room;
+    }
+}
+
 // 1.11: a late player's squad (AFortPlayerStateAthena::SquadId). AFortGameModeAthena::PlacePlayerOnTeam (2.1
 // 0x444780) gives a joining player their team (AFortGameMode's) and then, on a dedicated session, their squad from
 // the session's squads by account id (0x7300A0), which only the match assignment fills: each player of its teams[i]
@@ -2520,7 +3298,8 @@ static int32_t FindFillSquad(AFortGameModeAthena* GameMode, FWarmupWatch& Watch,
     {
         AFortPlayerStateAthena* Other = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
         if (!Other || Other->TeamIndex == EFortTeam::GetSpectator() || static_cast<uint8_t>(Other->SquadId) == 0
-            || (BotManager && BotManager->FindBot(reinterpret_cast<const UObject*>(Other))))
+            || (BotManager && BotManager->FindBot(reinterpret_cast<const UObject*>(Other)))
+            || UFortServerBotManagerAthena::IsNonParticipant(reinterpret_cast<const UObject*>(Other->GetOwner())))
         {
             continue;
         }
@@ -2593,8 +3372,14 @@ static void ReserveLatePlayers(AFortGameModeAthena* GameMode, FWarmupWatch& Watc
     for (UNetConnection* Connection : static_cast<TArray<UNetConnection*>&>(Driver->ClientConnections))
     {
         const FString Id = Connection && Connection->PlayerID.IsValid() ? Connection->PlayerID.ToString() : FString();
+        // Not joined yet, so a settled player here has left and come back: leaving took their reservation
+        // (AFortGameSession::NotifyLogout hands them to the beacon host's HandlePlayerLogout, 13.00 0x267EBE0).
+        if (Connection && !static_cast<APlayerController*>(Connection->PlayerController))
+        {
+            Watch.Settled.Remove(Id);
+        }
         // After the bus has left a new player is turned away ("Match has started"): only those who came before.
-        if (IsAccountId(Id) && !Watch.Settled.Contains(Id) && (bWarmup || Watch.LateIds.Contains(Id)))
+        if (BackendRequest::IsAccountId(Id) && !Watch.Settled.Contains(Id) && (bWarmup || Watch.LateIds.Contains(Id)))
         {
             Unsettled.Add({ Id, Connection });
         }
@@ -2749,6 +3534,27 @@ static bool HasUnsettledLatePlayers(const FWarmupWatch& Watch)
 
 static void UpdateLatePlayers(AFortGameModeAthena* GameMode);
 
+// Whether a late player who still has to be settled has joined the game (their connection has a player controller):
+// they wait on their team or squad, which PostLogin gives them.
+static bool HasJoinedUnsettledLatePlayers(AFortGameModeAthena* GameMode, const FWarmupWatch& Watch)
+{
+    UWorld* const World = GameMode->GetWorld();
+    UNetDriver* const Driver = World && UNetConnection::HasPlayerID() ? World->GetNetDriver() : nullptr;
+    if (!Driver)
+    {
+        return false;
+    }
+    for (UNetConnection* Connection : static_cast<TArray<UNetConnection*>&>(Driver->ClientConnections))
+    {
+        const FString Id = Connection && Connection->PlayerID.IsValid() ? Connection->PlayerID.ToString() : FString();
+        if (!Id.IsEmpty() && Watch.LateIds.Contains(Id) && !Watch.Settled.Contains(Id) && static_cast<APlayerController*>(Connection->PlayerController))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // What the server keeps up from the backend's answer and the game phase: the game session's room, the warmup's
 // length, the match opened to late players and their reservations. Each answer, phase change and late player's look
 // runs it.
@@ -2768,6 +3574,10 @@ static void UpdateWarmup(AFortGameModeAthena* GameMode, FWarmupWatch& Watch)
     {
         ApplyWarmupLength(GameMode, GameState, Watch, World->GetTimeSeconds());
     }
+    else
+    {
+        OpenCreativeMatch(GameMode);
+    }
     if (bWarmup && Watch.bOpen && !Watch.bMovieWarmup)
     {
         OpenMatch(GameMode, Watch);
@@ -2776,18 +3586,21 @@ static void UpdateWarmup(AFortGameModeAthena* GameMode, FWarmupWatch& Watch)
     {
         return;
     }
-    ReserveLatePlayers(GameMode, Watch, bWarmup);
+    // The look at the warmup's end takes the players who came since the last report too: PreLogin let them in, and the
+    // game puts one who is ready while the bus flies on it (OnReadyToStartMatch, 13.00 0x1DDBB40).
+    ReserveLatePlayers(GameMode, Watch, bWarmup || Watch.bWarmupLook);
+    Watch.bWarmupLook = bWarmup;
     // A late player is reserved a place as soon as a report sees their connection, and has to keep it until PickTeam
-    // has given them its team: their Login, after they have loaded the map. No event Core can bind comes in between
-    // on every build (AGameModeBase's PreLogin and PostLogin events, FGameModeEvents, are static native delegates), so
-    // while one is between the two the reservations are looked at every LatePlayerInterval (ReserveLatePlayers), up
-    // to the storm: everyone who came during the warmup is in the game by then.
-    if (HasUnsettledLatePlayers(Watch) && Phase <= EAthenaGamePhase::GetAircraft())
+    // has given them its team: their Login, after they have loaded the map. Where the game mode's Login runs Core's
+    // (AFortGameModeZone::LoginReachesCore), that Login looks at them (UpdateLatePlayersOnLogin), and only a player
+    // who has joined but whose team or squad isn't there yet is looked at again here. Elsewhere (no build
+    // read so far; AGameModeBase's PreLogin and PostLogin events, FGameModeEvents, are static native
+    // delegates Core can't bind) the reservations are looked at every LatePlayerInterval from the report that saw
+    // them, up to the storm: everyone who came during the warmup is in the game by then.
+    if (HasUnsettledLatePlayers(Watch) && Phase <= EAthenaGamePhase::GetAircraft() && !Watch.LatePlayersTimer.IsValid()
+        && (!AFortGameModeZone::LoginReachesCore(GameMode) || HasJoinedUnsettledLatePlayers(GameMode, Watch)))
     {
-        if (!Watch.LatePlayersTimer.IsValid())
-        {
-            SetGameModeTimer(GameMode, Watch.LatePlayersTimer, LatePlayerInterval, &UpdateLatePlayers);
-        }
+        SetGameModeTimer(GameMode, Watch.LatePlayersTimer, LatePlayerInterval, &UpdateLatePlayers);
     }
 }
 
@@ -2798,6 +3611,27 @@ static void UpdateLatePlayers(AFortGameModeAthena* GameMode)
         Watch->LatePlayersTimer.Invalidate();
         UpdateWarmup(GameMode, *Watch);
     }
+}
+
+void AFortGameModeAthena::UpdateLatePlayersOnLogin()
+{
+#if WITH_SERVER_CODE
+    // A player joins in one UWorld::SpawnPlayActor call: the game mode's Login (PickTeam reads the beacon's
+    // reservations), the controller's SetPlayer (the connection's PlayerController), then PostLogin, where
+    // AFortGameMode::PostLogin places the player on their team (21.40 0x149E31A00, PlacePlayerOnTeam at 0x149E31B2A).
+    // SpawnPlayActor: 12.61 0xFFFF80099D307DE0, 12.00 0xFFFF800892A7C9D0 (slots 0xE8, 0x182, 0xE9), 10.40
+    // 0xFFFF800895B1BFA0 (0xE3, 0x17D, 0xE4). So a reservation the beacon dropped while the player loaded is made again
+    // here, before PickTeam, and the player is settled on the tick after, with their controller and team.
+    TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe> Watch = WarmupOf(this);
+    AFortGameStateAthena* const GameState = Watch && Watch->bOpened ? AthenaGameStateOf(this) : nullptr;
+    const uint8_t Phase = GameState ? static_cast<uint8_t>(GameState->GamePhase) : 0xFF;
+    if (!GameState || Phase > EAthenaGamePhase::GetAircraft())
+    {
+        return;
+    }
+    ReserveLatePlayers(this, *Watch, Phase == EAthenaGamePhase::GetWarmup());
+    SetGameModeTimer(this, Watch->LatePlayersTimer, NextTickDelay, &UpdateLatePlayers);
+#endif
 }
 
 // Every 30 seconds before the warmup (the settings), every second during it (the match's players and time left),
@@ -2834,13 +3668,13 @@ static void ReportWarmupNow(AFortGameModeAthena* GameMode)
     {
         for (const TPair<uint8_t, FString>& Reservation : GameMode->GetTeamReservations())
         {
-            if (IsAccountId(Reservation.Value))
+            if (BackendRequest::IsAccountId(Reservation.Value))
             {
                 Accounts.Add(Reservation.Value);
             }
         }
     }
-    ReportWarmup(Watch, FString(GameState->GamePhase.ToString()), Accounts, SecondsLeft, ReportedPlaylist(GameMode), Watch->bMatchPlaylist);
+    ReportWarmup(Watch, FString(GameState->GamePhase.ToString()), Accounts, SecondsLeft, ReportedPlaylist(GameMode) + AFortGameModeAthena::MatchSourceJson(), Watch->bMatchPlaylist);
 }
 
 // The match's playlist is in: its mode's settings are asked for at once (a report that is out was made without it, so
@@ -2930,6 +3764,13 @@ static void WarmupAnswered(const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe>& 
     {
         return;
     }
+#if WITH_SERVER_CODE
+    // ReadyToStartMatch isn't asked again once the match has started, so the manager that waited for this answer isn't left to it.
+    if (Watch->bMatchPlaylistReported && GameState->GamePhase <= EAthenaGamePhase::GetAircraft())
+    {
+        MakeServerBotManager(GameMode, GameState, false);
+    }
+#endif
     UpdateWarmup(GameMode, *Watch);
     if (Watch->bUnsupported || Watch->bReportedEnd)
     {
@@ -3077,7 +3918,7 @@ void AFortGameModeAthena::AskEventCalendarRevision()
         FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret, [Watch](uint32_t Status, const FString& Body)
     {
         FString Revision = Status == 200 ? BackendRequest::JsonField(Body, L"revision") : FString();
-        GameThread::Enqueue([Watch, Status, Revision = MoveTemp(Revision)]()
+        GameThread::Enqueue([Watch, Status, Body, Revision = MoveTemp(Revision)]()
         {
             Watch->bAsking = false;
             AFortGameModeAthena* Athena = static_cast<AFortGameModeAthena*>(Watch->GameMode.Get());
@@ -3098,6 +3939,10 @@ void AFortGameModeAthena::AskEventCalendarRevision()
             if (bChanged && GameState && GameState->Client_RefreshEventCalendar())
             {
                 UE_LOG(LogFortGameModeAthena, Log, TEXT("Event calendar: the admin panel changed it, so the server and its players fetch it again"));
+            }
+            if (Status == 200)
+            {
+                FCorePapayaMeshRoot::HandleShows(Athena, Body);
             }
             SetGameModeTimer(Athena, Watch->AskTimer, EventCalendarAskInterval, [](AFortGameModeAthena* GameMode) { GameMode->AskEventCalendarRevision(); });
         });
@@ -3147,6 +3992,33 @@ bool AFortGameModeAthena::PlaceBotOnTeam(AFortPlayerStateAthena* PlayerState, AF
 #else
     return false;
 #endif
+}
+
+int32_t* AFortGameModeAthena::GetTeamAlivePlayersData() const
+{
+    return Member_TeamAlivePlayersArray.IsAvailable() ? Reflection::AccessMember<TArray<int32_t>>(this, Member_TeamAlivePlayersArray).GetData()
+        : &Reflection::AccessMember<int32_t>(this, Member_TeamAlivePlayers);
+}
+
+int32_t AFortGameModeAthena::GetNumTeamAlivePlayers() const
+{
+    constexpr int32_t MaxTeams = 100;
+    return Member_TeamAlivePlayersArray.IsAvailable() ? Reflection::AccessMember<TArray<int32_t>>(this, Member_TeamAlivePlayersArray).Num() : MaxTeams;
+}
+
+int32_t AFortGameModeAthena::GetTeamAlivePlayers(int32_t TeamIndex) const
+{
+    return TeamIndex >= 0 && TeamIndex < GetNumTeamAlivePlayers() ? GetTeamAlivePlayersData()[TeamIndex] : 0;
+}
+
+bool AFortGameModeAthena::AddTeamAlivePlayers(int32_t TeamIndex, int32_t Count)
+{
+    if (TeamIndex < 0 || TeamIndex >= GetNumTeamAlivePlayers())
+    {
+        return false;
+    }
+    GetTeamAlivePlayersData()[TeamIndex] += Count;
+    return true;
 }
 
 void AFortGameModeAthena::UpdateTeamXPlayersLeft()
@@ -3226,7 +4098,7 @@ static FWeakObjectPtr TablesGameMode;
 static int32_t TablesPlaylistId = -1;
 // The loot tables that playlist copied over the default ones.
 static TPair<UDataTable*, UDataTable*> TablesLoot;
-// The game mode whose vending machines wait for the match's playlist (SpawnVendingMachines).
+// The game mode whose vending machines wait for the match's playlist (UpdateLootForBuildingContainers).
 static FWeakObjectPtr VendingGameMode;
 
 static void SpawnMapVendingMachines(AFortGameModeAthena* GameMode)
@@ -3234,7 +4106,8 @@ static void SpawnMapVendingMachines(AFortGameModeAthena* GameMode)
     AFortAthenaMapInfo* MapInfo = AFortAthenaMapInfo::StaticClass() && AFortAthenaMapInfo::HasVendingMachines() ? FindMapInfo(GameMode->GetWorld()) : nullptr;
     if (MapInfo)
     {
-        MapInfo->SpawnVendingMachines();
+        MapInfo->UpdateVendingMachines();
+        MapInfo->UpdateWeaponUpgradeMachines();
     }
 }
 
@@ -3269,12 +4142,35 @@ namespace
 
 static FDefaultLootRows DefaultTierRows{ L"/Game/Items/Datatables/AthenaLootTierData_Client.AthenaLootTierData_Client" };
 static FDefaultLootRows DefaultPackageRows{ L"/Game/Items/Datatables/AthenaLootPackages_Client.AthenaLootPackages_Client" };
+static FDefaultLootRows DefaultRangedWeaponRows{ L"/Game/Athena/Items/Weapons/AthenaRangedWeapons.AthenaRangedWeapons" };
+
+// The tier groups MergeDefaultLootRows gave a table. The tables are rooted (RolledLootTable) and keep the rows for the
+// process, so these stay too.
+static TArray<TPair<UDataTable*, FName>> AddedDefaultTierGroups;
 
 // The playlists' tables are in the game state's CurrentPlaylistData from 3.5; before it (PlaylistDataTables) they
 // keep the game's own rows.
 static bool MergesDefaultLootRows()
 {
     return !AFortGameModeAthena::HasPlaylistDataTables() && AFortGameStateAthena::HasCurrentPlaylist();
+}
+
+// Roots the objects a copied row points at (a weapon's WeaponDurabilityRarity table and charge curve): the garbage collector
+// doesn't see the copies.
+static void RootRowObjects(UScriptStruct* Struct, const void* Row)
+{
+    for (TFieldIterator<UObjectProperty> It(Struct); It; ++It)
+    {
+        UObject* const Object = It->GetObjectPropertyValue(It->ContainerPtrToValuePtr<void>(Row));
+        if (Object && !Object->IsRooted())
+        {
+            Object->AddToRoot();
+        }
+    }
+    for (TFieldIterator<UStructProperty> It(Struct); It; ++It)
+    {
+        RootRowObjects(It->Struct, It->ContainerPtrToValuePtr<void>(Row));
+    }
 }
 
 // Copies the default tables' rows, once per process, before the first playlist's tables replace them.
@@ -3286,7 +4182,7 @@ static void TakeDefaultLootRows()
         return;
     }
     bTaken = true;
-    for (FDefaultLootRows* Defaults : { &DefaultTierRows, &DefaultPackageRows })
+    for (FDefaultLootRows* Defaults : { &DefaultTierRows, &DefaultPackageRows, &DefaultRangedWeaponRows })
     {
         UDataTable* Table = LoadObject<UDataTable>(nullptr, Defaults->Path);
         UScriptStruct* Struct = Table ? static_cast<UScriptStruct*>(Table->RowStruct) : nullptr;
@@ -3301,8 +4197,33 @@ static void TakeDefaultLootRows()
             Struct->InitializeStruct(Copy);
             Struct->CopyScriptStruct(Copy, Pair.Value);
             Defaults->Rows.Add({ Pair.Key, Copy });
+            if (Defaults == &DefaultRangedWeaponRows)
+            {
+                RootRowObjects(Struct, Copy);
+            }
         }
     }
+}
+
+// ApplyPlaylistDataTables (14.10 0x1F87CC0) empties AthenaRangedWeapons for the rows of the playlist's RangedWeapons too, and
+// 14.10's AthenaCompositeARW_Infiltration (Playlist_Infiltration, Payload's, Playlist_Cobalt_Squads_P_Respawn, Playlist_Respawn_Op_16)
+// has neither rows nor ParentTables: every gun of the match had a magazine of 0. Its other tables (game data, resource rates)
+// have their rows. The default rows are a fallback: if Epic's server had rows of the mode's own, they aren't in the build.
+static void RestoreRangedWeaponRows(int32_t PlaylistId)
+{
+    UDataTable* const Table = DefaultRangedWeaponRows.Rows.Num() > 0 ? LoadObject<UDataTable>(nullptr, DefaultRangedWeaponRows.Path) : nullptr;
+    if (!Table || Table->GetRowMap().Num() > 0 || static_cast<UScriptStruct*>(Table->RowStruct) != DefaultRangedWeaponRows.Struct)
+    {
+        return;
+    }
+    for (const auto& [RowName, Row] : DefaultRangedWeaponRows.Rows)
+    {
+        if (uint8_t* const NewRow = Table->AddRow(RowName))
+        {
+            DefaultRangedWeaponRows.Struct->CopyScriptStruct(NewRow, Row);
+        }
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: playlist %d's ranged weapon table is empty, the default's %d rows are back"), PlaylistId, Table->GetRowMap().Num());
 }
 
 // The table the match's loot rolls read: from 5.21 the playlist's own (PlaylistTable, which the game mode's
@@ -3358,8 +4279,29 @@ static void MergeDefaultLootRows(int32_t PlaylistId, const TPair<UDataTable*, UD
     {
         return;
     }
-    const int32_t Tiers = MergeDefaultRows<FFortLootTierData>(DefaultTierRows, RolledLootTable(DefaultTierRows, PlaylistTables.Key),
+    UDataTable* const TierTable = RolledLootTable(DefaultTierRows, PlaylistTables.Key);
+    TSet<FName> OwnTierGroups;
+    if (TierTable && static_cast<UScriptStruct*>(TierTable->RowStruct) == DefaultTierRows.Struct)
+    {
+        for (auto& Pair : TierTable->GetRowMap())
+        {
+            OwnTierGroups.Add(static_cast<FName>(reinterpret_cast<const FFortLootTierData*>(Pair.Value)->TierGroup));
+        }
+    }
+    const int32_t Tiers = MergeDefaultRows<FFortLootTierData>(DefaultTierRows, TierTable,
         [](FFortLootTierData& Row) { return static_cast<FName>(Row.TierGroup); });
+    if (Tiers > 0)
+    {
+        for (auto& Pair : TierTable->GetRowMap())
+        {
+            const FName TierGroup = reinterpret_cast<const FFortLootTierData*>(Pair.Value)->TierGroup;
+            if (!OwnTierGroups.Contains(TierGroup))
+            {
+                OwnTierGroups.Add(TierGroup);
+                AddedDefaultTierGroups.Add({ TierTable, TierGroup });
+            }
+        }
+    }
     const int32_t Packages = MergeDefaultRows<FFortLootPackageData>(DefaultPackageRows, RolledLootTable(DefaultPackageRows, PlaylistTables.Value),
         [](FFortLootPackageData& Row) { return static_cast<FName>(Row.LootPackageID); });
     if (Tiers > 0 || Packages > 0)
@@ -3392,18 +4334,39 @@ static bool OverrideTablesHaveTierGroup(UCompositeDataTable* Composite, FName Ti
     return false;
 }
 
+// Whether a playlist's plain loot tier table has rows of TierGroup of its own, not the defaults' MergeDefaultLootRows added.
+static bool PlainTableHasTierGroup(UDataTable* Table, FName TierGroup)
+{
+    for (const TPair<UDataTable*, FName>& Added : AddedDefaultTierGroups)
+    {
+        if (Added.Key == Table && Added.Value == TierGroup)
+        {
+            return false;
+        }
+    }
+    for (auto& Pair : Table->GetRowMap())
+    {
+        if (static_cast<FName>(reinterpret_cast<const FFortLootTierData*>(Pair.Value)->TierGroup) == TierGroup)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Season 12's faction chests (Tiered_Chest_Athena_FactionChest(_NoLocks): EgoLootTier, AlterLootTier, NeutralLootTier)
 // search Loot_AthenaTreasure_Blue / _Red / _White once their faction is set. Epic's One Shot data (12.00 to 12.21,
 // Playlist_Low_*: AthenaCompositeLTD_Low = AthenaLootTierData_Client + Low/OverrideLootTierData) overrides
 // Loot_AthenaTreasure with snipers but never covered the faction groups, so those chests kept the default rows'
 // pistols and ARs. The owner ruled it a bug (#1083) and asked for the playlist's sniper treasure there: a faction group
 // the playlist's own override tables have no row of rolls their Loot_AthenaTreasure when they override that. Default
-// playlists, whose tables override nothing, and builds without composite tables keep the group.
+// playlists, whose tables override nothing, and builds without composite tables keep the group. Unvaulted's table is a
+// plain one (13.30 Playlist_Unvaulted_*: 9 tier groups, no faction ones), so MergeDefaultLootRows gave those chests the
+// season's own weapons: a group it added rolls the table's Loot_AthenaTreasure the same way.
 static FName RedirectFactionTreasureGroup(const AFortGameModeAthena* GameMode, FName TierGroup)
 {
     static const wchar_t* const FactionPrefix = L"Loot_AthenaTreasure_";
-    if (TierGroup.IsNone() || TablesGameMode.Get() != GameMode || !TablesLoot.Key || !UCompositeDataTable::HasParentTables()
-        || !TablesLoot.Key->IsA(UCompositeDataTable::StaticClass()))
+    if (TierGroup.IsNone() || TablesGameMode.Get() != GameMode || !TablesLoot.Key || !UCompositeDataTable::HasParentTables())
     {
         return TierGroup;
     }
@@ -3412,10 +4375,18 @@ static FName RedirectFactionTreasureGroup(const AFortGameModeAthena* GameMode, F
     {
         return TierGroup;
     }
-    UCompositeDataTable* Composite = static_cast<UCompositeDataTable*>(TablesLoot.Key);
+    UCompositeDataTable* const Composite = TablesLoot.Key->IsA(UCompositeDataTable::StaticClass()) ? static_cast<UCompositeDataTable*>(TablesLoot.Key) : nullptr;
+    if (!Composite && static_cast<UScriptStruct*>(TablesLoot.Key->RowStruct) != DefaultTierRows.Struct)
+    {
+        return TierGroup;
+    }
+    const auto HasTierGroup = [Composite](FName Group)
+    {
+        return Composite ? OverrideTablesHaveTierGroup(Composite, Group) : PlainTableHasTierGroup(TablesLoot.Key, Group);
+    };
     const FString BaseName = GroupName.Left(static_cast<int32_t>(wcslen(FactionPrefix)) - 1);
     const FName BaseGroup(*BaseName, FNAME_Find);
-    if (BaseGroup.IsNone() || OverrideTablesHaveTierGroup(Composite, TierGroup) || !OverrideTablesHaveTierGroup(Composite, BaseGroup))
+    if (BaseGroup.IsNone() || HasTierGroup(TierGroup) || !HasTierGroup(BaseGroup))
     {
         return TierGroup;
     }
@@ -3423,7 +4394,7 @@ static FName RedirectFactionTreasureGroup(const AFortGameModeAthena* GameMode, F
     if (!Logged.Contains(TierGroup))
     {
         Logged.Add(TierGroup);
-        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: playlist %d's loot tables override %s but not %s, so its chests roll %s"), TablesPlaylistId,
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: playlist %d's own loot tables have %s but not %s, so its chests roll %s"), TablesPlaylistId,
             *BaseName, *GroupName, *BaseName);
     }
     return BaseGroup;
@@ -3516,6 +4487,60 @@ static void RebuildFlightPathsFor(AFortGameModeAthena* GameMode, int32_t Playlis
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the aircraft paths were built for playlist %d, so the game builds them again for the match's playlist %d"), WorldPlaylistId, PlaylistId);
 }
 
+static void AddGameFeatureLootTable(FScriptArray& OutTables, const TAssetPtr<UDataTable>& SoftTable)
+{
+    UDataTable* const Table = SoftTable.LoadSynchronous();
+    if (!Table)
+    {
+        return;
+    }
+    // The getters take only loaded tables, and a soft pointer doesn't keep one loaded.
+    if (!Table->IsRooted())
+    {
+        Table->AddToRoot();
+    }
+    const int32_t Index = OutTables.AddZeroed(1, sizeof(FSoftObjectPtr));
+    FSoftObjectPtr* const Element = new (static_cast<FSoftObjectPtr*>(OutTables.GetData()) + Index) FSoftObjectPtr(SoftTable);
+    Element->WeakPtr = reinterpret_cast<const UObject*>(Table);
+}
+
+// The client build's ApplyPlaylistDataTables ends with the active plugins' data (14.00 0x26105C0) and an empty loop over
+// it. Best guess of the loop: the plugins' tables for the playlist, which their data names by playlist tag (14.00's
+// HighTower: the Stark drones' Loot_HighTowerDrone, Battle Royale's own Bramble Shield and Doom values). The world's
+// containers have no group of theirs, so nothing is rolled again for them.
+void AFortGameModeAthena::ApplyPlaylistDataTables()
+{
+#if WITH_SERVER_CODE
+    const UFortGlobals* const Globals = HasGameFeatureLootData() && UFortGameFeatureData::HasPlaylistTables() ? UFortGlobals::Get() : nullptr;
+    const UFortGameFeaturePluginManager* const PluginManager = Globals ? Globals->GameFeaturePluginManager : nullptr;
+    const AFortGameStateAthena* const GameState = PluginManager && AFortGameStateAthena::HasCurrentPlaylist() ? AthenaGameStateOf(this) : nullptr;
+    const UFortPlaylistAthena* const Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
+    const FGameplayTagContainer PlaylistTags = Playlist ? static_cast<FGameplayTagContainer>(Playlist->GameplayTagContainer) : FGameplayTagContainer();
+    const TArray<UFortGameFeatureData*> GameFeatures = Playlist ? PluginManager->GetGameFeatureData() : TArray<UFortGameFeatureData*>();
+    // Before the game's own, which ends with UCurveTable::InvalidateAllCachedCurves (14.00 0x4A32B00).
+    for (const UFortGameFeatureData* const FeatureData : GameFeatures)
+    {
+        FeatureData->ApplyPlaylistGameData(PlaylistTags);
+    }
+    Natives::AFortGameModeAthena_ApplyPlaylistDataTables(this);
+    if (!PluginManager)
+    {
+        return;
+    }
+    // Every element is AddGameFeatureLootTable's, without a sub path to free, and the getters keep none of them.
+    GameFeatureLootTierData.Empty();
+    GameFeatureLootPackageData.Empty();
+    for (const UFortGameFeatureData* const FeatureData : GameFeatures)
+    {
+        const FFortGameFeatureLootTableData& LootTables = FeatureData->GetLootTableData(PlaylistTags);
+        AddGameFeatureLootTable(GameFeatureLootTierData, LootTables.LootTierData);
+        AddGameFeatureLootTable(GameFeatureLootPackageData, LootTables.LootPackageData);
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the GameFeatures plugins add %d loot tier and %d loot package tables for %s"), GameFeatureLootTierData.Num(), GameFeatureLootPackageData.Num(),
+        Playlist ? *Playlist->PlaylistNameText() : L"no playlist");
+#endif
+}
+
 // The match's playlist, once its assignment gives the world another one than its tables are: the tables are
 // applied (the game's ApplyPlaylistDataTables; the game mode's own call to it is the same rows), and the loot is
 // rolled again with them before the players come. Only while the match is in its warmup or before.
@@ -3533,13 +4558,15 @@ static void ApplyMatchPlaylist(AFortGameModeAthena* Athena)
     }
     if (PlaylistId == TablesPlaylistId)
     {
+        RestoreRangedWeaponRows(PlaylistId);
         ABuildingContainer::InitializeWaitingFloorLoot(Athena->GetWorld(), L"as the match's playlist loaded");
         return;
     }
     const int32_t Previous = TablesPlaylistId;
     TablesPlaylistId = PlaylistId;
     RebuildFlightPathsFor(Athena, PlaylistId, Previous);
-    Natives::AFortGameModeAthena_ApplyPlaylistDataTables(Athena);
+    Athena->ApplyPlaylistDataTables();
+    RestoreRangedWeaponRows(PlaylistId);
     const TPair<UDataTable*, UDataTable*> Tables = PlaylistLootTables(Athena, PlaylistId);
     MergeDefaultLootRows(PlaylistId, Tables);
     if (AFortGameMode::HasLootDataTables() && (Tables.Key || Tables.Value))
@@ -3553,6 +4580,8 @@ static void ApplyMatchPlaylist(AFortGameModeAthena* Athena)
     {
         UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: playlist %d's loot drops %d rounds a search and floor loot spot"), PlaylistId, static_cast<int32_t>(Playlist->LootDropRounds));
     }
+    // Epic's UpdateLootForBuildingContainers runs after each ApplyPlaylistDataTables; Core's second run is split: the
+    // spawners roll again only for other loot tables, and the machines only if they waited for this playlist.
     const bool bOtherTables = Tables != TablesLoot;
     TablesLoot = Tables;
     if (bOtherTables)
@@ -3605,14 +4634,32 @@ static void ReportIslandEvent(AFortGameModeAthena* Athena, const wchar_t* When)
     int32_t Total = 0;
     int32_t Rifts = 0;
     int32_t Enemies = 0;
+    // The classes that count for nothing here go first: asking each of the map's actors for its world costs more than the
+    // walk itself (0.06 to 0.13 s on 13.00, three times a match).
+    const UClass* OtherClass = nullptr;
     for (TObjectIterator<AActor> It; It; ++It)
     {
         AActor* Actor = *It;
-        if (Actor->GetWorld() != World || Actor->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || Actor->IsPendingKill())
+        if (Actor->GetClass() == OtherClass)
         {
             continue;
         }
         const FName ClassName = Actor->GetClass()->GetFName();
+        bool bCounts = (EncounterClass && Actor->IsA(EncounterClass)) || (ABuildingRift::StaticClass() && Actor->IsA(ABuildingRift::StaticClass()))
+            || (AFortAIPawn::StaticClass() && Actor->IsA(AFortAIPawn::StaticClass()));
+        for (const FName& Name : Names)
+        {
+            bCounts |= !Name.IsNone() && ClassName == Name;
+        }
+        if (!bCounts)
+        {
+            OtherClass = Actor->GetClass();
+            continue;
+        }
+        if (Actor->GetWorld() != World || Actor->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || Actor->IsPendingKill())
+        {
+            continue;
+        }
         for (size_t Index = 0; Index < UE_ARRAY_COUNT(EventActors); ++Index)
         {
             if (!Names[Index].IsNone() && ClassName == Names[Index])
@@ -3667,11 +4714,78 @@ static void CheckMatchPlaylist(AFortGameModeAthena* Athena)
     SetGameModeTimer(Athena, Events.PlaylistTimer, MatchPlaylistCheckInterval, &CheckMatchPlaylist);
 }
 
+// The playlist's Supply Llamas, once its additional levels are in, so that none is put where one of their buildings comes:
+// their streaming starts with the playlist's own load, and OnCurrentPlaylistLoaded doesn't wait for it. Else as the warmup
+// starts (ReadyToStartMatch waits for those levels), or at the bus.
+static void SpawnPlaylistLlamas(AFortGameModeAthena* Athena)
+{
+    FMatchEvents& Events = MatchEventsOf(Athena);
+    const AFortGameStateAthena* const GameState = AthenaGameStateOf(Athena);
+    if (!GameState || Events.PlaylistRolledFor < 0 || Events.bPlaylistSpawnedLlamas)
+    {
+        return;
+    }
+    if (!GameState->AreAllAdditionalPlaylistLevelsVisible())
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the Supply Llamas wait for the playlist's additional levels"));
+        return;
+    }
+    SpawnMapLlamas(Athena);
+    Events.bPlaylistSpawnedLlamas = true;
+}
+
+// The chests, ammo boxes and Supply Llamas of the match's playlist, before its players come. Epic's calls are
+// UpdateLootForBuildingContainers -> AFortAthenaMapInfo::UpdateBuildingContainerSpawns and OnPlaylistDataLoaded ->
+// AFortAthenaMapInfo::SpawnLlamas (21.40), just before the broadcast this follows. At the bus they held the game thread
+// 0.28 s as it set off (13.00: 2067 containers, 5 llamas). Containers of levels that are shown later (the playlist's own)
+// roll at the bus. Not in Creative (Battle Lab too), whose bus phase keeps doing both.
+static void SpawnMapItemsFromPlaylist(AFortGameModeAthena* Athena)
+{
+    FMatchEvents& Events = MatchEventsOf(Athena);
+    const AFortGameStateAthena* GameState = AthenaGameStateOf(Athena);
+    if (!GameState || GameState->GamePhase >= EAthenaGamePhase::GetAircraft() || TablesGameMode.Get() != Athena || TablesPlaylistId < 0 || AFortPlayerControllerAthena::IsCreativeMatch(Athena))
+    {
+        return;
+    }
+    if (Events.PlaylistRolledFor >= 0)
+    {
+        if (Events.PlaylistRolledFor != TablesPlaylistId)
+        {
+            UE_LOG(LogFortGameModeAthena, Warning, TEXT("Battle Royale: the containers and llamas are playlist %d's, the match's is now %d"), Events.PlaylistRolledFor, TablesPlaylistId);
+        }
+        return;
+    }
+    Events.PlaylistRolledFor = TablesPlaylistId;
+    if (Events.bSpawnPercentsWaitForAircraft)
+    {
+        TArray<ABuildingContainer*> Containers;
+        int32_t Hidden = 0;
+        for (ABuildingContainer* const Container : GetPlacedContainers(Athena->GetWorld()))
+        {
+            if (!IsInShownLevel(Container))
+            {
+                ++Hidden;
+                continue;
+            }
+            Containers.Add(Container);
+            Events.PlaylistRolledContainers.Add(FWeakObjectPtr(Container));
+        }
+        if (Hidden > 0)
+        {
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d placed containers' levels aren't shown yet, they roll at the bus"), Hidden);
+        }
+        ApplySpawnPercents(Athena, MoveTemp(Containers));
+    }
+    SpawnPlaylistLlamas(Athena);
+}
+
 // From 4.4, the tick after the game state's OnCurrentPlaylistLoaded.
 static void AfterCurrentPlaylistLoaded(AFortGameModeAthena* Athena)
 {
     MatchEventsOf(Athena).PlaylistTimer.Invalidate();
     ApplyMatchPlaylist(Athena);
+    SpawnMapItemsFromPlaylist(Athena);
+    UFortQuestManager::PrepareXPEventTable(Athena->GetWorld());
 }
 
 namespace
@@ -3748,10 +4862,18 @@ static void CheckTeamSwitches(AFortGameModeAthena* GameMode)
         const uint8_t Team = static_cast<uint8_t>(State->TeamIndex);
         const uint8_t* const KnownTeam = Watch.Teams.Find(State);
         const uint8_t Known = KnownTeam ? *KnownTeam : Spectator;
-        if (!KnownTeam || Known == Team || Known == Spectator || Team == Spectator)
+        const auto IsNonParticipant = [](AFortPlayerStateAthena* Other) { return UFortServerBotManagerAthena::IsNonParticipant(reinterpret_cast<const UObject*>(Other->GetOwner())); };
+        if (!KnownTeam || Known == Team || Known == Spectator || Team == Spectator || IsNonParticipant(State))
         {
             continue;
         }
+#if WITH_SERVER_CODE
+        // 14.40's Midas' Revenge: a Shadow changes teams and stays in its squad, which is placed and wins together.
+        if (UArsenicCorePlayerComponent::FindFor(Cast<AController>(reinterpret_cast<UObject*>(State->GetOwner()))))
+        {
+            continue;
+        }
+#endif
         bSwitched = true;
         const auto IsPlayer = [](AFortPlayerStateAthena* Other) { return Cast<APlayerController>(reinterpret_cast<UObject*>(Other->GetOwner())) != nullptr; };
         uint8_t Squad = 0;
@@ -3765,7 +4887,7 @@ static void CheckTeamSwitches(AFortGameModeAthena* GameMode)
                 continue;
             }
             Used.Add(OtherSquad);
-            if (static_cast<uint8_t>(Other->TeamIndex) != Team)
+            if (static_cast<uint8_t>(Other->TeamIndex) != Team || IsNonParticipant(Other))
             {
                 continue;
             }
@@ -3788,7 +4910,7 @@ static void CheckTeamSwitches(AFortGameModeAthena* GameMode)
         int32_t Joined = 0;
         for (AFortPlayerStateAthena* Other : States)
         {
-            if ((Other == State || static_cast<uint8_t>(Other->TeamIndex) == Team) && static_cast<uint8_t>(Other->SquadId) != Squad
+            if ((Other == State || static_cast<uint8_t>(Other->TeamIndex) == Team) && static_cast<uint8_t>(Other->SquadId) != Squad && !IsNonParticipant(Other)
                 && (Other == State || static_cast<uint8_t>(Other->SquadId) == 0 || !IsPlayer(Other)))
             {
                 Other->SquadId = Squad;
@@ -3818,7 +4940,7 @@ static void CheckTeamSwitches(AFortGameModeAthena* GameMode)
 
 bool AFortGameModeAthena::IsRespawningAllowed(AFortPlayerState* PlayerState)
 {
-    // From 6.01 the build's own, intact and virtual (HookVTables finds its slot), which is what the pawn's death handler
+    // From 5.41 the build's own, intact and virtual (HookVTables finds its slot), which is what the pawn's death handler
     // goes by when it has the player respawn (6.02 AFortPlayerPawnAthena 0xC486D0: "call [rax+9A8h]", then the respawn
     // time and RespawnPlayerAfterDeath's timer). Core's reading of the playlist below said no for a playlist whose
     // mutator brings the players back (Playlist_Disco has no RespawnType), so each death in Disco Domination was also
@@ -3847,21 +4969,34 @@ bool AFortGameModeAthena::IsRespawningAllowed(AFortPlayerState* PlayerState)
     UFortPlaylistAthena* Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
     if (!Playlist || Playlist->RespawnType == EAthenaRespawnType::GetNone())
     {
-        // From 6.01 the build's own yes stands: a mutator's (Playlist_Disco has no RespawnType).
+        // From 6.00 the build's own yes stands: a mutator's (Playlist_Disco has no RespawnType).
         return bOwnAnswer;
     }
-    // The storm rule: Core's reading of the death cause, from 6.01 on top of the build's own (the end of 6.02 0xBD08A0),
-    // which is the death's location against the safe zone as it is now (0xBD04A0: the game mode's SafeZoneIndicator, its
-    // place and Radius), in the safe zones phase, and only for a death the game stored: DeathInfo.bInitialized. Core's
-    // OnPawnDied stores a player's death that way from 6.01 (the player state's own store, 0xC4A090), so the build's
-    // own no was asked above, and it is the answer the pawn's death handler goes by too (0xC486D0 calls the build's
-    // function, not this one): a player the storm killed outside the circle isn't respawned by the game any more while
-    // Core has them out. The cause's rule stays under it for a death that isn't stored (a build before 6.01, a store
-    // that wasn't found) and for a storm death the build's own would let back: that the storm's damage and 0xBD04A0
-    // always agree on who is outside isn't something the image shows (the damage isn't applied through 0xBD04A0, whose
-    // other caller is a pickup's despawn, 0xFC30A0), and a player who died to the storm must be out or a Playground
-    // match never ends. Where the two disagree the game still respawns a player Core has out.
+    // The storm rule. From 6.00 the build's own answer above has it for a stored death (DeathInfo.bInitialized): the
+    // death's location against the current circle (6.02 0xBD08A0 -> 0xBD04A0; 7.40 0x...E1179290, 10.40 game state slot
+    // 0x960 0x...93BD45C0, 11.31 slot 0x998 0x...91671BB0, 12.61 slot 0x9D8 0x198DEA0 -> 0x1A3A010: SafeZoneIndicator's
+    // Radius against the 2D distance from its location to DeathLocation; no indicator or no stored death is a yes), and
+    // the pawn's death handler respawns by that answer, not by this function (6.02 0xC486D0; 10.40 OnDeathServer
+    // 0x...93C31C70 asks game mode slot 0x9B8): a no from Core's death cause where the build said yes counted out a
+    // player the game brought back (a mutator's definite yes, a storm tick as the player got back inside). So a death
+    // Core stores the game's way (OnPawnDied's SetDeathInfo) goes by the build's answer alone.
     const AFortPlayerStateAthena* AthenaPlayerState = Cast<AFortPlayerStateAthena>(PlayerState);
+    if (bOwnAnswer && AthenaPlayerState && AFortPlayerStateAthena::HasSetDeathInfo() && FDeathInfo::HasInitialized() && AthenaPlayerState->DeathInfo.bInitialized)
+    {
+        return true;
+    }
+    // 6.00 already has 6.01's rule in the game mode's slot 0x135 (0xFFFF80091AE35CC0: GameplayMutators +0xED8, their
+    // slot 0xC0; then its own unreflected flag +0x8D0 bit 1, not the game state's; then yes unless GamePhase >=
+    // SafeZones, RespawnType InfiniteRespawnExceptStorm, DeathInfo.bInitialized and the death's 2D distance to the
+    // SafeZoneIndicator over its radius), and the pawn's death handler (slot 0x135, 0xFFFF80091AE994C0) respawns by it,
+    // after the controller's OnPawnDied (0xFFFF80091AE98E10) has stored the death: HookVTables finds the slot there by
+    // that rule's reads, and OnPawnDied stores the death the game's way, so a 6.00 death takes the path above too.
+    // 5.41 has the same rule in the same slot (0xBF1BF0) without the mutators: its own flag first (+0x8C8 bit 0), then
+    // the storm test. Its pawn's death handler (0xC56070) asks it too, and its FinishRestartPlayer (0xBE82F0) moves the
+    // new pawn over the stored death by the playlist's RespawnHeight.
+    // Core's reading of the death cause stands in for the location rule where the build couldn't apply it: before 5.41
+    // (4.2 0xA19780's own isn't called; its rule wasn't read) and for a death not stored the game's way (the build's own
+    // says yes to it, and a player who died to the storm must be out or a Playground match never ends).
     return !AthenaPlayerState || !AFortPlayerStateAthena::HasEliminator() || Playlist->RespawnType != EAthenaRespawnType::GetInfiniteRespawnExceptStorm()
         || AthenaPlayerState->DeathInfo.DeathCause != EDeathCause::GetOutsideSafeZone();
 }
@@ -3954,7 +5089,11 @@ void AFortGameModeAthena::ApplyPlaylistDataTablesOnce()
     TablesGameMode = this;
     TablesPlaylistId = AppliedPlaylistId(this);
     TakeDefaultLootRows();
-    Natives::AFortGameModeAthena_ApplyPlaylistDataTables(this);
+    if (const AFortAthenaMapInfo* const MapInfo = AFortAthenaMapInfo::StaticClass() ? FindMapInfo(GetWorld()) : nullptr)
+    {
+        MapInfo->TakeBaseSpawnRows();
+    }
+    ApplyPlaylistDataTables();
     TablesLoot = PlaylistLootTables(this, TablesPlaylistId);
     if (TablesPlaylistId >= 0)
     {
@@ -3972,9 +5111,12 @@ bool AFortGameModeAthena::RollsFromPlaylistDataTables() const
     return TablesGameMode.Get() == this;
 }
 
-void AFortGameModeAthena::SpawnVendingMachines()
+void AFortGameModeAthena::UpdateLootForBuildingContainers()
 {
 #if WITH_SERVER_CODE
+    // The spawners roll from the playlist's tables (21.40's spawner waits for them: bAthenaPostApplyPlaylistDataTables).
+    ABGAConsumableSpawner::SpawnWorldConsumables(GetWorld());
+
     // Whether a machine stands, its rarity, cost and what it sells are the match's playlist's: the rarity weights and
     // costs are AthenaGameData's Default.VendingMachine rows and the items its Loot_AthenaVending rows, which
     // ApplyPlaylistDataTables (3.5.1 0x9DC890) replaces with the playlist's own (Snipers, High Explosives and Sky Supply
@@ -3983,7 +5125,6 @@ void AFortGameModeAthena::SpawnVendingMachines()
     // on, so the machines rolled at the world's creation took the default tables in every LTM (#291). They wait for it
     // (HandleCurrentPlaylistLoaded), or for the bus if it never comes.
     // A playlist without vending loot of its own (Blitz) gets the default rows back (MergeDefaultLootRows).
-    ApplyPlaylistDataTablesOnce();
     if (TablesGameMode.Get() == this && TablesPlaylistId < 0 && AFortAthenaMapInfo::StaticClass() && AFortAthenaMapInfo::HasVendingMachines())
     {
         VendingGameMode = this;
@@ -4010,7 +5151,7 @@ static void BindMatchPawns(AFortGameModeAthena* Athena)
     const FName Handler = PawnDiedHandler->GetFName();
     for (APlayerState* PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
     {
-        AController* Controller = PlayerState ? Cast<AController>(reinterpret_cast<UObject*>(PlayerState->GetOwner())) : nullptr;
+        AController* Controller = PlayerState ? PlayerState->GetOwningController() : nullptr;
         AFortPawn* Pawn = Controller ? Cast<AFortPawn>(reinterpret_cast<UObject*>(static_cast<APawn*>(Controller->Pawn))) : nullptr;
         if (Pawn)
         {
@@ -4058,26 +5199,41 @@ static void CheckMatchPlayers(AFortGameModeAthena* Athena)
     }
 }
 
+// How many storm circles the map info defines, -1 when it can't be read. From 7.40 it has one definition whose curve
+// levels are the circles (7.40 0xD5D940, 10.40 0x11E72C0: Count at level 0), before it an array with one for each.
+static int32_t NumSafeZoneDefinitions(AFortAthenaMapInfo* MapInfo)
+{
+    if (MapInfo && AFortAthenaMapInfo::HasSafeZoneDefinition())
+    {
+        // No playlist has near 100 circles: a value outside that isn't a count.
+        const float Count = static_cast<FFortSafeZoneDefinition&>(MapInfo->SafeZoneDefinition).Count.GetValueAtLevel(0.0f);
+        return Count >= 0.0f && Count <= 100.0f ? static_cast<int32_t>(Count) : -1;
+    }
+    return MapInfo && AFortAthenaMapInfo::HasSafeZoneDefinitions() ? MapInfo->SafeZoneDefinitions.Num() : -1;
+}
+
 // How long each of the match's storm circles holds and shrinks for, as the map info's definitions read now (the
 // match's playlist's game data): what StartNewSafeZonePhase sets the storm circle's times from.
 static void ReportSafeZoneDefinitions(AFortGameModeAthena* Athena)
 {
-    AFortGameStateAthena* GameState = AFortAthenaMapInfo::HasSafeZoneDefinitions() ? AthenaGameStateOf(Athena) : nullptr;
+    AFortGameStateAthena* GameState = AthenaGameStateOf(Athena);
     AFortAthenaMapInfo* MapInfo = GameState ? static_cast<AFortAthenaMapInfo*>(GameState->MapInfo) : nullptr;
-    if (!MapInfo)
+    const int32_t NumCircles = NumSafeZoneDefinitions(MapInfo);
+    if (NumCircles < 0)
     {
         return;
     }
-    const TStructArray<FFortSafeZoneDefinition>& Definitions = MapInfo->SafeZoneDefinitions;
+    const bool bOneDefinition = AFortAthenaMapInfo::HasSafeZoneDefinition();
     FString Circles;
-    for (int32_t Index = 0; Index < Definitions.Num(); ++Index)
+    for (int32_t Index = 0; Index < NumCircles; ++Index)
     {
-        const FFortSafeZoneDefinition& Definition = Definitions[Index];
-        Circles += FString::Printf(TEXT("%s%d: %.0f+%.0f (radius %.0f)"), Index ? TEXT(", ") : TEXT(""), Index, Definition.WaitTime.GetValueAtLevel(0.0f),
-            Definition.ShrinkTime.GetValueAtLevel(0.0f), Definition.Radius.GetValueAtLevel(0.0f));
+        const FFortSafeZoneDefinition& Definition = bOneDefinition ? static_cast<const FFortSafeZoneDefinition&>(MapInfo->SafeZoneDefinition) : MapInfo->SafeZoneDefinitions[Index];
+        const float Level = bOneDefinition ? static_cast<float>(Index) : 0.0f;
+        Circles += FString::Printf(TEXT("%s%d: %.0f+%.0f (radius %.0f)"), Index ? TEXT(", ") : TEXT(""), Index, Definition.WaitTime.GetValueAtLevel(Level),
+            Definition.ShrinkTime.GetValueAtLevel(Level), Definition.Radius.GetValueAtLevel(Level));
     }
-    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the storm's circles hold and shrink for, in seconds, %s; the first comes %.0f s after the safe zones start"), *Circles,
-        MapInfo->SafeZoneStartDelay.GetValueAtLevel(0.0f));
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the storm's circles hold and shrink for, in seconds, %s%s"), *Circles,
+        AFortAthenaMapInfo::HasSafeZoneStartDelay() ? *FString::Printf(TEXT("; the first comes %.0f s after the safe zones start"), MapInfo->SafeZoneStartDelay.GetValueAtLevel(0.0f)) : TEXT(""));
 }
 
 // The match abandon process (9.20 on) for a team Core's bots filled. StartAircraftPhase's StartMatchAbandonProcess
@@ -4200,9 +5356,51 @@ static void LockTeamsForMatchAbandon(AFortGameModeAthena* Athena)
     }
 }
 
+// bDisableGCOnServerDuringMatch: a collection marks some 700,000 objects in one frame, 70 to 105 ms every 61 s of a 13.00 or
+// 13.20 match. What read the flag is stripped (the build only sets it and turns it back), so Core's stand-in is the engine's
+// own interval, as the game mode sets it for a playlist with a GarbageCollectionFrequency (13.20 0x1DC9933); such a playlist
+// keeps its own. Not switched off for good: 1800 s is past the end of a Battle Royale match, and one that goes on longer
+// still lets go of its garbage (9,000 to 15,000 objects a minute) well before the engine's limit of 2,162,688 objects.
+static void SetMatchGarbageCollection(AFortGameModeAthena* GameMode, bool bDuringMatch)
+{
+#if WITH_SERVER_CODE
+    constexpr float MatchInterval = 1800.0f;
+    // The interval to put back; it outlives the game mode, as the console variable does.
+    static float DefaultInterval = -1.0f;
+    if (bDuringMatch == (DefaultInterval >= 0.0f) || (bDuringMatch && !GameMode->bDisableGCOnServerDuringMatch))
+    {
+        return;
+    }
+    IConsoleVariable* const Interval = IConsoleManager::Get().FindConsoleVariable(L"gc.TimeBetweenPurgingPendingKillObjects");
+    if (!Interval)
+    {
+        return;
+    }
+    if (!bDuringMatch)
+    {
+        Interval->Set(DefaultInterval);
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: garbage is collected every %.1f s again"), DefaultInterval);
+        DefaultInterval = -1.0f;
+        return;
+    }
+    AFortGameStateAthena* const GameState = AFortGameStateAthena::HasCurrentPlaylist() ? AthenaGameStateOf(GameMode) : nullptr;
+    const UFortPlaylistAthena* const Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
+    const float Current = Interval->GetFloat();
+    if ((Playlist && Playlist->GarbageCollectionFrequency > 0.0f) || Current >= MatchInterval)
+    {
+        return;
+    }
+    DefaultInterval = Current;
+    Interval->Set(MatchInterval);
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: no garbage collection during the match (bDisableGCOnServerDuringMatch): every %.0f s instead of %.1f s"), MatchInterval, Current);
+#endif
+}
+
 // The game phase the game state is in, when it isn't the one handled last: the bus under way (the chests' and ammo
 // boxes' spawn percents, the Supply Llamas, the vending machines still waiting for the match's playlist), the
 // match's playlist by the warmup, the warmup's report, room and length, and the match's results.
+static void PlaceTeamsLeftAtEnd(AFortGameModeAthena* GameMode);
+
 static void RunGamePhase(AFortGameModeAthena* Athena)
 {
     FMatchEvents& Events = MatchEventsOf(Athena);
@@ -4249,9 +5447,30 @@ static void RunGamePhase(AFortGameModeAthena* Athena)
         if (Events.bSpawnPercentsWaitForAircraft)
         {
             Events.bSpawnPercentsWaitForAircraft = false;
-            ApplySpawnPercents(Athena);
+            TArray<ABuildingContainer*> Containers;
+            for (ABuildingContainer* const Container : GetPlacedContainers(Athena->GetWorld()))
+            {
+                if (!Events.PlaylistRolledContainers.Contains(FWeakObjectPtr(Container)))
+                {
+                    Containers.Add(Container);
+                }
+            }
+            if (Events.PlaylistRolledContainers.Num() > 0)
+            {
+                UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %d placed containers came after the playlist's roll and roll now"), Containers.Num());
+            }
+            if (Containers.Num() > 0)
+            {
+                ApplySpawnPercents(Athena, MoveTemp(Containers));
+            }
+            Events.PlaylistRolledContainers.Empty();
+            ApplyVehicleSpawnPercents(Athena);
         }
-        SpawnMapLlamas(Athena);
+        if (!Events.bPlaylistSpawnedLlamas)
+        {
+            SpawnMapLlamas(Athena);
+        }
+        ABGAConsumableSpawner::SpawnLateWorldConsumables(Athena->GetWorld());
         LockTeamsForMatchAbandon(Athena);
         StartTimeElapsedStatEvents(Athena);
         Athena->ReportTournamentPlacement();
@@ -4267,9 +5486,15 @@ static void RunGamePhase(AFortGameModeAthena* Athena)
         // The match is assigned before its players come: its playlist is the world's by the warmup, whatever told
         // Core.
         ApplyMatchPlaylist(Athena);
+        SpawnPlaylistLlamas(Athena);
     }
 
+    SetMatchGarbageCollection(Athena, Phase >= EAthenaGamePhase::GetWarmup() && Phase < EAthenaGamePhase::GetEndGame());
     WarmupPhaseChanged(Athena);
+    if (Phase == EAthenaGamePhase::GetEndGame())
+    {
+        PlaceTeamsLeftAtEnd(Athena);
+    }
     if (FMatchResults* Results = MatchResultsOf(Athena))
     {
         CheckMatchResults(Athena, *Results);
@@ -4311,6 +5536,8 @@ void AFortGameModeAthena::BindMatchEvents()
     AFortGameStateAthena* GameState = AthenaGameStateOf(this);
     Events.HandledPhase = GameState ? static_cast<uint8_t>(GameState->GamePhase) : 0xFF;
     Events.bPawnsBound = PawnDiedHandler != nullptr;
+    // The last world's match may have gone without its EndGame.
+    SetMatchGarbageCollection(this, false);
 
     if (GameState && GamePhaseChangedHandler && AFortGameStateAthena::HasGamePhaseChanged())
     {
@@ -4375,14 +5602,7 @@ static void StartTimeElapsedStatEvents(AFortGameModeAthena* GameMode)
     {
         return;
     }
-    const FWeakObjectPtr WeakGameMode(GameMode);
-    World->GetTimerManager().SetTimer(Events.TimeElapsedTimer, FTimerDelegate::CreateLambda([WeakGameMode]()
-    {
-        if (AFortGameModeAthena* Athena = static_cast<AFortGameModeAthena*>(WeakGameMode.Get()))
-        {
-            Athena->SendTimeElapsedStatEvents();
-        }
-    }), TimeElapsedInterval, true);
+    World->GetTimerManager().SetTimer(Events.TimeElapsedTimer, FTimerDelegate::CreateWeakLambda(GameMode, [GameMode]() { GameMode->SendTimeElapsedStatEvents(); }), TimeElapsedInterval, true);
 #endif
 }
 
@@ -4411,6 +5631,8 @@ void AFortGameModeAthena::HandleGamePhaseChanged()
     }
     else if (GameState && GameState->GamePhase == EAthenaGamePhase::GetAircraft() && Events.HandledPhase != EAthenaGamePhase::GetAircraft())
     {
+        // The manager that still waited for the match's bot settings: none can be forced any more.
+        MakeServerBotManager(this, GameState, false);
         UAthenaNavSystem::RemoveNavigationLocks(GetWorld(), true, L"as the aircraft starts");
     }
     if (!Events.PhaseTimer.IsValid())
@@ -4470,8 +5692,8 @@ static void ReportGamePhaseStep(AFortGameModeAthena* GameMode, const wchar_t* Ev
     FString Circle = TEXT("no storm circle yet");
     if (Indicator)
     {
-        AFortAthenaMapInfo* MapInfo = AFortAthenaMapInfo::HasSafeZoneDefinitions() ? static_cast<AFortAthenaMapInfo*>(GameState->MapInfo) : nullptr;
-        Circle = FString::Printf(TEXT("storm circle %d%s"), static_cast<int32_t>(GameMode->SafeZonePhase), MapInfo ? *FString::Printf(TEXT(" of %d"), MapInfo->SafeZoneDefinitions.Num()) : TEXT(""));
+        const int32_t NumCircles = NumSafeZoneDefinitions(static_cast<AFortAthenaMapInfo*>(GameState->MapInfo));
+        Circle = FString::Printf(TEXT("storm circle %d%s"), static_cast<int32_t>(GameMode->SafeZonePhase), NumCircles >= 0 ? *FString::Printf(TEXT(" of %d"), NumCircles) : TEXT(""));
         if (AFortSafeZoneIndicator::HasShrinkTimes())
         {
             const float Start = Indicator->SafeZoneStartShrinkTime;
@@ -4590,6 +5812,149 @@ TArray<UObject*>* AFortGameModeAthena::GetGameplayMutatorList() const
     return List ? &List->GetMember_Mutators() : nullptr;
 }
 
+bool AFortGameModeAthena::IsInEndGamePhase() const
+{
+    const AFortGameStateAthena* const GameState = AthenaGameStateOf(const_cast<AFortGameModeAthena*>(this));
+    return GameState && GameState->GamePhase >= EAthenaGamePhase::GetEndGame();
+}
+
+// StartEndGamePhaseTeam, or where it isn't found the places alone: the game's SetTeamPlace for each player still here.
+static void PlaceTeamAtEnd(AFortGameModeAthena* GameMode, uint8_t Team, int32_t Placement)
+{
+#if WITH_SERVER_CODE
+    const uint8_t DeathCause = static_cast<uint8_t>(Placement == 1 ? EDeathCause::GetWonMatch() : EDeathCause::GetUnspecified());
+    AFortGameStateAthena* const GameState = AthenaGameStateOf(GameMode);
+    if (Finder::ResolveStartEndGamePhaseTeamLive())
+    {
+        // The game state's WinningPlayerState, one of the winning players: the clients of the others play the win's slow
+        // motion from its OnRep.
+        APlayerState* WinningPS = nullptr;
+        for (APlayerState* const PlayerState : GameState && Placement == 1 ? static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+        {
+            AFortPlayerStateAthena* const State = WinningPS ? nullptr : Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+            if (State && static_cast<uint8_t>(State->TeamIndex) == Team && Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwner())))
+            {
+                WinningPS = PlayerState;
+            }
+        }
+        Natives::AFortGameModeAthena_StartEndGamePhaseTeam(GameMode, Team, WinningPS, Placement, nullptr, nullptr, DeathCause);
+        return;
+    }
+    for (APlayerState* const PlayerState : GameState ? static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        AFortPlayerControllerAthena* const Controller = State && static_cast<uint8_t>(State->TeamIndex) == Team ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwner())) : nullptr;
+        if (!Controller)
+        {
+            continue;
+        }
+        if (Natives::AFortPlayerControllerAthena_SetTeamPlace)
+        {
+            Natives::AFortPlayerControllerAthena_SetTeamPlace(Controller, Placement);
+        }
+        State->Place = Placement;
+        if (Natives::AFortPlayerStateAthena_GetSecondsAlive && static_cast<int32_t>(State->SecondsAlive) <= 0)
+        {
+            State->SecondsAlive = State->GetSecondsAlive();
+        }
+        State->ForceNetUpdate();
+        if (Placement == 1 && AFortPlayerControllerAthena::HasClientNotifyTeamWonFinisher())
+        {
+            Controller->ClientNotifyTeamWon(nullptr, nullptr, EDeathCause{ DeathCause });
+        }
+    }
+#endif
+}
+
+// The place the player's team has: any of its players', or its team info's. 0 without one.
+static int32_t PlaceOfTeam(AFortPlayerStateAthena* State)
+{
+    AFortTeamInfo* const Team = AFortPlayerState::HasPlayerTeam() ? static_cast<AFortTeamInfo*>(State->PlayerTeam) : nullptr;
+    const AFortTeamInfoAthena* const AthenaTeam = Team ? Cast<AFortTeamInfoAthena>(reinterpret_cast<UObject*>(Team)) : nullptr;
+    return FMath::Max(static_cast<int32_t>(State->Place), AthenaTeam ? AthenaTeam->GetTeamPlacement() : 0);
+}
+
+void AFortGameModeAthena::PlaceRemainingTeams(int32_t Placement)
+{
+#if WITH_SERVER_CODE
+    AFortGameStateAthena* const GameState = AthenaGameStateOf(this);
+    TArray<uint8_t> Teams;
+    // A team is placed as a whole, so one place among its players is the team's: a player of it still at 0 (a late joiner)
+    // has it from CheckMatchResults.
+    TArray<uint8_t> PlacedTeams;
+    for (APlayerState* const PlayerState : GameState ? static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        AFortPlayerControllerAthena* const Controller = State ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwner())) : nullptr;
+        if (State && PlaceOfTeam(State) > 0)
+        {
+            PlacedTeams.AddUnique(static_cast<uint8_t>(State->TeamIndex));
+        }
+        else if (Controller && !Controller->IsDisconnecting())
+        {
+            Teams.AddUnique(static_cast<uint8_t>(State->TeamIndex));
+        }
+    }
+    for (const uint8_t Team : PlacedTeams)
+    {
+        Teams.RemoveSingle(Team);
+    }
+    for (const uint8_t Team : Teams)
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: the match ends with team %d still without a place: place %d"), static_cast<int32_t>(Team), Placement);
+        PlaceTeamAtEnd(this, Team, Placement);
+    }
+#endif
+}
+
+bool AFortGameModeAthena::EndMatchForTeams(const TArray<uint8_t>& WinningTeams)
+{
+#if WITH_SERVER_CODE
+    if (!Natives::AFortGameModeAthena_StartEndGamePhase || !AthenaGameStateOf(this) || IsInEndGamePhase())
+    {
+        return false;
+    }
+    for (const uint8_t Team : WinningTeams)
+    {
+        PlaceTeamAtEnd(this, Team, 1);
+    }
+    PlaceRemainingTeams(2);
+    // With no winning controller it only runs EndGamePhaseShared.
+    Natives::AFortGameModeAthena_StartEndGamePhase(this, nullptr, nullptr, nullptr, EDeathCause::GetUnspecified());
+    return true;
+#else
+    return false;
+#endif
+}
+
+// A match that ended with a team still in it and without a place, whose players would get no result, XP or held quest
+// progress. The build's modes place every team as they end (GrantLossToAllRemainingTeams), except in Operation:
+// Infiltration's draw (2 rounds each, 14.10 0x2127D50): it only hands both teams to EndGamePhaseShared, whose use of them
+// is stripped. Both won there. It runs the tick after the phase changed, and every end of the build's (last team standing,
+// scoring, GrantVictoryToAllRemainingTeams) and Core's writes its places in the call that changes the phase. Without
+// a winner in any other mode (an admin's end) nobody is placed.
+static void PlaceTeamsLeftAtEnd(AFortGameModeAthena* GameMode)
+{
+#if WITH_SERVER_CODE
+    AFortGameStateAthena* const GameState = AthenaGameStateOf(GameMode);
+    if (!GameState || !AFortPlayerState::HasPlayerTeam() || !Finder::ResolveStartEndGamePhaseTeamLive())
+    {
+        return;
+    }
+    bool bHasWinner = false;
+    for (APlayerState* const PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        bHasWinner = bHasWinner || (State && PlaceOfTeam(State) == 1);
+    }
+    UClass* const InfiltrationClass = bHasWinner ? nullptr : FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaMutator_Infiltration");
+    if (bHasWinner || (InfiltrationClass && UGameplayStatics::GetAllActorsOfClass(reinterpret_cast<const UObject*>(GameMode), InfiltrationClass).Num() > 0))
+    {
+        GameMode->PlaceRemainingTeams(bHasWinner ? 2 : 1);
+    }
+#endif
+}
+
 bool AFortGameModeAthena::ShouldDeferPlayerTeamPlacementOnPawnDied(AController* Controller) const
 {
 #if WITH_SERVER_CODE
@@ -4609,6 +5974,227 @@ bool AFortGameModeAthena::ShouldDeferPlayerTeamPlacementOnPawnDied(AController* 
     return false;
 }
 
+bool AFortGameModeAthena::ShouldRemoveFromAlivePlayers(uint8_t DeathCause) const
+{
+#if WITH_SERVER_CODE
+    if (!Finder::ResolveCheckWinConditionOnPlayerRemovalLive() || Natives::AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex < 0)
+    {
+        return true;
+    }
+    // 12.61 0xFFFF80099A97DB3F: "cmp al, 12h; jb ...; cmp al, 13h; jbe skip; sub al, 2Fh; cmp al, 2; jbe skip".
+    if (DeathCause == EDeathCause::GetBanhammer() || DeathCause == EDeathCause::GetRemovedFromGame() || DeathCause == EDeathCause::GetLoggedOut()
+        || DeathCause == EDeathCause::GetTeamSwitchSuicide() || DeathCause == EDeathCause::GetWonMatch())
+    {
+        return true;
+    }
+    // FMutatorContextIterator(nullptr, this, false): every mutator of the game mode.
+    const TArray<UObject*>* const Mutators = GetGameplayMutatorList();
+    for (int32_t Index = 0; Mutators && Index < Mutators->Num(); ++Index)
+    {
+        AFortAthenaMutator* const Mutator = Cast<AFortAthenaMutator>((*Mutators)[Index]);
+        bool bShouldRemove = true;
+        if (Mutator && Mutator->FortGameModeAthena_ShouldRemoveFromAlivePlayers(bShouldRemove) == 2)
+        {
+            return bShouldRemove;
+        }
+    }
+#endif
+    return true;
+}
+
+// The team's place as OnPawnDied gives it, for a player still among the alive ones who goes out without that handler, if they
+// are the last of their team. Returns whether the team got it; bOutTeamOut says whether the team is out.
+static bool PlaceTeamOutWithPlayer(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState, AFortPlayerControllerAthena* Player, AFortPlayerStateAthena* State, bool& bOutTeamOut)
+{
+    const FCoreAthenaBotManager* const BotManager = FCoreAthenaBotManager::Get();
+    const uint8_t Team = static_cast<uint8_t>(State->TeamIndex);
+    bOutTeamOut = (!BotManager || !BotManager->HasPlayersTeamBotsLeft(Team)) && !AFortAthenaAIBotController::HasTeamBotsLeft(State);
+    const TArray<AFortPlayerControllerAthena*>& Alive = GameMode->AlivePlayers;
+    for (AFortPlayerControllerAthena* Other : Alive)
+    {
+        AFortPlayerStateAthena* OtherState = Other && Other != Player ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Other->PlayerState))) : nullptr;
+        bOutTeamOut = bOutTeamOut && (!OtherState || static_cast<uint8_t>(OtherState->TeamIndex) != Team);
+    }
+    // As OnPawnDied gives it, unless the match's mutator does. Not to the only team there is (a match with one team in it
+    // from the start): its place would be 1, a win for leaving.
+    // Nor to a Getaway team that escaped, which has won though the match goes on.
+    const bool bPlace = !AFortAthenaMutator_Heist::HasEscaped(GameMode, State) && bOutTeamOut && GameState->TeamsLeft > 1
+        && !GameMode->ShouldDeferPlayerTeamPlacementOnPawnDied(reinterpret_cast<AController*>(Player));
+    if (bPlace)
+    {
+        Player->PlaceTeamOut(GameState, GameState->TeamsLeft);
+    }
+    // As OnPawnDied does for a last player who dies (OnTeamWipedOutEvent is broadcast whatever the cause). A team can be
+    // queued twice: Logout may still kill the leaver's pawn (NoteKilledLeaving), or a teammate died while this player
+    // waited to respawn. The first timer then kicks them all and the second finds nobody.
+    if (bOutTeamOut && AFortGameModeAthena::HasForceKickAfterDeath())
+    {
+        GameMode->QueueTeamForServerRemoval(Team);
+    }
+    return bPlace;
+}
+
+// 9.41 (0xFFFF8009861EFBCA) to 12.61 call the shared empty function with (this, PC), and 21.40's own copy is a bare ret
+// (client build). 8.51 (CL-6165369 0xF98A80, from FixupInvalidRespawnStats 0x1009670 and Air Royale's OnVehicleDied) still
+// has the body: RemoveFromAlivePlayers(PC, nobody, Unspecified, with the win check). The cause reaches the winners' notices
+// when it ends the match. Before it, 8.51 puts the player's team second if it leads a score mode (0xFC0D70): not restored.
+void AFortGameModeAthena::CleanupLatePlayerRespawnAttempt(AFortPlayerControllerAthena* PC)
+{
+#if WITH_SERVER_CODE
+    if (!PC || !Natives::AFortGameModeAthena_RemoveFromAlivePlayers)
+    {
+        return;
+    }
+    // A player a mode's mutator keeps among the alive players (12.50+, ShouldRemoveFromAlivePlayers) stays bMarkedAlive after
+    // a death that doesn't respawn, so PawnPendingDestroy calls this for them too as their dead pawn goes (12.61
+    // 0xFFFF80099AA0A35A), and FixupInvalidRespawnStats as their respawn is invalidated. RemoveFromAlivePlayers keeps them
+    // again and runs its win check; their match isn't over, so its quest progress is still held (sending it now emptied
+    // their end-of-match list).
+    if (!ShouldRemoveFromAlivePlayers(EDeathCause::GetUnspecified()))
+    {
+        Natives::AFortGameModeAthena_RemoveFromAlivePlayers(this, PC, nullptr, nullptr, nullptr, EDeathCause::GetUnspecified(), false);
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("CleanupLatePlayerRespawnAttempt: %s has no pawn and no respawn, the match's mutators keep them among the alive players: still in the match"), *PC->GetName());
+        return;
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("CleanupLatePlayerRespawnAttempt: %s has no pawn and no respawn (pawn destroyed without dying, or respawn no longer allowed), the player is out of the match"), *PC->GetName());
+    // Core's: they died to come back (OnPawnDied, bRespawning) or never died, so nothing of OnPawnDied's way out ran: their
+    // team's place, which its players already out wait for, the hold of the win check over Core's bots, and their screen.
+    AFortGameStateAthena* const GameState = AthenaGameStateOf(this);
+    AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PC->PlayerState)));
+    const TArray<AFortPlayerControllerAthena*>& Alive = AlivePlayers;
+    const bool bInMatch = GameState && State && GameState->GamePhase > EAthenaGamePhase::GetWarmup() && GameState->GamePhase < EAthenaGamePhase::GetEndGame()
+        && Alive.Contains(PC) && !AFortPlayerControllerAthena::IsCreativeMatch(this);
+    FCoreAthenaBotManager* const BotManager = bInMatch ? FCoreAthenaBotManager::Get() : nullptr;
+    bool bTeamOut = false;
+    if (bInMatch)
+    {
+        PlaceTeamOutWithPlayer(this, GameState, PC, State, bTeamOut);
+    }
+    if (BotManager)
+    {
+        BotManager->HoldNativeWinCheck(GameState, IsSquadPlay(GameState));
+    }
+    Natives::AFortGameModeAthena_RemoveFromAlivePlayers(this, PC, nullptr, nullptr, nullptr, EDeathCause::GetUnspecified(), false);
+    if (BotManager)
+    {
+        BotManager->OnPlayerRemoved(nullptr, nullptr, nullptr, EDeathCause::GetUnspecified());
+    }
+    // Core's: the player is out of the match, so the quest progress it held goes out, as at the end of Core's OnPawnDied
+    // (UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress; where Epic's server sent it isn't in any image).
+    if (UFortPlayerControllerAthenaXPComponent* MatchXPComponent = UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress()
+        ? static_cast<UFortPlayerControllerAthenaXPComponent*>(PC->XPComponent) : nullptr)
+    {
+        UFortRegisteredPlayerInfo* PlayerInfo = static_cast<UFortRegisteredPlayerInfo*>(PC->MyPlayerInfo);
+        MatchXPComponent->SendEndOfMatchQuests(PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr);
+    }
+    if (!bInMatch)
+    {
+        return;
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("CleanupLatePlayerRespawnAttempt: %s is out (place %d, %d players and %d teams left)"), *PC->GetName(), static_cast<int32_t>(State->Place),
+        static_cast<int32_t>(GameState->PlayersLeft), static_cast<int32_t>(GameState->TeamsLeft));
+    if (bTeamOut)
+    {
+        SendTeamEndOfMatchMedals(State);
+    }
+    if (UWorld* const World = GetWorld())
+    {
+        World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(static_cast<AFortPlayerController*>(PC), &AFortPlayerController::SendMatchStatsForPlayer));
+    }
+    Reflection::FParams Params(AFortPlayerControllerAthena::StaticFunction_ClientFinishedInteractionInZone());
+    Params.Call(PC);
+    // The match's results are looked at the tick after, as for a death.
+    HandlePawnDied();
+#endif
+}
+
+void AFortGameModeAthena::SendTeamEndOfMatchMedals(const AFortPlayerStateAthena* PlayerState)
+{
+#if WITH_SERVER_CODE
+    AFortGameStateAthena* const GameState = UFortPlayerControllerAthenaXPComponent::IsAvailable() ? AthenaGameStateOf(this) : nullptr;
+    if (!GameState || !PlayerState)
+    {
+        return;
+    }
+    const TArray<APlayerState*>& PlayerArray = GameState->PlayerArray;
+    for (APlayerState* const Member : PlayerArray)
+    {
+        AFortPlayerStateAthena* const MemberState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(Member));
+        AFortPlayerControllerAthena* const MemberController = MemberState && MemberState->TeamIndex == PlayerState->TeamIndex
+            ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(MemberState->GetOwner())) : nullptr;
+        if (UFortPlayerControllerAthenaXPComponent* const MemberXPComponent = MemberController
+            ? static_cast<UFortPlayerControllerAthenaXPComponent*>(MemberController->XPComponent) : nullptr)
+        {
+            MemberXPComponent->SendEndOfMatchMedals();
+        }
+    }
+#endif
+}
+
+void AFortGameModeAthena::CleanupLatePlayerRespawnAttemptCall(AFortGameModeAthena* GameMode, AFortPlayerControllerAthena* PC)
+{
+    if (GameMode)
+    {
+        GameMode->CleanupLatePlayerRespawnAttempt(PC);
+    }
+}
+
+#if WITH_SERVER_CODE
+// 11.31 (CL-10800459) moved ServerBotManagerClass to the game mode and cut the manager's making out entirely: the bots
+// mutator's BeginPlay (11.31 0x16414A0, 13.00 0x1E97790) only reads the game mode's ServerBotManager (+0x12E8; 13.00
+// +0x1340) and, when there is one, calls SetBotMutator; nothing but the constructors writes it and no stub of the call is
+// left. 🟡 Best guess: Epic's game mode makes it from its own class before the match starts; Core makes it once the
+// playlist's bots mutator is in (13.00+: starts the one CreateServerBotManagerForPlaylist made), and hands it the
+// mutator itself (Core's SetBotMutator, which also starts the services 11.30 needed). Not copied before 13.00: the
+// mutator's bBotHostileToHumanPlayersOnly into the manager (+0x1D8, unreflected), which BeginPlay does only when the
+// manager already exists. bPlaylistMutatorOnly: only for a bots mutator the playlist's modifiers have already spawned,
+// none without one (that waits for ForceNativeBots, from ReadyToStartMatch).
+static void MakeServerBotManager(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState, bool bPlaylistMutatorOnly)
+{
+    if (!AFortGameModeAthena::HasServerBotManagerClass() || AFortAthenaMutator_Bots::HasServerBotManagerClass() || (GameMode->GetServerBotManager() && !GameMode->IsServerBotManagerWaitingForPlaylist()) || !FCoreAthenaBotManager::HasNativePlayerBots()
+        || !UFortServerBotManagerAthena::IsAvailable() || !AFortAthenaMutator_Bots::IsAvailable())
+    {
+        return;
+    }
+    const auto BotMutators = UGameplayStatics::GetAllActorsOfClass(GameMode, AFortAthenaMutator_Bots::StaticClass());
+    if (BotMutators.Num() > 0)
+    {
+        GameMode->CreateServerBotManager(nullptr, reinterpret_cast<AFortAthenaMutator_Bots*>(BotMutators[0]));
+    }
+    // A playlist with no bots mutator still spawns AI through the game mode's manager: 12.00's Battle Lab Bot Grenades
+    // (B_Athena_FrenchYedoc_*'s BeginPlay: GetServerBotManager, IsValid, SpawnBot with its BotData; SpawnBot 0x18B2D00
+    // and its configure step 0x18A4650 need only the manager's world and CachedGameMode), and Season 12's henchmen and
+    // bosses (BP_MANG_Spawner's SpawnAndConfigureAI spawns through GetServerBotManager) on every playlist whose
+    // AdditionalLevelsServerOnly bring the spy bases' *_MANG levels, Arena's Playlist_ShowdownAlt_* among them (12.21:
+    // ten MANG levels, its OverrideGameData keeps Default.Mang.Spawner.ShouldSpawn and the Boss rows at 1, and no
+    // Phoebe modifier), where none spawned (CoreV2 #1088). 🟡 Best guess, as above: Epic's game mode made the manager
+    // whatever the playlist. Core makes the mutator-less one only once no forced Phoebe can come (a sandbox playlist
+    // never gets one; elsewhere ForceNativeBots has settled or Force player AIs is off), so a forced mutator still
+    // finds none and gets its own. Off is only taken from a report of the match's own mode: one from before its playlist
+    // is of the mode the server waits on, and a tournament's own bots or a mode's lobby fill came too late after it.
+    else if (!bPlaylistMutatorOnly)
+    {
+        const TSharedPtr<FWarmupWatch, ESPMode::ThreadSafe> Watch = WarmupOf(GameMode);
+        const bool bAwaitsReport = Watch && Watch->bMatchPlaylist && !Watch->bMatchPlaylistReported && !Watch->bUnsupported;
+        // ForceNativeBots places none once the warmup is over, whatever the backend still says.
+        const bool bForcedMayCome = GameState->GamePhase <= EAthenaGamePhase::GetWarmup()
+            && (bAwaitsReport || !FCoreAthenaBotManager::Get() || FCoreAthenaBotManager::Get()->IsNativeBotsForcePending());
+        if (bForcedMayCome && !FCoreAthenaBotManager::SandboxPlaylistKind(GameState->GetCurrentPlaylist()))
+        {
+            return;
+        }
+        // Its bots' loot and item tags, which SetBotMutator starts elsewhere: with the loot octree empty, 12.41's Bot Grenade
+        // bots found nothing to loot, and PatrolAround sent them all to the storm circle's place, the map's centre (CoreV2
+        // #1211). The on-ground POIs stay empty here: the build's own fill is only called by its SetBotMutator (12.00
+        // 0x18B01D0 -> 0x1895A50), so without a mutator Epic's bots had none to travel to either.
+        if (GameMode->CreateServerBotManager(nullptr, nullptr))
+        {
+            GameMode->GetServerBotManager()->StartBotMutatorServices();
+        }
+    }
+}
+#endif
+
 void AFortGameModeAthena::HandleCurrentPlaylistLoaded(const FGameplayTagContainer* PlaylistContextTags)
 {
 #if WITH_SERVER_CODE
@@ -4620,10 +6206,36 @@ void AFortGameModeAthena::HandleCurrentPlaylistLoaded(const FGameplayTagContaine
     }
     // The game state broadcasts it right after the playlist's modifiers registered (OnPlaylistDataLoadCompleted, 6.01
     // 0xC1C6A0, after UpdatePlaylistDependentData), so their mutators have taken the match's property overrides.
+    // The playlist's own bots mutator is in, so its manager starts here where ReadyToStartMatch hasn't yet. Too late on
+    // 13.00 for what reads the manager as it starts (CreateServerBotManagerForPlaylist): the broadcast waits for the loot's
+    // item definitions there (0x1D90BD0, an async load after UpdatePlaylistDependentData), one frame after the levels show.
+    if (AFortGameStateAthena* const ManagerGameState = AthenaGameStateOf(this))
+    {
+        MakeServerBotManager(this, ManagerGameState, true);
+    }
+    if (AFortAthenaMutator_Gibson::StaticClass())
+    {
+        for (AActor* const Mutator : UGameplayStatics::GetAllActorsOfClass(reinterpret_cast<UObject*>(this), AFortAthenaMutator_Gibson::StaticClass()))
+        {
+            reinterpret_cast<AFortAthenaMutator_Gibson*>(Mutator)->MakeSquadCompositionLibrary();
+        }
+    }
+    // Best guess: Epic's game mode calls OnGameModeMutatorRegistered as each mutator registers with it. No call of the slot on
+    // a mutator was found on 12.61, so it runs here, once the playlist's have all registered. For this class alone: VehicleSwap's
+    // would add the surfboards' vehicle override, whose event Core-Backend doesn't send, and no 13.00 or 13.20 playlist has
+    // the only other override's class, SafezoneBlacklist.
+    if (AFortAthenaMutator_EnvironmentalDamage::StaticClass())
+    {
+        for (AActor* const Mutator : UGameplayStatics::GetAllActorsOfClass(reinterpret_cast<UObject*>(this), AFortAthenaMutator_EnvironmentalDamage::StaticClass()))
+        {
+            reinterpret_cast<AFortAthenaMutator_EnvironmentalDamage*>(Mutator)->OnGameModeMutatorRegistered();
+        }
+    }
     RequestNativeBotSettings(this);
     if (AFortGameStateAthena* GameState = AthenaGameStateOf(this))
     {
         GameState->ReportPropertyOverrides();
+        GameState->ApplyMutatorGameDifficulty();
         // The mutators the playlist's modifiers spawned, as the game mode and the game state heard of them: the lists
         // the game's own code asks (a death's respawn, Disco Domination's score and dance floors). Nothing to say on a
         // playlist without mutators.
@@ -4675,7 +6287,11 @@ void AFortGameModeAthena::HandleCurrentPlaylistLoaded(const FGameplayTagContaine
         }
     }
     // A playlist that brings its players back says how far over their death once, as it loads (#411).
-    if (IsRespawningAllowed(nullptr))
+    // Where the game state has the rule it isn't asked with no player: 14.30's AFortAthenaMutator_Argon reads the player's
+    // team unchecked (0x1320790).
+    AFortGameStateAthena* const RuleState = AFortGameStateZone::HasIsRespawningAllowed() ? AthenaGameStateOf(this) : nullptr;
+    UFortPlaylistAthena* const RespawnPlaylist = RuleState && UFortPlaylistAthena::HasRespawnType() && AFortGameStateAthena::HasCurrentPlaylist() ? RuleState->GetCurrentPlaylist() : nullptr;
+    if (RespawnPlaylist ? RespawnPlaylist->RespawnType != EAthenaRespawnType::GetNone() : !AFortGameStateZone::HasIsRespawningAllowed() && IsRespawningAllowed(nullptr))
     {
         // Before 5.41 the height is the bus's over each death: said as the bus's height in the world.
         UWorld* LogWorld = GetWorld();
@@ -4740,6 +6356,68 @@ void AFortGameModeAthena::HandlePawnDied()
 #endif
 }
 
+// Who the players spectating a dead pawn watch next: SpectateOnDeath, which looks every two seconds, takes the dead view
+// target's KillerForSpectatorRotation (6.00 0xC6C450; 7.40 0xD92DA0 and 13.00 0x1DCC0E0 in the pick it calls), a
+// teammate first. Without one it is the first pawn alive, whoever that is. A player's pawn gets it from OnPawnDied; a
+// player bot's, and the pawn of a player who left (AFortDisconnectedAIController), have no such controller, and nothing
+// here set it for them. Best guess at Epic's place: the pawn's death, which OnDied is.
+static void SetKillerForSpectators(AActor* DamagedActor, AController* InstigatedBy)
+{
+#if WITH_SERVER_CODE
+    AFortPlayerPawnAthena* Pawn = AFortPlayerPawnAthena::HasKillerForSpectatorRotation() ? Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(DamagedActor)) : nullptr;
+    // A Guided Missile's shooter, not the missile (AFortPlayerControllerAthena::OnPawnDied).
+    APawn* const KillerPawn = AFortRemoteControlledPawnAthena::ToPlayersOwnPawn(InstigatedBy ? InstigatedBy->GetPawn() : nullptr);
+    if (Pawn && KillerPawn && KillerPawn != static_cast<APawn*>(Pawn) && !static_cast<APawn*>(Pawn->KillerForSpectatorRotation))
+    {
+        Pawn->KillerForSpectatorRotation = KillerPawn;
+    }
+#endif
+}
+
+// The death of a pawn whose player left the match (bIsDisconnectedPawn). Up to 9.10 its stand-in was a player controller, so
+// AFortPlayerControllerAthena::OnPawnDied handled it as any player's. An AFortDisconnectedAIController has no handler of its
+// own and the pawn's death (9.41 0x11E1EB0) only tells the mutators and broadcasts OnFortPlayerDied and OnDied, so nobody
+// saw who eliminated the player and the eliminator got nothing. Epic's 9.00 notes: they can be damaged and count for
+// elimination points. The player state is still there, replicated (AddInactivePlayer, 9.41 0x1134760), and Logout has taken
+// the player out of the match. Best guess at Epic's place: the pawn's death, which OnDied is.
+static void HandleDisconnectedPawnDied(AFortGameModeAthena* GameMode, AActor* DamagedActor, AController* InstigatedBy)
+{
+#if WITH_SERVER_CODE
+    AFortPawn* const Pawn = AFortPawn::HasIsDisconnectedPawn() ? Cast<AFortPawn>(reinterpret_cast<UObject*>(DamagedActor)) : nullptr;
+    AController* const StandIn = Pawn && Pawn->bIsDisconnectedPawn ? static_cast<AController*>(Pawn->Controller) : nullptr;
+    AFortPlayerStateAthena* const State = StandIn && !Cast<APlayerController>(reinterpret_cast<UObject*>(StandIn))
+        ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(StandIn->PlayerState))) : nullptr;
+    if (!State || !AFortPlayerStateAthena::HasSetDeathInfo())
+    {
+        return;
+    }
+    // The minute is over (AFortPawn::KillDisconnectedPawn, 9.41 0x18ED080): no elimination, and silent.
+    const FGameplayTag SilentTag{ FName(L"Gameplay.Effect.InstantDeath.Silent", FNAME_Find) };
+    if (AFortPawn::HasDeathTags() && !SilentTag.TagName.IsNone() && Pawn->DeathTags.HasTag(SilentTag))
+    {
+        return;
+    }
+    AFortPlayerStateAthena* const KillerState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State->StoreDeath(Pawn, InstigatedBy != StandIn ? InstigatedBy : nullptr)));
+    const uint8_t DeathCause = AFortPlayerStateAthena::HasToDeathCause() ? static_cast<uint8_t>(State->DeathInfo.DeathCause) : EDeathCause::GetUnspecified();
+    // The storm and a fall name whoever hurt the pawn last.
+    const bool bEarned = KillerState && KillerState != State && static_cast<uint8_t>(KillerState->TeamIndex) != static_cast<uint8_t>(State->TeamIndex)
+        && DeathCause != EDeathCause::GetOutsideSafeZone() && DeathCause != EDeathCause::GetFallDamage();
+    GameMode->NoteRespawnDeath(State, bEarned ? KillerState : nullptr);
+    if (AFortGameStateAthena* const GameState = bEarned ? AthenaGameStateOf(GameMode) : nullptr)
+    {
+        AFortAthenaAIBotController::AddPlayerBotKill(GameMode, KillerState);
+        if (FCoreAthenaBotManager* const BotManager = FCoreAthenaBotManager::Get())
+        {
+            BotManager->OnRespawningPlayerKilled(KillerState);
+        }
+        GameState->OnPostEarnedKill(KillerState);
+        AFortPlayerControllerAthena::SendEarnedEliminationEvent(KillerState, Pawn);
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s, who left the match, died (cause %d, %s)"), *State->GetPlayerName(), static_cast<int32_t>(DeathCause),
+        bEarned ? *KillerState->GetPlayerName() : L"nobody's elimination");
+#endif
+}
+
 // A player bot's death, logged with its killer, place and whether its controller was still in the aircraft (Core's).
 static void LogBotDeath(AFortGameModeAthena* GameMode, AActor* DamagedActor, float Damage, AController* InstigatedBy, AActor* DamageCauser, const FVector& HitLocation, FName BoneName)
 {
@@ -4758,13 +6436,32 @@ static void LogBotDeath(AFortGameModeAthena* GameMode, AActor* DamagedActor, flo
     const TArray<UActorComponent*> Components = AircraftClass ? Controller->GetComponentsByClass(AircraftClass) : TArray<UActorComponent*>();
     const UFortControllerComponent_Aircraft* Aircraft = Components.Num() > 0 ? reinterpret_cast<const UFortControllerComponent_Aircraft*>(Components[0]) : nullptr;
     const AFortPlayerStateAthena* State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState)));
+    // The cause by its name and the death's tags: a death with no damage and no killer is a ForceKill, whose reason is
+    // the tag. 12.00-12.61's henchmen and bosses (BP_MangPlayerPawn_Parent) answer storm damage (OnDamageServer, a
+    // Gameplay.Damage.OutsideSafeZone tag) with NPC.Ability.NonAttack.TeleportOut, which GAS_MANG's GAB_StormDespawn_MANG
+    // turns into ForceKill(Gameplay.Effect.InstantDeath.Silent) 0-3 s later: the build's own despawn, which ToDeathCause
+    // (12.60 0x1A5F1C0) maps to no cause (Unspecified, 50).
+    FString Cause = TEXT("not stored yet");
+    if (State && AFortPlayerStateAthena::HasSetDeathInfo() && FDeathInfo::HasInitialized() && State->DeathInfo.bInitialized)
+    {
+        const uint8_t Value = static_cast<uint8_t>(State->DeathInfo.DeathCause);
+        const FString Name = EDeathCause::StaticEnumInfo().GetValueName(Value);
+        Cause = FString::FromInt(Value) + (Name.IsEmpty() ? FString() : L" (" + Name + L")");
+    }
+    if (AFortPawn* const FortPawn = AFortPawn::HasDeathTags() ? Cast<AFortPawn>(reinterpret_cast<UObject*>(Pawn)) : nullptr)
+    {
+        const TArray<FGameplayTag>& Tags = static_cast<const FGameplayTagContainer&>(FortPawn->DeathTags).GameplayTags;
+        Cause += Tags.Num() > 0 ? L", death tags " : L", no death tags";
+        for (int32_t Index = 0; Index < Tags.Num(); ++Index)
+        {
+            Cause += (Index > 0 ? L", " : L"") + Tags[Index].TagName.ToString();
+        }
+    }
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale bots: %s (%s) died: %.0f damage by %s with %s, at (%.0f, %.0f, %.0f) bone %s, %s; phase %s, death cause %s"), *Pawn->GetName(),
         *Controller->GetName(), Damage, InstigatedBy ? *InstigatedBy->GetName() : L"nobody",
         DamageCauser ? *DamageCauser->GetName() : L"nothing", HitLocation.X, HitLocation.Y, HitLocation.Z, *BoneName.ToString(),
         !Aircraft ? L"no aircraft component" : (Aircraft->IsInAircraft() ? L"still in the aircraft" : L"not in the aircraft"),
-        GameState ? *GameState->GamePhase.ToString() : L"unknown",
-        State && AFortPlayerStateAthena::HasSetDeathInfo() && FDeathInfo::HasInitialized() && State->DeathInfo.bInitialized
-            ? *FString::FromInt(static_cast<int32_t>(State->DeathInfo.DeathCause)) : TEXT("not stored yet"));
+        GameState ? *GameState->GamePhase.ToString() : L"unknown", *Cause);
 #endif
 }
 
@@ -4791,9 +6488,9 @@ void AFortGameModeAthena::NoteWarmupDeath(AFortPlayerStateAthena* PlayerState)
 void AFortGameModeAthena::NoteRespawnDeath(AFortPlayerStateAthena* PlayerState, AFortPlayerStateAthena* KillerPlayerState)
 {
 #if WITH_SERVER_CODE
-    // The player comes back (the playlist's respawn), so the killer the death stored isn't their eliminator out of the
-    // match (EliminatedBy, which holds one per player). The elimination is still the killer's: one more of their kills,
-    // which the next look at the results gives their KillScore (the HUD's eliminations). A bot that did it counts its
+    // The player comes back (the playlist's respawn) or has left the match already, so the killer the death stored
+    // isn't their eliminator out of the match (EliminatedBy, which holds one per player). The elimination is still the
+    // killer's: one more of their kills, which the next look at the results gives their KillScore (the HUD's eliminations). A bot that did it counts its
     // own; one the player left is still theirs.
     FMatchResults* Results = PlayerState && !AFortPlayerStateAthena::CountsKills() ? MatchResultsOf(this) : nullptr;
     if (!Results)
@@ -4810,41 +6507,44 @@ void AFortGameModeAthena::NoteRespawnDeath(AFortPlayerStateAthena* PlayerState, 
     {
         FMatchPlayer& Killer = Results->Players.FindOrAdd(KillerId);
         ++Killer.RespawnKills;
-        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s eliminated %s, who comes back (%d such eliminations)"), *KillerPlayerState->GetPlayerName(), *PlayerState->GetPlayerName(),
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s eliminated %s, who comes back or had left (%d such eliminations)"), *KillerPlayerState->GetPlayerName(), *PlayerState->GetPlayerName(),
             Killer.RespawnKills);
     }
 #endif
 }
 
-void AFortGameModeAthena::AddKillStreak(AFortPlayerStateAthena* KillerPlayerState)
+void AFortGameModeAthena::NoteDeathSourceTags(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PlayerState, AFortPawn* DeadPawn)
 {
 #if WITH_SERVER_CODE
-    // 11.00 has the run (AFortPlayerStateAthena::KillStreak, KillStreakHandle) and its window (KillStreakTime), and
-    // the quest condition context reads it as Athena.KillStreak for the XP table's elimination rows ("Athena.KillStreak
-    // == 2" for AccoladeId_002_DoubleKill, "2 Elims within a short duration", up to 6). The code that counts it is
-    // server code no build has (the client's only writer is the player state's constructor, CL-9562734 0x1383430), and
-    // 21.40 names nothing for it. Best guess: each elimination adds one and (re)starts KillStreakHandle on the world's
-    // timer manager, which ends the run KillStreakTime later; it runs before the killer's Kill stat event is checked
-    // against the XP table, so the Double Elim is earned on the second elimination.
-    const ptrdiff_t Offset = Natives::AFortPlayerStateAthena_KillStreak;
-    UWorld* World = KillerPlayerState && Offset > 0 && HasKillStreakTime() ? GetWorld() : nullptr;
-    if (!World)
+    FMatchResults* const Results = MatchResultsOf(this);
+    const FString AccountId = Results ? AccountIdOf(PlayerState) : FString();
+    if (!AccountId.IsEmpty())
+    {
+        Results->Players.FindOrAdd(AccountId).SourceTags = PlacementSourceTags(Controller, DeadPawn);
+    }
+#endif
+}
+
+void AFortGameModeAthena::NoteEliminatedAgain(AFortPlayerStateAthena* PlayerState)
+{
+#if WITH_SERVER_CODE
+    // EliminatedBy holds one eliminator a player: a player who dies in the match with one from an earlier life came back
+    // from it (a Reboot Van, 8.30; a mode that keeps its dead players in, ShouldRemoveFromAlivePlayers). That elimination
+    // stays its eliminator's, and the place is free for this death's, which got no elimination before.
+    FMatchResults* Results = PlayerState && !AFortPlayerStateAthena::CountsKills() ? MatchResultsOf(this) : nullptr;
+    const FString AccountId = Results ? AccountIdOf(PlayerState) : FString();
+    FMatchPlayer* const Player = !AccountId.IsEmpty() ? Results->Players.Find(AccountId) : nullptr;
+    if (!Player || Player->EliminatedBy.IsEmpty())
     {
         return;
     }
-    uint8_t* const State = reinterpret_cast<uint8_t*>(KillerPlayerState);
-    int32_t& KillStreak = *reinterpret_cast<int32_t*>(State + Offset);
-    FTimerHandle& KillStreakHandle = *reinterpret_cast<FTimerHandle*>(State + ((Offset + static_cast<ptrdiff_t>(sizeof(int32_t)) + 7) & ~static_cast<ptrdiff_t>(7)));
-    ++KillStreak;
-    const FScalableFloat& Window = KillStreakTime;
-    const TWeakObjectPtr<AFortPlayerStateAthena> WeakState(KillerPlayerState);
-    World->GetTimerManager().SetTimer(KillStreakHandle, FTimerDelegate::CreateLambda([WeakState, Offset]()
+    if (FMatchPlayer* const Eliminator = Results->Players.Find(Player->EliminatedBy); Eliminator && Eliminator->Team != Player->Team)
     {
-        if (AFortPlayerStateAthena* PlayerState = WeakState.Get())
-        {
-            *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(PlayerState) + Offset) = 0;
-        }
-    }), Window.GetValueAtLevel(0.0f), false);
+        ++Eliminator->RespawnKills;
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s is eliminated again, %s keeps the earlier elimination (%d such eliminations)"), *PlayerState->GetPlayerName(),
+            *Player->EliminatedBy, Eliminator->RespawnKills);
+    }
+    Player->EliminatedBy = FString();
 #endif
 }
 
@@ -4889,10 +6589,10 @@ void AFortGameModeAthena::QueueTeamForServerRemoval(uint8_t Team)
         }
         // The team's players still here (a controller that left is gone already), each kicked from spectating.
         TArray<AFortPlayerControllerAthena*> Players;
-        for (TObjectIterator<AFortPlayerControllerAthena> It; It; ++It)
+        for (FConstPlayerControllerIterator Iterator = GameWorld->GetPlayerControllerIterator(); Iterator; ++Iterator)
         {
-            AFortPlayerControllerAthena* Controller = *It;
-            AFortPlayerStateAthena* State = Controller && !Controller->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Controller->GetWorld() == GameWorld
+            AFortPlayerControllerAthena* const Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Iterator->Get()));
+            AFortPlayerStateAthena* State = Controller
                 ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(reinterpret_cast<AController*>(Controller)->PlayerState))) : nullptr;
             if (State && static_cast<uint8_t>(State->TeamIndex) == Team)
             {
@@ -4907,6 +6607,263 @@ void AFortGameModeAthena::QueueTeamForServerRemoval(uint8_t Team)
         }
         UE_LOG(LogFortGameModeAthena, Log, TEXT("QueueTeamForServerRemoval: team [%s]'s %d of %d players kicked from spectating"), *EFortTeam{ Team }.ToString(), Kicked, Players.Num());
     }), FMath::Max(KickTime, 0.01f), false);
+#endif
+}
+
+void AFortGameModeAthena::NotePlayerOut(AFortPlayerControllerAthena* Controller, bool bOut)
+{
+#if WITH_SERVER_CODE
+    FMatchResults* Results = Controller ? MatchResultsOf(this) : nullptr;
+    const FString AccountId = Results ? AccountIdOf(Controller->PlayerState) : FString();
+    if (!AccountId.IsEmpty())
+    {
+        Results->Players.FindOrAdd(AccountId).bOut = bOut;
+    }
+#endif
+}
+
+void AFortGameModeAthena::K2_OnLogout(AController* ExitingController)
+{
+#if WITH_SERVER_CODE
+    // AGameModeBase::Logout's event, which AFortGameModeAthena::Logout reaches through its Super before it takes a player
+    // still in the match out of it (13.00 0x1D472E0, 10.40 0x11CE420, 7.40: RemoveFromAlivePlayers with the logged out
+    // cause, and its win check). A pawn that died as its player left (PawnLeavingGame) had OnPawnDied first and isn't
+    // among the alive players here. The rest had none of its work: a player still in the bus, and on the builds with
+    // AFortDisconnectedAIController (10.40+) one whose pawn is left standing. So their team got no place, which its
+    // players already out wait for, and with Core's bots in the match the win check, which reads the bots in PlayersLeft
+    // and not among the alive players, gave the one other player left the win.
+    AFortPlayerControllerAthena* Player = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(ExitingController));
+    // 15.00+: before anything else, as the character stays in the talk otherwise.
+    UFortPlayerConversationComponent::ServerAbortConversation(Player);
+    // 15.00+: bars are kept however the player leaves, as Epic's stash was written all through the match.
+    if (UFortControllerComponent_InventoryService* const InventoryService = UFortControllerComponent_InventoryService::GetInventoryServiceComponent(Player))
+    {
+        InventoryService->ReleaseGlobalCurrencyStash();
+    }
+    AFortGameStateAthena* GameState = Player ? AthenaGameStateOf(this) : nullptr;
+    AFortPlayerStateAthena* State = GameState ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Player->PlayerState))) : nullptr;
+    const TArray<AFortPlayerControllerAthena*>& Alive = AlivePlayers;
+    if (!State || GameState->GamePhase <= EAthenaGamePhase::GetWarmup()
+        || GameState->GamePhase >= EAthenaGamePhase::GetEndGame() || !Alive.Contains(Player) || AFortPlayerControllerAthena::IsCreativeMatch(this))
+    {
+        return;
+    }
+    // The end of the leaving: AController::Destroyed runs Logout, then AActor::Destroyed broadcasts OnDestroyed.
+    reinterpret_cast<AActor*>(Player)->OnDestroyed.AddUniqueDynamic(this, PlayerDestroyedHandler->GetFName());
+    // Marvel Standoff's last three may be the ones who stay.
+    if (AFortAthenaMutator_PlayerMarker* const PlayerMarker = AFortAthenaMutator_PlayerMarker::GetCurrent(GetWorld()))
+    {
+        PlayerMarker->UpdateMarkersOfTeamNextTick(static_cast<uint8_t>(State->TeamIndex));
+    }
+
+    FCoreAthenaBotManager* BotManager = FCoreAthenaBotManager::Get();
+    if (!Natives::AFortPlayerControllerAthena_SetTeamPlace)
+    {
+        // Up to 1.9 only the win check: the place's native isn't looked for where the pawn-death handler is the build's own.
+        if (BotManager)
+        {
+            BotManager->HoldNativeWinCheck(GameState, IsSquadPlay(GameState));
+        }
+        return;
+    }
+    State->SecondsAlive = State->GetSecondsAlive();
+    bool bTeamOut = false;
+    const bool bPlace = PlaceTeamOutWithPlayer(this, GameState, Player, State, bTeamOut);
+    const bool bEscaped = AFortAthenaMutator_Heist::HasEscaped(this, State);
+    if (FMatchResults* Results = MatchResultsOf(this))
+    {
+        if (FMatchPlayer* Result = UpdateMatchPlayer(*Results, State))
+        {
+            Result->Kills = State->GetKills();
+            Result->BotKills = FMath::Min(FCoreAthenaBotManager::BotKillsOf(State), FMath::Max(Result->Kills, 0));
+            Result->bLeftAsLast = bPlace;
+            Result->bOut = Result->bOut || bEscaped;
+        }
+        if (bEscaped)
+        {
+            // Nobody may have died since the van left, which is what has the results looked at: the winner's report, medals
+            // and quest progress go out now, while their controller is here.
+            CheckMatchResults(this, *Results);
+        }
+    }
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: %s leaves the match alive (place %d, %d players and %d teams left with them)"), *Player->GetName(), static_cast<int32_t>(State->Place),
+        static_cast<int32_t>(GameState->PlayersLeft), static_cast<int32_t>(GameState->TeamsLeft));
+    if (BotManager)
+    {
+        BotManager->HoldNativeWinCheck(GameState, IsSquadPlay(GameState));
+    }
+#endif
+}
+
+bool AFortGameModeAthena::HasTeammateInMatch(const AController* Controller)
+{
+    // Without the list a teammate may be in.
+    if (!HasAlivePlayers())
+    {
+        return true;
+    }
+    const auto TeamOf = [](const AController* Member) -> int32_t
+    {
+        const AFortPlayerStateAthena* const State = Member ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Member->PlayerState))) : nullptr;
+        return State ? static_cast<int32_t>(static_cast<uint8_t>(State->TeamIndex)) : INDEX_NONE;
+    };
+    const int32_t Team = TeamOf(Controller);
+    const auto IsTeammate = [&](const AController* Member) { return Member != Controller && Team != INDEX_NONE && TeamOf(Member) == Team; };
+    const TArray<AFortPlayerControllerAthena*>& Players = AlivePlayers;
+    for (AFortPlayerControllerAthena* const Player : Players)
+    {
+        if (IsTeammate(reinterpret_cast<const AController*>(Player)))
+        {
+            return true;
+        }
+    }
+    if (HasAliveBots())
+    {
+        const TArray<AFortAthenaAIBotController*>& Bots = AliveBots;
+        for (AFortAthenaAIBotController* const Bot : Bots)
+        {
+            if (IsTeammate(reinterpret_cast<const AController*>(Bot)))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void AFortGameModeAthena::OnTeamBotOut(AFortAthenaAIBotController* Bot, AFortPlayerStateAthena* BotState)
+{
+#if WITH_SERVER_CODE
+    AFortGameStateAthena* const GameState = AthenaGameStateOf(this);
+    AFortTeamInfo* const Team = BotState && AFortPlayerState::HasPlayerTeam() && AFortTeamInfo::HasTeamMembers() ? static_cast<AFortTeamInfo*>(BotState->PlayerTeam) : nullptr;
+    if (!GameState || !Team || GameState->GamePhase <= EAthenaGamePhase::GetWarmup() || AFortAthenaAIBotController::HasTeamBotsLeft(BotState, Bot)
+        || (GameState->GamePhase == EAthenaGamePhase::GetAircraft() && HasTeammateInMatch(reinterpret_cast<const AController*>(Bot))))
+    {
+        return;
+    }
+    const TArray<AFortPlayerControllerAthena*>& Alive = AlivePlayers;
+    TArray<AFortPlayerControllerAthena*> Players;
+    for (AController* const Member : static_cast<const TArray<AController*>&>(Team->TeamMembers))
+    {
+        AFortPlayerControllerAthena* const Player = Member ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Member)) : nullptr;
+        if (Player && Alive.Contains(Player))
+        {
+            return;
+        }
+        if (Player)
+        {
+            Players.Add(Player);
+        }
+    }
+    // A bots' own team too: once no player is left, the bots' win (12.00 0x17AF9C0, 13.00 0x1D40E70) goes to the first
+    // teams with members and without it, and a dead bot stays a member until its controller is destroyed.
+    AFortTeamInfoAthena* const AthenaTeam = Cast<AFortTeamInfoAthena>(reinterpret_cast<UObject*>(Team));
+    if (AthenaTeam && AthenaTeam->SetTeamIsDead())
+    {
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: team %d's last bot is out, the team is dead (bTeamIsDead, %d teams left)"), static_cast<int32_t>(static_cast<uint8_t>(BotState->TeamIndex)),
+            static_cast<int32_t>(GameState->TeamsLeft));
+    }
+    const uint8_t TeamIndex = static_cast<uint8_t>(BotState->TeamIndex);
+    FMatchResults* const Results = MatchResultsOf(this);
+    if (GameState->GamePhase >= EAthenaGamePhase::GetEndGame() || !Results || !Natives::AFortPlayerControllerAthena_SetTeamPlace)
+    {
+        return;
+    }
+    // The place its players would have got as the last of them went out (AFortPlayerControllerAthena::OnPawnDied): the
+    // build's RemoveFromAliveBots (12.61 0x194D860) has no part for it. Epic likely placed the team there. It ran before
+    // this and took the team off TeamsLeft (12.61 OnAgentDied 0x1692470; 11.31 0x12A9720, from OnPossesedPawnDied
+    // 0x12AB760): OnPossess bound it to the pawn first. 11.00 binds a native handler instead, order unread: a bot still
+    // among the alive ones has its team still counted.
+    const bool bStillCounted = HasAliveBots() && static_cast<const TArray<AFortAthenaAIBotController*>&>(AliveBots).Contains(Bot);
+    const int32_t Place = GameState->TeamsLeft + (bStillCounted ? 0 : 1);
+    bool bPlaced = false;
+    for (AFortPlayerControllerAthena* const Player : Players)
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Player->PlayerState)));
+        if (State && State->Place <= 0 && !ShouldDeferPlayerTeamPlacementOnPawnDied(reinterpret_cast<AController*>(Player)))
+        {
+            Player->PlaceTeamOut(GameState, Place);
+            bPlaced = true;
+        }
+    }
+    // And those who left: the match's results are looked at the tick after this death.
+    for (auto& [AccountId, Player] : Results->Players)
+    {
+        if (Players.Num() == 0 && Player.Team == TeamIndex && Player.Place == 0 && !Player.bReported)
+        {
+            Player.Place = Place;
+            bPlaced = true;
+        }
+    }
+    if (bPlaced)
+    {
+        if (HasForceKickAfterDeath())
+        {
+            QueueTeamForServerRemoval(TeamIndex);
+        }
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: team %d, a player's, is out with its last bot (place %d, %d teams left)"), static_cast<int32_t>(TeamIndex), Place, static_cast<int32_t>(GameState->TeamsLeft));
+    }
+#endif
+}
+
+void AFortGameModeAthena::NoteKilledLeaving(AFortPlayerControllerAthena* Controller)
+{
+#if WITH_SERVER_CODE
+    if (FCoreAthenaBotManager* BotManager = FCoreAthenaBotManager::Get())
+    {
+        BotManager->ReleaseNativeWinCheck();
+    }
+    FMatchResults* Results = MatchResultsOf(this);
+    if (FMatchPlayer* Player = Results ? Results->Players.Find(AccountIdOf(Controller->PlayerState)) : nullptr)
+    {
+        Player->bLeftAsLast = false;
+    }
+#endif
+}
+
+void AFortGameModeAthena::PrepareAlivePlayerRemoval(AFortPlayerControllerAthena* Player)
+{
+#if WITH_SERVER_CODE
+    // 1.7.2's own handler (0x437C30) calls the zone's first, with the stripped inventory drop in it, then gives the place and
+    // calls RemoveFromAlivePlayers (0x3FAE10). That one's solo win is the count from before above 1 (PlayersLeft, which has
+    // Core's bots in it) with one alive player after: of two players among bots, one died and the other won at once.
+    // Only for that death: 1.9's handler also reads PlayersLeft for what the player outlived.
+    // The team win is TeamsLeft at 1 or fewer, once a team whose TeamAlivePlayers count reaches 0 is taken off it: in 50v50
+    // the last player of a side died, and the match ended with that side's bots still in. The handler reads the team's
+    // place from TeamsLeft before that, so TeamsLeft stays right and the bots are counted into the teams instead.
+    AFortGameStateAthena* GameState = !Natives::AFortGameModeAthena_RemoveFromAlivePlayers ? AthenaGameStateOf(this) : nullptr;
+    FCoreAthenaBotManager* BotManager = GameState ? FCoreAthenaBotManager::Get() : nullptr;
+    const TArray<AFortPlayerControllerAthena*>& Alive = AlivePlayers;
+    if (!BotManager || GameState->GamePhase <= EAthenaGamePhase::GetWarmup() || !Alive.Contains(Player))
+    {
+        return;
+    }
+    if (IsSquadPlay(GameState))
+    {
+        BotManager->HoldNativeTeamWinCheck();
+    }
+    else if (Alive.Num() == 2)
+    {
+        BotManager->HoldNativeWinCheck(GameState, false);
+    }
+    // The bots' recount and win check, the tick after.
+    MatchEventsOf(this).bPlayerLeft = true;
+    HandlePawnDied();
+#endif
+}
+
+void AFortGameModeAthena::HandlePlayerDestroyed(AActor* DestroyedActor)
+{
+#if WITH_SERVER_CODE
+    // Logout has taken the player out: the counts are right again before they replicate; the results and the bots' share
+    // of the win check come the tick after. A leaver's player state isn't always destroyed (AFortGameModeAthena's
+    // AddInactivePlayer keeps it, 10.40 0x11B3E40, 13.00 0x1D29620), so HandlePlayerStateDestroyed can't tell.
+    if (FCoreAthenaBotManager* BotManager = FCoreAthenaBotManager::Get())
+    {
+        BotManager->ReleaseNativeWinCheck();
+    }
+    MatchEventsOf(this).bPlayerLeft = true;
+    HandlePawnDied();
 #endif
 }
 
@@ -4940,6 +6897,8 @@ void AFortGameModeAthena::HandlePlayerStateDestroyed(AActor* DestroyedActor)
         {
             Player->Kills = State->GetKills();
             Player->BotKills = FMath::Min(FCoreAthenaBotManager::BotKillsOf(State), FMath::Max(Player->Kills, 0));
+            // A winner who leaves before the report has won.
+            Player->bOut = Player->bOut || Player->Place == 1;
         }
     }
     MatchEventsOf(this).bPlayerLeft = true;
@@ -5021,6 +6980,14 @@ void AFortGameModeAthena::OnPlayerPossessedPawn(AFortPlayerController* Player, A
     {
         AthenaPlayer->ClaimCreativePortal();
     }
+    if (AFortAthenaMutator_CobaltHighTower* const HighTower = Pawn ? AFortAthenaMutator_CobaltHighTower::GetCurrent(this) : nullptr)
+    {
+        HighTower->HandleInitNewPlayer(reinterpret_cast<AController*>(Player));
+    }
+    if (AFortAthenaMutator_PlayerMarker* const PlayerMarker = Pawn ? AFortAthenaMutator_PlayerMarker::GetCurrent(GetWorld()) : nullptr)
+    {
+        PlayerMarker->HandleInitNewPlayer(reinterpret_cast<AController*>(Player));
+    }
     // The playlist's loadout on the pawn just possessed (8.50's Endgame teams, Slide, Blades, Close Encounters).
     if (Pawn && GameState && GameState->GamePhase >= EAthenaGamePhase::GetWarmup() && GameState->GamePhase < EAthenaGamePhase::GetEndGame())
     {
@@ -5093,8 +7060,10 @@ DEFINE_FUNCTION(AFortGameModeAthena::execHandlePawnDied)
     P_FINISH;
     P_NATIVE_BEGIN;
     AFortGameModeAthena* GameMode = static_cast<AFortGameModeAthena*>(Context);
+    SetKillerForSpectators(reinterpret_cast<AActor*>(Object(L"DamagedActor")), reinterpret_cast<AController*>(Object(L"InstigatedBy")));
     LogBotDeath(GameMode, reinterpret_cast<AActor*>(Object(L"DamagedActor")), Damage ? *static_cast<const float*>(Damage) : 0.0f, reinterpret_cast<AController*>(Object(L"InstigatedBy")),
         reinterpret_cast<AActor*>(Object(L"DamageCauser")), HitLocation ? *static_cast<const FVector*>(HitLocation) : FVector(), BoneName ? *static_cast<const FName*>(BoneName) : FName());
+    HandleDisconnectedPawnDied(GameMode, reinterpret_cast<AActor*>(Object(L"DamagedActor")), reinterpret_cast<AController*>(Object(L"InstigatedBy")));
     GameMode->HandlePawnDied();
     P_NATIVE_END;
 }
@@ -5105,6 +7074,24 @@ DEFINE_FUNCTION(AFortGameModeAthena::execHandlePlayerStateDestroyed)
     P_FINISH;
     P_NATIVE_BEGIN;
     static_cast<AFortGameModeAthena*>(Context)->HandlePlayerStateDestroyed(DestroyedActor);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortGameModeAthena::execK2_OnLogout)
+{
+    P_GET_OBJECT(AController, ExitingController);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortGameModeAthena*>(Context)->K2_OnLogout(ExitingController);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortGameModeAthena::execHandlePlayerDestroyed)
+{
+    P_GET_OBJECT(AActor, DestroyedActor);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortGameModeAthena*>(Context)->HandlePlayerDestroyed(DestroyedActor);
     P_NATIVE_END;
 }
 
@@ -5129,7 +7116,7 @@ void AFortGameModeAthena::AddDelegateHandlers()
     }
     const auto Add = [AthenaClass](const wchar_t* Name, FNativeFuncPtr Thunk, UClass* DelegateClass, const wchar_t* DelegateName) -> UFunction*
     {
-        const UFunction* Signature = DelegateSignature(DelegateClass, DelegateName);
+        const UFunction* Signature = DelegateClass ? DelegateClass->FindDelegateSignature(DelegateName) : nullptr;
         return Signature ? AthenaClass->AddNativeFunction(Name, Thunk, Signature) : nullptr;
     };
     GamePhaseChangedHandler = Add(L"HandleGamePhaseChanged", &execHandleGamePhaseChanged, AFortGameStateAthena::StaticClass(), L"GamePhaseChanged");
@@ -5141,6 +7128,14 @@ void AFortGameModeAthena::AddDelegateHandlers()
     PlayerStateDestroyedHandler = PawnDiedHandler && AActor::HasOnDestroyed() ? Add(L"HandlePlayerStateDestroyed", &execHandlePlayerStateDestroyed, AActor::StaticClass(), L"OnDestroyed") : nullptr;
     // The same delegate on the pawns themselves, bound where their OnDied is.
     PawnDestroyedHandler = PawnDiedHandler && AActor::HasOnDestroyed() ? Add(L"HandlePawnDestroyed", &execHandlePawnDestroyed, AActor::StaticClass(), L"OnDestroyed") : nullptr;
+    // A player leaves the match alive: K2_OnLogout is a Blueprint event with no body of its own (13.00's Athena_GameMode has
+    // none), so the native goes on this class under the event's name, and the engine's call by name finds it there.
+    PlayerDestroyedHandler = PawnDiedHandler && AActor::HasOnDestroyed() ? Add(L"HandlePlayerDestroyed", &execHandlePlayerDestroyed, AActor::StaticClass(), L"OnDestroyed") : nullptr;
+    const UFunction* const LogoutEvent = PlayerDestroyedHandler ? AthenaClass->FindFunctionByName(FName(L"K2_OnLogout")) : nullptr;
+    if (!LogoutEvent || !AthenaClass->AddNativeFunction(L"K2_OnLogout", &execK2_OnLogout, LogoutEvent))
+    {
+        UE_LOG(LogFortGameModeAthena, Warning, TEXT("Battle Royale: K2_OnLogout has no native, a player who leaves the match alive gives their team no place"));
+    }
     UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale: Core's handlers for GamePhaseChanged %s, OnCurrentPlaylistLoaded %s, OnDied %s, OnDestroyed %s (a pawn's %s)"), GamePhaseChangedHandler ? L"added" : L"none",
         CurrentPlaylistLoadedHandler ? L"added" : L"none", PawnDiedHandler ? L"added" : L"none", PlayerStateDestroyedHandler ? L"added" : L"none", PawnDestroyedHandler ? L"added" : L"none");
 }
@@ -5155,6 +7150,16 @@ void AFortGameModeAthena::HookVTables()
     if (Configuration::Get().IsBattleRoyale() && StaticClass() && AFortGameStateAthena::HasAllowRespawning())
     {
         Finder::ResolveIsRespawningAllowedLive(GameplayMutatorsOffset(), AFortGameStateAthena::AllowRespawningOffset(), AFortGameStateAthena::AllowRespawningMask());
+    }
+    // 6.00 has the same function in the same slot (0xFFFF80091AE35CC0), with the flag on the game mode, unreflected, so
+    // it is found by its storm rule's reads, and so is 5.41's (0xBF1BF0). Gated to those: neither bAllowRespawning
+    // (6.01-6.22) nor the game state's IsRespawningAllowed UFunction (6.30 on), and not before 5.41's changelist: the
+    // older 5.x rule wasn't read.
+    else if (Configuration::Get().IsBattleRoyale() && Packed::Changelist() >= FirstOwnRespawnRuleChangelist && StaticClass() && !AFortGameStateZone::HasIsRespawningAllowed()
+        && GameplayMutatorsOffset() >= 0 && UFortPlaylistAthena::HasRespawnType() && AFortPlayerStateAthena::HasEliminator() && FDeathInfo::HasInitialized())
+    {
+        Finder::ResolveIsRespawningAllowedLive(GameplayMutatorsOffset(), -1, 0, UFortPlaylistAthena::RespawnTypeOffset(),
+            AFortPlayerStateAthena::DeathInfoOffset() + FDeathInfo::InitializedOffset());
     }
     // The game mode's DBNO check for a player (6.31), which Core's player bots ask before they go down.
     // 7.20 (CL-4727874) keeps the game mode's mutators in its mutator list component, which the check walks through a
@@ -5237,6 +7242,101 @@ APawn* AFortGameModeAthena::SpawnDefaultPawnFor_ImplementationHK(AFortGameModeAt
     return This->SpawnDefaultPawnFor_Implementation(NewPlayer, StartSpot);
 }
 
+#if WITH_SERVER_CODE
+// Core's: the plots in the playlist's additional levels have their own levels too. Those stream in only after the level with
+// the plot is visible, which is all AreAllAdditionalPlaylistLevelsVisible waits for. 13.00's and 13.20's
+// Apollo_POI_Fortilla_MANG_Foundation is only a plot (StartDisabled), and The Fortilla's BP_MANG_Spawner is in the plot's
+// level; its level script moves the plot and turns it on from its own playlist-ready callback (Apollo_WaterSetup_Foundations). The match's
+// start opens the navigation's initial lock; a spawner that begins play after that skips its Delay(3), so its playlist-ready
+// callback and its faction component's are two next-tick timers of the same expiry (UFortAsyncAction_CurrentPlaylistReady,
+// 13.20 Activate 0x1CC8160 -> 0x1CD7590), which the timer heap runs in either order. Run first, the spawner takes the
+// component's class default (Athena.Faction.Default.POI.Box): Box Factory's henchmen at The Fortilla. No such wait is
+// known of Epic's (best guess: their servers had the playlist long before the players).
+static bool AreAdditionalPlaylistLevelsFoundationsVisible(AFortGameStateAthena* GameState)
+{
+    // A plot whose level never comes in must not keep the match from starting.
+    constexpr float MaxWait = 30.0f;
+    // A plot without a level is either about to be turned on by its level script (the next tick or two) or stays off.
+    constexpr float MaxWaitForPlots = 1.0f;
+    constexpr int32_t MinChecksForPlots = 5;
+    static FWeakObjectPtr WaitingFor;
+    static float WaitStart = 0.0f;
+    static int32_t Checks = 0;
+    static FString WaitingForPlot;
+    UWorld* const World = GameState->GetWorld();
+    if (!World || !Natives::ULevelStreaming_IsLevelVisible || Natives::AFortGameState_AdditonalPlaylistLevelsOffset <= 0
+        || !ABuildingFoundation::HasLevelStreamInfo() || !ULevelStreaming::HasLoadedLevel() || !ULevelStreaming::HasShouldBeVisible())
+    {
+        return true;
+    }
+    TArray<ULevel*> PlaylistLevels;
+    const FScriptArray& Entries = *reinterpret_cast<const FScriptArray*>(reinterpret_cast<const uint8_t*>(GameState) + Natives::AFortGameState_AdditonalPlaylistLevelsOffset);
+    const uint8_t* Entry = static_cast<const uint8_t*>(Entries.GetData());
+    for (int32_t Index = 0; Entry && Index < Entries.Num(); ++Index, Entry += 24)
+    {
+        ULevelStreaming* const Streaming = *reinterpret_cast<ULevelStreaming* const*>(Entry);
+        if (Streaming && Streaming->LoadedLevel)
+        {
+            PlaylistLevels.Add(Streaming->LoadedLevel);
+        }
+    }
+    if (PlaylistLevels.Num() == 0)
+    {
+        return true;
+    }
+    const ABuildingFoundation* Pending = nullptr;
+    bool bStreaming = false;
+    for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(GameState, ABuildingFoundation::StaticClass()))
+    {
+        const ABuildingFoundation* const Foundation = static_cast<ABuildingFoundation*>(Actor);
+        if (!PlaylistLevels.Contains(Foundation->GetLevel()))
+        {
+            continue;
+        }
+        ULevelStreaming* const Streaming = Foundation->LevelStreamInfo;
+        if (Streaming ? Streaming->bShouldBeVisible && !Natives::ULevelStreaming_IsLevelVisible(Streaming)
+            : ABuildingFoundation::HasFoundationEnabledState() && Foundation->FoundationEnabledState != EDynamicFoundationEnabledState::GetDisabled())
+        {
+            Pending = Foundation;
+            bStreaming = Streaming != nullptr;
+            if (bStreaming)
+            {
+                break;
+            }
+        }
+    }
+    const float Now = World->GetTimeSeconds();
+    // Once: the wait is over, so a live log shows how.
+    const auto StopWaiting = [&](const wchar_t* Why) -> bool
+    {
+        if (WaitingFor.Get() == GameState && WaitingForPlot.Len() > 0)
+        {
+            UE_LOG(LogFortGameModeAthena, Log, TEXT("PLAYLIST: the match waited %.1f s for %s's own level: %s"), Now - WaitStart, *WaitingForPlot, Why);
+            WaitingForPlot = FString();
+        }
+        return true;
+    };
+    if (!Pending)
+    {
+        return StopWaiting(L"it is in");
+    }
+    if (WaitingFor.Get() != GameState)
+    {
+        WaitingFor = FWeakObjectPtr(GameState);
+        WaitStart = Now;
+        Checks = 0;
+        WaitingForPlot = Pending->GetName();
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("PLAYLIST: the match waits for %s's own level (a plot in the playlist's additional levels)"), *Pending->GetName());
+    }
+    ++Checks;
+    if (bStreaming)
+    {
+        return Now - WaitStart >= MaxWait && StopWaiting(L"the time ran out with it still streaming in");
+    }
+    return Now - WaitStart >= MaxWaitForPlots && Checks >= MinChecksForPlots && StopWaiting(L"the plot was never turned on");
+}
+#endif
+
 // 10.40 CL-9380822 0x11D8640, 11.00's offsets (Finder::StrippedAthenaReadyToStartMatchIndex).
 bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
 {
@@ -5251,7 +7351,11 @@ bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
     // playlist (the map URL's playlistId) is set as OnGivenMatchAssignment's SetCurrentPlaylistId would, which places
     // its Phoebe mutator, and the match starts with no ready players.
     const bool bBotMatch = Configuration::Get().bBotMatch && FCoreAthenaBotManager::HasNativePlayerBots();
-    if (bBotMatch && GameState && !GameState->bPlaylistDataIsLoaded && !GameState->bPlaylistDataIsActivelyLoading && CurrentPlaylistId >= 0)
+    // It waits for the reservation beacon, which AFortGameSessionDedicated::RegisterServer makes and a real assignment
+    // needs: before it, 13.00's hotfix hasn't activated the Gibson and Lager plugins (no Marauders, no sharks) and the
+    // dynamic foundations aren't in (The Fortilla's crew spawned over the sea).
+    const bool bCanBeAssigned = !AFortGameSession::HasReservationBeacon() || BeaconStateOf(this);
+    if (bBotMatch && bCanBeAssigned && GameState && !GameState->bPlaylistDataIsLoaded && !GameState->bPlaylistDataIsActivelyLoading && CurrentPlaylistId >= 0)
     {
         static FWeakObjectPtr PlaylistSetFor;
         if (PlaylistSetFor.Get() != GameState)
@@ -5259,6 +7363,7 @@ bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
             PlaylistSetFor = FWeakObjectPtr(GameState);
             UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale bots: -CoreBotMatch: a match of Epic's bots only, on the world's playlist %d"), static_cast<int32_t>(CurrentPlaylistId));
             AFortAthenaMutator_Bots::ApplyMatchAverageMMR(nullptr);
+            CreateServerBotManagerForPlaylist();
             GameState->SetCurrentPlaylistId(static_cast<int32_t>(CurrentPlaylistId));
         }
     }
@@ -5266,37 +7371,9 @@ bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
     {
         return false;
     }
-    // 11.31 (CL-10800459) moved ServerBotManagerClass to the game mode and cut the manager's making out entirely: the bots
-    // mutator's BeginPlay (0x16414A0) only reads the game mode's ServerBotManager (+0x12E8) and, when there is one, calls
-    // SetBotMutator; nothing but the constructors writes +0x12E8 and no stub of the call is left. 🟡 Best guess: Epic's
-    // game mode makes it from its own class before the match starts; Core makes it once the playlist (and its bots
-    // mutator) is in, and hands it the mutator itself (Core's SetBotMutator, which also starts the services 11.30 needed).
-    // Not copied: the mutator's bBotHostileToHumanPlayersOnly into the manager (+0x1D8, unreflected), which BeginPlay
-    // does only when the manager already exists.
-    if (HasServerBotManagerClass() && !AFortAthenaMutator_Bots::HasServerBotManagerClass() && !GetServerBotManager() && FCoreAthenaBotManager::HasNativePlayerBots()
-        && UFortServerBotManagerAthena::IsAvailable() && AFortAthenaMutator_Bots::IsAvailable())
-    {
-        const auto BotMutators = UGameplayStatics::GetAllActorsOfClass(this, AFortAthenaMutator_Bots::StaticClass());
-        if (BotMutators.Num() > 0)
-        {
-            CreateServerBotManager(nullptr, reinterpret_cast<AFortAthenaMutator_Bots*>(BotMutators[0]));
-        }
-        // A playlist with no bots mutator still spawns AI through the game mode's manager: 12.00's Battle Lab Bot Grenades
-        // (B_Athena_FrenchYedoc_*'s BeginPlay: GetServerBotManager, IsValid, SpawnBot with its BotData; SpawnBot 0x18B2D00
-        // and its configure step 0x18A4650 need only the manager's world and CachedGameMode), and Season 12's henchmen and
-        // bosses (BP_MANG_Spawner's SpawnAndConfigureAI spawns through GetServerBotManager) on every playlist whose
-        // AdditionalLevelsServerOnly bring the spy bases' *_MANG levels, Arena's Playlist_ShowdownAlt_* among them (12.21:
-        // ten MANG levels, its OverrideGameData keeps Default.Mang.Spawner.ShouldSpawn and the Boss rows at 1, and no
-        // Phoebe modifier), where none spawned (CoreV2 #1088). 🟡 Best guess, as above: Epic's game mode made the manager
-        // whatever the playlist. Core makes the mutator-less one only once no forced Phoebe can come (a sandbox playlist
-        // never gets one; elsewhere ForceNativeBots has settled or Force player AIs is off), so a forced mutator still
-        // finds none and gets its own.
-        else if (FCoreAthenaBotManager::SandboxPlaylistKind(GameState->GetCurrentPlaylist())
-            || (FCoreAthenaBotManager::Get() && !FCoreAthenaBotManager::Get()->IsNativeBotsForcePending()))
-        {
-            CreateServerBotManager(nullptr, nullptr);
-        }
-    }
+    // The playlist's bots mutator's manager is made at OnCurrentPlaylistLoaded (HandleCurrentPlaylistLoaded) where the
+    // mutator was in by then; this makes it for one spawned later, and the mutator-less one.
+    MakeServerBotManager(this, GameState, false);
     // The bots mutator's BeginPlay waits for the match assignment's broadcast to build its spawning infos and bot count
     // (InitializeMMRInfos), and spawns nothing while the assignment has no players. With no assignment the mutator is
     // given the one player a match needs (the bots fill the rest of the playlist's MaxPlayers) and run here once the
@@ -5323,6 +7400,10 @@ bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
     }
     if (bBotMatch)
     {
+        if (!AreAdditionalPlaylistLevelsFoundationsVisible(GameState))
+        {
+            return false;
+        }
         // A match that starts with no players is an orphaned server to HandleMatchHasStarted, whose check then ends it
         // OrphanedServerCheckTime later (10 minutes into a headless 11.00 match), mid-match; at 0 it isn't armed.
         if (Member_OrphanedServerCheckTime.IsAvailable())
@@ -5340,7 +7421,8 @@ bool AFortGameModeAthena::ReadyToStartMatch_Implementation()
         }
         return true;
     }
-    return Natives::AFortGameModeAthena_NumReadyPlayers && Natives::AFortGameModeAthena_NumReadyPlayers(this) >= WarmupRequiredPlayerCount;
+    return Natives::AFortGameModeAthena_NumReadyPlayers && Natives::AFortGameModeAthena_NumReadyPlayers(this, false) >= WarmupRequiredPlayerCount
+        && AreAdditionalPlaylistLevelsFoundationsVisible(GameState);
 #else
     return false;
 #endif
@@ -5357,6 +7439,8 @@ namespace
     // 9.00's game mode keeps these in unreflected members (+0xA10 the timer, +0xA18 what is left to clear, +0xA28 what stays).
     struct FAreaClearing
     {
+        // Whose areas these are: the server's next match has a game mode of its own, and starts with none.
+        TWeakObjectPtr<AFortGameModeAthena> GameMode;
         FTimerHandle TimerHandle;
         TArray<FWeakObjectPtr> BuildingsToClear;
         TArray<FWeakObjectPtr> ActorsToKeep;
@@ -5401,6 +7485,14 @@ void AFortGameModeAthena::ClearArea(const FClearAreaParams& Area, AActor* Keep)
     {
         return;
     }
+    if (AreaClearing.GameMode.Get() != this)
+    {
+        // The last game mode's timer went with it (CreateWeakLambda).
+        AreaClearing.GameMode = this;
+        AreaClearing.TimerHandle.Invalidate();
+        AreaClearing.BuildingsToClear.Empty();
+        AreaClearing.ActorsToKeep.Empty();
+    }
     AreaClearing.ActorsToKeep.AddUnique(FWeakObjectPtr(reinterpret_cast<UObject*>(Keep)));
     TArray<AActor*> ActorsToKeep;
     for (const FWeakObjectPtr& Kept : AreaClearing.ActorsToKeep)
@@ -5442,22 +7534,12 @@ void AFortGameModeAthena::ClearArea(const FClearAreaParams& Area, AActor* Keep)
     {
         return;
     }
-    const TWeakObjectPtr<AFortGameModeAthena> WeakThis(this);
-    World->GetTimerManager().SetTimer(AreaClearing.TimerHandle, FTimerDelegate::CreateLambda([WeakThis]()
+    World->GetTimerManager().SetTimer(AreaClearing.TimerHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
     {
-        AFortGameModeAthena* const GameMode = WeakThis.Get();
-        if (GameMode)
-        {
-            ClearNextBuilding(GameMode);
-        }
-        else
-        {
-            AreaClearing.BuildingsToClear.Empty();
-        }
+        ClearNextBuilding(this);
         if (AreaClearing.BuildingsToClear.Num() == 0)
         {
-            UWorld* const TimerWorld = GameMode ? GameMode->GetWorld() : nullptr;
-            (TimerWorld ? TimerWorld->GetTimerManager() : FTimerManager::Fallback()).ClearTimer(AreaClearing.TimerHandle);
+            GetWorld()->GetTimerManager().ClearTimer(AreaClearing.TimerHandle);
             AreaClearing.ActorsToKeep.Empty();
         }
     }), 0.05f, true);
@@ -5501,28 +7583,82 @@ void AFortGameModeAthena::HookCallSites()
     }
 }
 
+// The manager CreateServerBotManagerForPlaylist made, until CreateServerBotManager starts it. Core's, not a member of Epic's.
+static FWeakObjectPtr ServerBotManagerWaitingForPlaylist;
+
+bool AFortGameModeAthena::IsServerBotManagerWaitingForPlaylist() const
+{
+    UObject* const Waiting = ServerBotManagerWaitingForPlaylist.Get();
+    return Waiting && Waiting == reinterpret_cast<UObject*>(GetServerBotManager());
+}
+
+UFortServerBotManagerAthena* AFortGameModeAthena::NewServerBotManager(UClass* InServerBotManagerClass)
+{
+#if WITH_SERVER_CODE
+    // 11.31+ keeps the class on the game mode.
+    UClass* const RequestedClass = InServerBotManagerClass ? InServerBotManagerClass : static_cast<UClass*>(ServerBotManagerClass);
+    UClass* const ManagerClass = RequestedClass && RequestedClass->IsChildOf(UFortServerBotManagerAthena::StaticClass())
+        ? RequestedClass : UFortServerBotManagerAthena::StaticClass();
+    UFortServerBotManagerAthena* const Manager = NewObject<UFortServerBotManagerAthena>(reinterpret_cast<UObject*>(this), ManagerClass);
+    if (!Manager)
+    {
+        UE_LOG(LogFortGameModeAthena, Error, TEXT("Battle Royale bots: the game mode couldn't make its server bot manager (%s)"), *ManagerClass->GetName());
+        return nullptr;
+    }
+    ServerBotManager = reinterpret_cast<UObject*>(Manager);
+    Manager->CachedGameMode = this;
+    Manager->CachedGameState = AthenaGameStateOf(this);
+    Manager->CacheAIPopulationTracker(GetWorld());
+    return Manager;
+#else
+    return nullptr;
+#endif
+}
+
+void AFortGameModeAthena::CreateServerBotManagerForPlaylist()
+{
+#if WITH_SERVER_CODE
+    // 13.00's Marauders (AFortAthenaMutator_Gibson, GameplayMod_Gibson on the default playlists) copy the game mode's
+    // ServerBotManager into their CachedBotManager (+0x3F8) once, in InitMutator (CL-13649278 0xACCA60): in BeginPlay
+    // (0xACAB30) where the playlist's levels show already, else as the game state broadcasts that they do. Without one they
+    // give up for the match ("CachedBotManager is invalid": no patrol paths, no pods, no squads). Epic's server had it
+    // before the world began play: UAthenaAISystem::StartPlay takes it from the game mode (its stripped GetServerBotManager
+    // call), and the bots mutator's BeginPlay (0x1E97790) hands itself to it. Core's: made as the match's playlist is
+    // about to load, before any of its modifiers spawns, and started (CreateServerBotManager: Core's SetBotMutator, the AI
+    // system's link, the spawning policies) when it was before, once the playlist's bots mutator is in or none can come.
+    // Builds without the Marauders have no mutator that needs it earlier and keep making it then.
+    if (!AFortAthenaMutator_Gibson::StaticClass() || !HasServerBotManagerClass() || AFortAthenaMutator_Bots::HasServerBotManagerClass() || GetServerBotManager() || !FCoreAthenaBotManager::HasNativePlayerBots()
+        || !UFortServerBotManagerAthena::IsAvailable() || !AFortAthenaMutator_Bots::IsAvailable() || !Finder::ResolveCachePointsOnNavMeshTimerLive())
+    {
+        return;
+    }
+    if (UFortServerBotManagerAthena* const Manager = NewServerBotManager(nullptr))
+    {
+        ServerBotManagerWaitingForPlaylist = FWeakObjectPtr(reinterpret_cast<UObject*>(Manager));
+        UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale bots: the game mode made its server bot manager %s before the match's playlist loads"), *reinterpret_cast<UObject*>(Manager)->GetName());
+    }
+#endif
+}
+
 UObject* AFortGameModeAthena::CreateServerBotManager(UClass* InServerBotManagerClass, AFortAthenaMutator_Bots* InBotMutator)
 {
 #if WITH_SERVER_CODE
     // The manager goes in the game mode's level (its outer), where its constructor registers its tick functions. One per
     // match: a second bots mutator shares it.
-    UFortServerBotManagerAthena* Manager = GetServerBotManager();
+    UFortServerBotManagerAthena* const ExistingManager = GetServerBotManager();
+    UFortServerBotManagerAthena* const Manager = ExistingManager ? ExistingManager : NewServerBotManager(InServerBotManagerClass);
     if (!Manager)
     {
-        // 11.31+ keeps the class on the game mode.
-        UClass* const RequestedClass = InServerBotManagerClass ? InServerBotManagerClass : static_cast<UClass*>(ServerBotManagerClass);
-        UClass* ManagerClass = RequestedClass && RequestedClass->IsChildOf(UFortServerBotManagerAthena::StaticClass())
-            ? RequestedClass : UFortServerBotManagerAthena::StaticClass();
-        Manager = NewObject<UFortServerBotManagerAthena>(reinterpret_cast<UObject*>(this), ManagerClass);
-        if (!Manager)
-        {
-            UE_LOG(LogFortGameModeAthena, Error, TEXT("Battle Royale bots: the game mode couldn't make its server bot manager (%s)"), *ManagerClass->GetName());
-            return nullptr;
-        }
-        ServerBotManager = reinterpret_cast<UObject*>(Manager);
+        return nullptr;
     }
     Manager->CachedGameMode = this;
     Manager->CachedGameState = AthenaGameStateOf(this);
+    Manager->CacheAIPopulationTracker(GetWorld());
+    if (IsServerBotManagerWaitingForPlaylist())
+    {
+        ServerBotManagerWaitingForPlaylist = FWeakObjectPtr();
+        Manager->ResetPointsOnNavMesh();
+    }
     if (InBotMutator)
     {
         Manager->SetBotMutator(InBotMutator);
@@ -5534,14 +7670,14 @@ UObject* AFortGameModeAthena::CreateServerBotManager(UClass* InServerBotManagerC
     {
         AISystem->SetPlayerBotManager(Manager);
     }
-    SpawnSpawningPolicyManager();
+    CreateSpawningPolicyManager();
     return reinterpret_cast<UObject*>(Manager);
 #else
     return GetServerBotManager();
 #endif
 }
 
-void AFortGameModeAthena::SpawnSpawningPolicyManager()
+void AFortGameModeAthena::CreateSpawningPolicyManager()
 {
 #if WITH_SERVER_CODE
     // Core's fallback for Epic's spawn, which 11.00's client build doesn't have: run with the server bot manager, from the
@@ -5569,7 +7705,7 @@ void AFortGameModeAthena::SpawnSpawningPolicyManager()
 #endif
 }
 
-void AFortGameModeAthena::UnpauseWarmup()
+void AFortGameModeAthena::UnPauseWarmup()
 {
 #if WITH_SERVER_CODE
     // UpdateWarmupPhase's next tick then starts the warmup's countdown ("Warmup phase initiated").
@@ -5699,10 +7835,9 @@ void AFortGameModeAthena::ScoreBuildingConstructionHK(AFortGameModeAthena* This,
     // A built piece takes its builder's team through the builder's WorldPlayerId: ServerCreateBuildingActor (1.7.2
     // 0x825810, 1.8 0x845D70) initializes the piece with it (0x80DAD0, slot 0xF7), and a piece still on its constructor's
     // Spectator takes the team of the player state with that id (0x4333B0, 1.8 0x47B730: WorldPlayerId +0x540, then
-    // SetTeam, slot 0x117). The id stays -1 for every Battle Royale player (Core gives it in its Zone Login hook, which
-    // Athena's own Login, 0x3F2450, never reaches, and Battle Royale has no world record to give it from), so every piece
-    // stayed Spectator, and CanBePlayerEdited (0x461EF0, 1.8 0x4646F0) only compares the editor's team with a piece's
-    // that isn't: anyone could edit anyone's walls (#120). The game mode scores the piece right after (0x825E72, 1.8
+    // SetTeam, slot 0x117). The id was -1 for every Battle Royale player until Athena's own Login reached Core's
+    // AFortGameModeZone::Login (CoreV2 #443), and still is where that isn't hooked, so every piece stayed Spectator,
+    // and CanBePlayerEdited (0x461EF0, 1.8 0x4646F0) only compares the editor's team with a piece's that isn't: anyone could edit anyone's walls (#120). The game mode scores the piece right after (0x825E72, 1.8
     // 0x8463D2) with its builder, whose team is the one CanBePlayerEdited reads for the editor (the controller's team is
     // its player state's, 0x80CE10, Athena's is TeamIndex, 0x42FE70). An edit's new piece copies the old one's team
     // (ReplaceBuildingActor, 0x47D5D0). Save the World's game modes keep their slot. 7.40 (CL-5046157) reads a building's
@@ -5724,28 +7859,26 @@ void AFortGameModeAthena::ScoreBuildingConstructionHK(AFortGameModeAthena* This,
     ScoreBuildingConstructionOG(This, Builder, Building);
 }
 
-void AFortGameModeAthena::SetAISettings(UObject* InAISettings)
+void AFortGameModeAthena::OverrideAISettings(UObject& NewAISettings)
 {
 #if WITH_SERVER_CODE
     // 5.21's (0xBD80F0): the game mode keeps them, and hands them to the world's navigation system when it is a
     // UAthenaNavSystem (0xA25260, a timer of its own; Core's Battle Royale navigation is its own, AthenaNavSystem.cpp).
+    // 21.40's (0x148FD3430) applies their NavigationSystemConfig there. Left out: in 14.00's paks only Mash's and DADBRO's
+    // settings have one, with nothing set in it, and 9.30's Mash takes its level's AthenaNavSystemConfigOverride.
     if (!HasAISettings())
     {
         return;
     }
-    AISettings = InAISettings;
-    if (!InAISettings)
-    {
-        return;
-    }
+    AISettings = &NewAISettings;
     // 6.x's Battle Royale AI hears the players' footsteps through the world's UAthenaAISystem, whose StartPlay (6.20
     // CL-4497486 0xAABEA0) hands the game mode's AISettings to its perception manager as the world begins play. Here
-    // they come later (the match's playlist, after the map loaded), so the perception manager takes them now, the way
-    // 21.40's UAthenaAISystem::OnAISettingsUpdated has it. Without them it makes no footstep noise, and the Cube
-    // Monsters only went for a player who hit them or bumped into them (#428).
+    // they come later (the match's playlist, after the map loaded), so the perception manager takes them now, as 21.40's
+    // does (the only caller of its UAthenaAISystem::OnAISettingsUpdated, 0x15332BC90). Without them it makes no footstep
+    // noise, and the Cube Monsters only went for a player who hit them or bumped into them (#428).
     if (UAthenaAISystem* AthenaAISystem = UAthenaAISystem::Get(GetWorld()))
     {
-        AthenaAISystem->OnAISettingsUpdated(InAISettings);
+        AthenaAISystem->OnAISettingsUpdated(&NewAISettings);
     }
     // 6.20's (CL-4497486) Battle Royale AI is the match's own: AFortGameModeAthena::CreateAIDirector (0xC67A90, slot
     // 0x180) makes the zone's AI director (AFortGameModeZone::CreateAIDirector, the AIDirectors entry the constructor
@@ -5756,6 +7889,8 @@ void AFortGameModeAthena::SetAISettings(UObject* InAISettings)
     // 🟡 Inferred: that Epic's 6.20 makes them here, once the playlist's settings arrive, the way PostInitializeComponents
     // does (each only while the game mode has none). The function that did it is stripped with OnGivenMatchAssignment's
     // playlist part; the settings' two flags and the director's "initial MaxActiveAlive override" are read nowhere else.
+    // 21.40 doesn't show it either: PostInitializeComponents (0x149E31450) makes the two, and neither this function, nor its
+    // caller, nor OnPlaylistDataLoaded (0x148FD1A70) does.
     // A director made now still gets its WorldReady: the world manager's Tick hands it to every actor that registered
     // since, while it runs (AFortWorldManager, 0xFD5970 case WMS_Running -> 0xFEB580).
     const int32_t DirectorIndex = Natives::AFortGameModeZone_CreateAIDirectorIndex;
@@ -5772,7 +7907,7 @@ void AFortGameModeAthena::SetAISettings(UObject* InAISettings)
     }
     AFortAIDirector* Director = AIDirector;
     AFortAIGoalManager* GoalManager = AIGoalManager;
-    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale AI: the match's AI settings are %s: AI director %s, goal manager %s"), *InAISettings->GetName(),
+    UE_LOG(LogFortGameModeAthena, Log, TEXT("Battle Royale AI: the match's AI settings are %s: AI director %s, goal manager %s"), *NewAISettings.GetName(),
         Director ? *reinterpret_cast<UObject*>(Director)->GetFullName() : DirectorIndex >= 0 ? L"none (the settings allow none)" : L"none (CreateAIDirector's slot wasn't found)",
         GoalManager ? *reinterpret_cast<UObject*>(GoalManager)->GetName() : L"none");
 #endif
@@ -5830,6 +7965,8 @@ void AFortGameModeAthena::OnGivenMatchAssignment(bool bSuccess, const void* Matc
     // ApplyMatchAverageMMR reads it only where the Phoebe cvars exist (11.00 on).
     AFortAthenaMutator_Bots::ApplyMatchAverageMMR(MatchOptions ? static_cast<const TSharedPtr<FJsonObject, ESPMode::Fast>*>(MatchOptions)->Get() : nullptr);
 
+    CreateServerBotManagerForPlaylist();
+
     // The game state's playlist (5.21's AFortGameStateAthena::SetCurrentPlaylistId, inlined there): the playlist of that
     // name, else of the game mode's id, unless the game state has it already, loaded or loading.
     if (AFortGameStateAthena* GameState = AthenaGameStateOf(this))
@@ -5844,10 +7981,16 @@ void AFortGameModeAthena::OnGivenMatchAssignment(bool bSuccess, const void* Matc
         }
     }
     // Core's choice, not Epic's call site (owner, 2026-11-23): Creative servers take friends again after the assignment.
-    AFortGameSession* FortSession = AFortPlayerControllerAthena::IsCreativeMatch(this) ? Cast<AFortGameSession>(reinterpret_cast<UObject*>(static_cast<AGameSession*>(GameSession))) : nullptr;
-    if (FortSession)
+    AFortGameSession* FortSession = Cast<AFortGameSession>(reinterpret_cast<UObject*>(static_cast<AGameSession*>(GameSession)));
+    if (FortSession && AFortPlayerControllerAthena::IsCreativeMatch(this))
     {
         FortSession->AllowFriendsToJoin();
+    }
+    // Best guess (Core-Backend #597): Epic's server resumes its beacon somewhere between the assignment and the players'
+    // arrival, as their clients ask it before they join; that call isn't in the client builds.
+    else if (FortSession && AFortGameSession::ClientsWaitForContentBeacon())
+    {
+        FortSession->PauseBeaconRequests(false);
     }
 
     // The match is the players the assignment reserved (configuring the beacon left the game session's MaxPlayers at

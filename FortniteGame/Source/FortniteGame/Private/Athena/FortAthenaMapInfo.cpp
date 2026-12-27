@@ -2,7 +2,9 @@
 #include "Athena/FortAthenaMapInfo.h"
 #include "Athena/FortAthenaSupplyDrop.h"
 #include "Athena/FortGameStateAthena.h"
+#include "Athena/FortPlaylistAthena.h"
 #include "Building/BuildingItemCollectorActor.h"
+#include "Engine/CollisionProfile.h"
 #include "Engine/World.h"
 #include "Finder.h"
 #include "GameFramework/Volume.h"
@@ -14,6 +16,7 @@
 #include "Natives.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtr.h"
 
 #include <cmath>
@@ -22,9 +25,15 @@
 DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFort)
 
-// The world whose placed vending machines SpawnVendingMachines set up: the machines it brings in later get theirs as
+// The world whose placed vending machines UpdateVendingMachines set up: the machines it brings in later get theirs as
 // they begin play (SetUpLateVendingMachine).
 static TWeakObjectPtr<UWorld> VendingWorld;
+// The map info that did.
+static TWeakObjectPtr<AFortAthenaMapInfo> VendingMapInfo;
+// The map info whose world's placed upgrade benches UpdateWeaponUpgradeMachines rolled (RollLateWeaponUpgradeMachine).
+static TWeakObjectPtr<AFortAthenaMapInfo> UpgradeMapInfo;
+// The spawn rows' values before any playlist's game data (TakeBaseSpawnRows).
+static TMap<FName, float> BaseSpawnRows;
 
 bool AFortAthenaMapInfo::HasLlamas()
 {
@@ -77,7 +86,8 @@ FVector AFortAthenaMapInfo::PickSupplyDropLocation(const FVector& Center, float 
     FVector Result = Center;
     if (Natives::AFortAthenaMapInfo_PickSupplyDropLocation)
     {
-        Natives::AFortAthenaMapInfo_PickSupplyDropLocation(this, &Result, Center, Radius);
+        // What the build's own supply drops pass (13.00 0x1D6181A): no trace for water, which IsOpenGround does itself.
+        Natives::AFortAthenaMapInfo_PickSupplyDropLocation(this, &Result, Center, Radius, false, -1.0f, -1.0f);
     }
     return Result;
 }
@@ -93,7 +103,12 @@ static TArray<FBox> FindWaterBounds(UWorld* World)
 {
     TArray<FBox> Water;
     UClass* WaterClass = FindObject<UClass>(nullptr, L"/Game/Packages/DS_Fortnite_Terrain_NoLOD/Blueprints/_WaterMeshBlueprintMaster._WaterMeshBlueprintMaster_C");
-    for (TObjectIterator<AActor> It; WaterClass && It; ++It)
+    if (!WaterClass)
+    {
+        // Not a Chapter 1 map. Starting the iterator alone walks every object up to the first actor.
+        return Water;
+    }
+    for (TObjectIterator<AActor> It; It; ++It)
     {
         AActor* Actor = *It;
         if (Actor->GetWorld() != World || Actor->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || !Actor->IsA(WaterClass))
@@ -111,16 +126,33 @@ static TArray<FBox> FindWaterBounds(UWorld* World)
     return Water;
 }
 
+uint8_t AFortAthenaMapInfo::GetWaterTraceType()
+{
+    const UClass* const SettingsClass = FindObject<UClass>(nullptr, L"/Script/Water.WaterRuntimeSettings");
+    const UProperty* const Channel = SettingsClass ? SettingsClass->FindPropertyByName(FName(L"CollisionChannelForWaterTraces", FNAME_Find)) : nullptr;
+    const UCollisionProfile* const Profile = Channel ? UCollisionProfile::Get() : nullptr;
+    return Profile ? Profile->ConvertToTraceType(*(reinterpret_cast<const uint8_t*>(SettingsClass->GetDefaultObject()) + Channel->GetOffset_ForInternal()))
+        : UCollisionProfile::TraceTypeQuery_MAX;
+}
+
 // Whether the first thing a trace down from Location hits is the island's landscape, above the water: what the drop's
 // ground trace would put the llama on. Not a tree top, a roof, Loot Lake's surface (BP_Athena_Water_C blocks) or a
 // river's bed.
-static bool IsOpenGround(UObject* WorldContextObject, const FVector& Location, UClass* LandscapeClass, const TArray<FBox>& Water)
+static bool IsOpenGround(UObject* WorldContextObject, const FVector& Location, UClass* LandscapeClass, const TArray<FBox>& Water, uint8_t WaterTraceType)
 {
     FVector Ground;
     UObject* GroundActor = nullptr;
     UObject* GroundComponent = nullptr;
     if (!UKismetSystemLibrary::LineTraceSingle(WorldContextObject, Location, FVector(Location.X, Location.Y, Location.Z - 200000.0f), 0, false, false, Ground, GroundActor, GroundComponent)
         || !GroundActor || !GroundActor->IsA(LandscapeClass))
+    {
+        return false;
+    }
+    // A water body doesn't block the trace above, which goes on to its bed: 13.20 put half of its llamas on the sea's.
+    FVector Surface;
+    if (WaterTraceType != UCollisionProfile::TraceTypeQuery_MAX
+        && UKismetSystemLibrary::LineTraceSingle(WorldContextObject, Location, FVector(Location.X, Location.Y, Location.Z - 200000.0f), WaterTraceType, false, false, Surface)
+        && Surface.Z > Ground.Z + 1.0f)
     {
         return false;
     }
@@ -181,6 +213,7 @@ void AFortAthenaMapInfo::SpawnLlamas()
     // again (up to 50 times; about half of the island's points are open ground).
     UClass* LandscapeClass = FindObject<UClass>(nullptr, L"/Script/Landscape.LandscapeProxy");
     const TArray<FBox> Water = FindWaterBounds(GetWorld());
+    const uint8_t WaterTraceType = GetWaterTraceType();
 
     // From 3.6 "SPAWNLLAMA" passes the trace heights too: SupplyDropMaxPlacementHeight and SupplyDropMinPlacementHeight at
     // level 0 (4.2 0xA10BE8). Without them the trace ran between whatever was in xmm3 and on the stack, hit nothing and
@@ -197,7 +230,7 @@ void AFortAthenaMapInfo::SpawnLlamas()
     for (int32_t Index = 0; Index < Quantity; ++Index)
     {
         FVector Location = PickSupplyDropLocation(Center, Radius);
-        for (int32_t Try = 0; LandscapeClass && Try < 50 && !IsOpenGround(this, Location, LandscapeClass, Water); ++Try, ++Repicked)
+        for (int32_t Try = 0; LandscapeClass && Try < 50 && !IsOpenGround(this, Location, LandscapeClass, Water, WaterTraceType); ++Try, ++Repicked)
         {
             Location = PickSupplyDropLocation(Center, Radius);
         }
@@ -211,12 +244,17 @@ void AFortAthenaMapInfo::SpawnLlamas()
         const FVector Placed = SupplyDrop->GetTransform().GetLocation();
         UE_LOG(LogFort, Log, TEXT("Battle Royale: Supply Llama %s at (%.0f, %.0f, %.0f)"), *GetNameSafe(SupplyDrop), Placed.X, Placed.Y, Placed.Z);
     }
-    UE_LOG(LogFort, Log, TEXT("Battle Royale: %d of %d Supply Llamas spawned (quantity %d-%d), %d points off open ground picked again%s"), Spawned, Quantity, QuantityMin, QuantityMax, Repicked,
-        *(Natives::AFortAthenaMapInfo_SpawnSupplyDropAtLocationTakesHeights ? FString::Printf(L", traced from Z %.0f to %.0f", TraceStartZ, TraceEndZ) : FString()));
+    UE_LOG(LogFort, Log, TEXT("Battle Royale: %d of %d Supply Llamas spawned (quantity %d-%d), %d points off open ground picked again%s%s"), Spawned, Quantity, QuantityMin, QuantityMax, Repicked,
+        *(Natives::AFortAthenaMapInfo_SpawnSupplyDropAtLocationTakesHeights ? FString::Printf(L", traced from Z %.0f to %.0f", TraceStartZ, TraceEndZ) : FString()),
+        WaterTraceType != UCollisionProfile::TraceTypeQuery_MAX ? L", kept out of the water bodies" : L"");
 #endif
 }
 
-void AFortAthenaMapInfo::SpawnVendingMachines()
+// The rarity roll (level 0 none, then Common to Legendary): level 1 to 5 when bMayBeNone is false. A row whose weights are
+// all 0 (a playlist without machines) gives none, or Legendary when bMayBeNone is false.
+static int32_t RollVendingMachineLevel(const AFortAthenaMapInfo* MapInfo, bool bMayBeNone);
+
+void AFortAthenaMapInfo::UpdateVendingMachines() const
 {
 #if WITH_SERVER_CODE
     // The vending machines are placed in the map (B_Athena_VendingMachine_C). Their BeginPlay (3.5.1 0xA84B40) starts the
@@ -245,7 +283,7 @@ void AFortAthenaMapInfo::SpawnVendingMachines()
 
         // A machine whose ItemCollectorHandle row gives its rarity (6.20's Playground) stands.
         const FItemCollectorRow* Row = Machine->GetItemCollectorRow();
-        const int32_t Level = RollVendingMachineLevel(!Row || !Row->bUseOverrideRarity);
+        const int32_t Level = RollVendingMachineLevel(this, !Row || !Row->bUseOverrideRarity);
         if (Level == 0)
         {
             // ABuildingActor's K2_DestroyActor kills the building (bDestroyed, hidden; it replicates).
@@ -260,18 +298,19 @@ void AFortAthenaMapInfo::SpawnVendingMachines()
         ++ByRarity[FMath::Clamp<int32_t>(Machine->StartingGoalLevel, 0, RarityCount - 1)];
     }
     VendingWorld = World;
+    VendingMapInfo = TWeakObjectPtr<AFortAthenaMapInfo>(this);
     UE_LOG(LogFort, Log, TEXT("Battle Royale: %d of %d vending machines spawn (%d Common, %d Uncommon, %d Rare, %d Epic, %d Legendary), %d destroyed"),
         Placed - Destroyed, Placed, ByRarity[0], ByRarity[1], ByRarity[2], ByRarity[3], ByRarity[4], Destroyed);
 #endif
 }
 
-int32_t AFortAthenaMapInfo::RollVendingMachineLevel(bool bMayBeNone)
+static int32_t RollVendingMachineLevel(const AFortAthenaMapInfo* MapInfo, bool bMayBeNone)
 {
     // The row's levels are the weights: level 0 no machine, level N rarity N - 1 (the inputs' cost rows have 5 levels).
     constexpr int32_t RarityCount = 5;
     float Weights[RarityCount + 1] = {};
     float TotalWeight = 0.0f;
-    const FScalableFloat& RarityWeights = VendingMachineRarityCount;
+    const FScalableFloat& RarityWeights = MapInfo->VendingMachineRarityCount;
     for (int32_t Level = bMayBeNone ? 0 : 1; Level <= RarityCount; ++Level)
     {
         Weights[Level] = FMath::Max(RarityWeights.GetValueAtLevel(static_cast<float>(Level)), 0.0f);
@@ -298,7 +337,7 @@ int32_t AFortAthenaMapInfo::RollVendingMachineLevel(bool bMayBeNone)
     return RarityCount;
 }
 
-bool AFortAthenaMapInfo::HasVendingMachineRarity()
+bool AFortAthenaMapInfo::HasVendingMachineRarity() const
 {
     const FScalableFloat& RarityWeights = VendingMachineRarityCount;
     for (int32_t Level = 1; Level <= 5; ++Level)
@@ -314,17 +353,13 @@ bool AFortAthenaMapInfo::HasVendingMachineRarity()
 void AFortAthenaMapInfo::SetUpLateVendingMachine(ABuildingItemCollectorActor* Machine)
 {
 #if WITH_SERVER_CODE
-    // Only once the world's machines are set up: before that SpawnVendingMachines does this machine too.
+    // Only once the world's machines are set up: before that UpdateVendingMachines does this machine too.
     UWorld* World = Machine ? Machine->GetWorld() : nullptr;
     if (!World || VendingWorld.Get() != World || Machine->Role != ROLE_Authority || Machine->bDestroyed || !ABuildingItemCollectorActor::HasOutputItems())
     {
         return;
     }
-    AFortAthenaMapInfo* MapInfo = nullptr;
-    for (TObjectIterator<AFortAthenaMapInfo> It; It && !MapInfo; ++It)
-    {
-        MapInfo = It->GetWorld() == World && !It->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) ? *It : nullptr;
-    }
+    AFortAthenaMapInfo* const MapInfo = VendingMapInfo.Get();
     UClass* VendingMachine = MapInfo && HasVendingMachines() ? static_cast<UClass*>(MapInfo->VendingMachineClass) : nullptr;
     if (!VendingMachine || !Machine->IsA(VendingMachine))
     {
@@ -332,7 +367,7 @@ void AFortAthenaMapInfo::SetUpLateVendingMachine(ABuildingItemCollectorActor* Ma
     }
     // 11.00 (CL-9603448): Chapter 2 has no vending machines; the placed ones all roll none (playlist 1083: "0 of 29
     // vending machines spawn, 29 destroyed"), and those in Apollo's streamed levels began play later and stood, never set
-    // up (#840). A machine whose row gives its rarity stands, as in SpawnVendingMachines.
+    // up (#840). A machine whose row gives its rarity stands, as in UpdateVendingMachines.
     const FItemCollectorRow* Row = Machine->GetItemCollectorRow();
     if ((!Row || !Row->bUseOverrideRarity) && !MapInfo->HasVendingMachineRarity())
     {
@@ -340,10 +375,162 @@ void AFortAthenaMapInfo::SetUpLateVendingMachine(ABuildingItemCollectorActor* Ma
         UE_LOG(LogFort, Log, TEXT("Battle Royale: vending machine %s began play after the others were set up, and the weights give no rarity: destroyed"), *Machine->GetName());
         return;
     }
-    Machine->StartingGoalLevel = MapInfo->RollVendingMachineLevel(false) - 1;
+    Machine->StartingGoalLevel = RollVendingMachineLevel(MapInfo, false) - 1;
     Machine->FinishItemSelectionSetup();
     Machine->ForceNetUpdate();
     UE_LOG(LogFort, Log, TEXT("Battle Royale: vending machine %s began play after the others were set up (its level streamed in), rarity %d"), *Machine->GetName(),
         static_cast<int32_t>(Machine->StartingGoalLevel));
+#endif
+}
+
+void AFortAthenaMapInfo::TakeBaseSpawnRows() const
+{
+    static bool bTaken = false;
+    if (bTaken)
+    {
+        return;
+    }
+    bTaken = true;
+    const auto Take = [](const FScalableFloat& SpawnValue)
+    {
+        const FCurveTableRowHandle& Row = SpawnValue.Curve;
+        float RowValue = 0.0f;
+        if (Row.Eval(0.0f, &RowValue, L"TakeBaseSpawnRows"))
+        {
+            BaseSpawnRows.FindOrAdd(static_cast<FName>(Row.RowName)) = SpawnValue.GetValueAtLevel(0.0f);
+        }
+    };
+    if (HasWeaponUpgradeMachines())
+    {
+        Take(WeaponUpgradeMachineSpawnChance);
+    }
+    if (HasTreasureChestSpawnInfos())
+    {
+        const TStructArray<FFortTreasureChestSpawnInfo>& Infos = TreasureChestSpawnInfos;
+        for (int32_t Index = 0; Index < Infos.Num(); ++Index)
+        {
+            Take(Infos[Index].TreasureChestMaxSpawnPercent);
+        }
+    }
+    if (HasAmmoBoxSpawnInfos())
+    {
+        const TStructArray<FFortAmmoBoxSpawnInfo>& Infos = AmmoBoxSpawnInfos;
+        for (int32_t Index = 0; Index < Infos.Num(); ++Index)
+        {
+            Take(Infos[Index].AmmoBoxMaxSpawnPercent);
+        }
+    }
+}
+
+float AFortAthenaMapInfo::GetBaseSpawnValue(const FScalableFloat& SpawnValue)
+{
+    const FCurveTableRowHandle& Row = SpawnValue.Curve;
+    const float* const Base = BaseSpawnRows.Find(static_cast<FName>(Row.RowName));
+    return Base ? *Base : -1.0f;
+}
+
+bool AFortAthenaMapInfo::IsZeroedByPlaylist(const FScalableFloat& SpawnValue)
+{
+    const FCurveTableRowHandle& Row = SpawnValue.Curve;
+    float RowValue = 0.0f;
+    return SpawnValue.GetValueAtLevel(0.0f) <= 0.0f && Row.Eval(0.0f, &RowValue, L"IsZeroedByPlaylist") && GetBaseSpawnValue(SpawnValue) > 0.0f;
+}
+
+bool AFortAthenaMapInfo::IsLootingOff() const
+{
+    if (!HasTreasureChestSpawnInfos() || !HasAmmoBoxSpawnInfos())
+    {
+        return false;
+    }
+    // Some kinds are 0 in the base data too, so one that the playlist zeroed is asked for.
+    bool bChestsZeroed = false;
+    const TStructArray<FFortTreasureChestSpawnInfo>& Chests = TreasureChestSpawnInfos;
+    for (int32_t Index = 0; Index < Chests.Num(); ++Index)
+    {
+        const FScalableFloat& MaxPercent = Chests[Index].TreasureChestMaxSpawnPercent;
+        if (MaxPercent.GetValueAtLevel(0.0f) > 0.0f)
+        {
+            return false;
+        }
+        bChestsZeroed = bChestsZeroed || IsZeroedByPlaylist(MaxPercent);
+    }
+    const TStructArray<FFortAmmoBoxSpawnInfo>& AmmoBoxes = AmmoBoxSpawnInfos;
+    for (int32_t Index = 0; Index < AmmoBoxes.Num(); ++Index)
+    {
+        const FScalableFloat& MaxPercent = AmmoBoxes[Index].AmmoBoxMaxSpawnPercent;
+        if (MaxPercent.GetValueAtLevel(0.0f) > 0.0f)
+        {
+            return false;
+        }
+    }
+    return bChestsZeroed;
+}
+
+// One bench's roll of WeaponUpgradeMachineSpawnChance.
+static bool ShouldSpawnWeaponUpgradeMachine(const AFortAthenaMapInfo* MapInfo)
+{
+    // A fraction (1 in 13.00's and 13.30's tables); over 1 it is read as a percent, as the ammo boxes' rows are.
+    const FScalableFloat& SpawnChance = MapInfo->WeaponUpgradeMachineSpawnChance;
+    const float Value = SpawnChance.GetValueAtLevel(0.0f);
+    if (Value <= 0.0f)
+    {
+        return !AFortAthenaMapInfo::IsZeroedByPlaylist(SpawnChance);
+    }
+    const float Chance = Value > 1.0f ? Value / 100.0f : Value;
+    return Chance >= 1.0f || FMath::FRand() < Chance;
+}
+
+void AFortAthenaMapInfo::UpdateWeaponUpgradeMachines() const
+{
+#if WITH_SERVER_CODE
+    UClass* UpgradeMachine = HasWeaponUpgradeMachines() ? static_cast<UClass*>(WeaponUpgradeMachineClass) : nullptr;
+    if (!UpgradeMachine)
+    {
+        return;
+    }
+    UWorld* World = GetWorld();
+    // The Creative hub's benches are the islands' own, placed by players.
+    AFortGameStateAthena* const GameState = Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState()));
+    const UFortPlaylistAthena* const Playlist = GameState && AFortGameStateAthena::HasCurrentPlaylist() ? GameState->GetCurrentPlaylist() : nullptr;
+    if (Playlist && UFortPlaylistAthena::HasEnableCreativeMode() && Playlist->bEnableCreativeMode && !GameState->IsBattleLabModePlaylist())
+    {
+        return;
+    }
+    int32_t Placed = 0;
+    int32_t Destroyed = 0;
+    for (TObjectIterator<ABuildingItemCollectorActor> It; It; ++It)
+    {
+        ABuildingItemCollectorActor* Machine = *It;
+        if (Machine->GetWorld() != World || Machine->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || !Machine->IsA(UpgradeMachine) || Machine->bDestroyed)
+        {
+            continue;
+        }
+        ++Placed;
+        if (!ShouldSpawnWeaponUpgradeMachine(this))
+        {
+            Machine->K2_DestroyActor();
+            ++Destroyed;
+        }
+    }
+    UpgradeMapInfo = TWeakObjectPtr<AFortAthenaMapInfo>(this);
+    const FScalableFloat& SpawnChance = WeaponUpgradeMachineSpawnChance;
+    UE_LOG(LogFort, Log, TEXT("Battle Royale: %d of %d weapon upgrade benches spawn (spawn chance %g, base %g, -1 when it has no row), %d destroyed"), Placed - Destroyed, Placed, SpawnChance.GetValueAtLevel(0.0f), GetBaseSpawnValue(SpawnChance), Destroyed);
+#endif
+}
+
+void AFortAthenaMapInfo::RollLateWeaponUpgradeMachine(ABuildingItemCollectorActor* Machine)
+{
+#if WITH_SERVER_CODE
+    const AFortAthenaMapInfo* const MapInfo = Machine ? UpgradeMapInfo.Get() : nullptr;
+    if (!MapInfo || MapInfo->GetWorld() != Machine->GetWorld() || Machine->Role != ROLE_Authority || Machine->bDestroyed)
+    {
+        return;
+    }
+    UClass* UpgradeMachine = static_cast<UClass*>(MapInfo->WeaponUpgradeMachineClass);
+    if (UpgradeMachine && Machine->IsA(UpgradeMachine) && !ShouldSpawnWeaponUpgradeMachine(MapInfo))
+    {
+        Machine->K2_DestroyActor();
+        UE_LOG(LogFort, Log, TEXT("Battle Royale: weapon upgrade bench %s began play after the others were rolled and doesn't spawn: destroyed"), *Machine->GetName());
+    }
 #endif
 }

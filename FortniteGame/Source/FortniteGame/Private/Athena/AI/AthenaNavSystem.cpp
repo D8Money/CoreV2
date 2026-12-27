@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Athena/AI/AthenaNavSystem.h"
+#include "Athena/LivingWorld/FortAthenaLivingWorldManager.h"
 #include "AI/Navigation/NavCollision.h"
 #include "AI/Navigation/NavMeshBoundsVolume.h"
 #include "AI/Navigation/NavigationData.h"
@@ -7,10 +8,14 @@
 #include "AI/Navigation/RecastNavMesh.h"
 #include "Components/SceneComponent.h"
 #include "Engine/Engine.h"
+#include "Algo/Sort.h"
+#include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
 #include "Finder.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/WorldSettings.h"
 #include "GameFramework/Volume.h"
+#include "Hooks.h"
 #include "Log.h"
 #include "Natives.h"
 #include "Packed.h"
@@ -21,6 +26,7 @@
 #include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtr.h"
+#include "Algo/StableSort.h"
 #include "Containers/Array.h"
 #include "Containers/Map.h"
 #include "Containers/Queue.h"
@@ -33,10 +39,12 @@
 #include "Math/UnrealMathUtility.h"
 #include "Misc/Char.h"
 #include "Misc/Crc.h"
+#include "Misc/Paths.h"
 #include "Templates/Atomic.h"
 #include "Templates/Function.h"
 #include "Templates/SharedPointer.h"
 #include "Templates/UnrealTemplate.h"
+#include "TimerManager.h"
 
 // The cache's file goes through the CRT (_wfsopen, fread, _chsize_s) on the worker: the engine's IFileManager isn't
 // declared in Core.
@@ -49,22 +57,31 @@ DEFINE_LOG_CATEGORY_STATIC(LogAthenaNavMesh, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogAthenaNavMesh)
 
 // 8.30's invoker tiles: the bot's surroundings (Core's radii ðŸŸ¡; 21.40 keeps a 5000 uu removal radius on its boxes).
+// Once a second (ActiveTilesUpdateInterval) UpdateActiveTiles looks for each tile in range of each bot in lists of the tiles
+// it has (13.00 0x4EB94A0; both radii half a tile's diagonal wider than given), so the hitch grows with the square of the
+// tiles in the removal radius: a 3.7 match had one frame of 70 to 99 ms every second with 50 to 90 bots landed at 6000.
 static constexpr float InvokerGenerationRadius = 4000.0f;
-static constexpr float InvokerRemovalRadius = 6000.0f;
+static constexpr float InvokerRemovalRadius = 5000.0f;
 // ENavDataGatheringModeConfig::Lazy and ERuntimeGenerationType::Dynamic.
 static constexpr uint8_t GatheringLazy = 2;
 static constexpr uint8_t RuntimeDynamic = 2;
 // Tile jobs at once (Core's ðŸŸ¡): each one's geometry is gathered on the game thread when it starts (see
 // InitializeForBots), so this bounds that work per frame; the tiles still build on the worker threads.
 static constexpr int32_t MaxTileGenerationJobs = 8;
+// The same for the navigation data Core has the engine spawn for Epic's bots (13.00's shape), where about 130 bots, henchmen
+// included, need their tiles in the minute of the landings. Measured on 13.00: 8 jobs leave thousands of tiles waiting; 32
+// build the whole island in 207 s at 33-35 ms a frame, 64 in 110 s but at 37-43 ms for the first minute. And with invokers
+// ARecastNavMesh::UpdateActiveTiles (13.00 0x4EB94A0) compares every active tile with every
+// other, so the radius sets the hitch: about 300 ms with 4000 / 6000's 10,700 active tiles.
+static constexpr float PlayerBotInvokerGenerationRadius = 2500.0f;
+static constexpr float PlayerBotInvokerRemovalRadius = 3500.0f;
+static constexpr int32_t PlayerBotMaxTileGenerationJobs = 32;
 
 static bool bInitialized = false;
 static bool bReady = false;
 static bool bTried = false;
 // The bots path on a navmesh the match's levels brought built (6.20's Deimos playlists), not on Core's own.
 static bool bLevelNavData = false;
-// The bots build on the agent's registered navmesh, which its level brought (10.10 to 10.40), not on Core's own.
-static bool bAdoptedNavData = false;
 static FWeakObjectPtr NavDataPtr;
 // The navmesh whose default query extent was last logged (once per navmesh).
 static FWeakObjectPtr QueryExtentLoggedFor;
@@ -259,10 +276,11 @@ static UNavigationSystem* CreateNavigationSystem(UWorld* World)
 //           size, cell size and height, Detour's origin and tile width and height, CRC32 of all of it
 //   records: "TILE", tile x, y, layer count, then per layer: layer, size, CRC32, the dtMeshTile data
 // 2 when the server's static meshes have their navigation collision (UNavCollision::CreateOnServer, 8.30+): their
-// tiles hold the buildings, so a cache of tiles built on the landscape alone isn't read.
+// tiles hold the buildings, so a cache of tiles built on the landscape alone isn't read. 3 when that collision has its
+// geometry (mirrored pieces the right way up).
 static uint32_t TileCacheFormatVersion()
 {
-    return UNavCollision::IsCreatedOnServer() ? 2 : 1;
+    return UNavCollision::IsGatheredOnServer() ? 3 : UNavCollision::IsCreatedOnServer() ? 2 : 1;
 }
 static constexpr uint32_t TileCacheMagic = 'V' << 24 | 'A' << 16 | 'N' << 8 | 'C';
 static constexpr uint32_t TileRecordMagic = 'E' << 24 | 'L' << 16 | 'I' << 8 | 'T';
@@ -299,7 +317,6 @@ namespace
         constexpr ptrdiff_t TileHeader = 8;
         constexpr ptrdiff_t TileData = 88;
         constexpr ptrdiff_t TileDataSize = 96;
-        constexpr ptrdiff_t TileNext = 104;
         constexpr ptrdiff_t HeaderX = 8;
         constexpr ptrdiff_t HeaderY = 12;
         constexpr ptrdiff_t HeaderLayer = 16;
@@ -390,23 +407,10 @@ static int32_t FindLastSlash(const FString& Path)
     return -1;
 }
 
-// Core.dll's folder: Core's own, kept between matches and launches.
-static FString CoreDirectory()
-{
-    HMODULE Module = nullptr;
-    wchar_t Path[MAX_PATH] = {};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&CoreDirectory), &Module)
-        || !GetModuleFileNameW(Module, Path, MAX_PATH))
-    {
-        return FString();
-    }
-    const FString FullPath = Path;
-    return FullPath.Left(FindLastSlash(FullPath) + 1);
-}
-
+// In Core.dll's folder: Core's own, kept between matches and launches.
 static FString TileCachePath(const FTileCacheKey& Key)
 {
-    const FString Directory = CoreDirectory();
+    const FString Directory = FPlatformProcess::GetModulesDirectory();
     if (Directory.IsEmpty())
     {
         return FString();
@@ -763,7 +767,7 @@ static void ForEachTileAt(const uint8_t* NavMesh, int32_t X, int32_t Y, Function
         return;
     }
     const uint32_t Hash = (0x8DA6B343u * static_cast<uint32_t>(X) + 0xD8163841u * static_cast<uint32_t>(Y)) & Mask;
-    for (const uint8_t* Tile = Lookup[Hash]; Tile; Tile = *reinterpret_cast<const uint8_t* const*>(Tile + Detour::TileNext))
+    for (const uint8_t* Tile = Lookup[Hash]; Tile; Tile = *reinterpret_cast<const uint8_t* const*>(Tile + Natives::dtMeshTile_next))
     {
         const uint8_t* Header = *reinterpret_cast<const uint8_t* const*>(Tile + Detour::TileHeader);
         if (Header && *reinterpret_cast<const int32_t*>(Header + Detour::HeaderX) == X && *reinterpret_cast<const int32_t*>(Header + Detour::HeaderY) == Y)
@@ -781,7 +785,7 @@ static int32_t CountBuiltTiles(const uint8_t* NavMesh)
     int32_t Count = 0;
     for (int32_t Hash = 0; Lookup && Mask >= 0 && Hash <= Mask; ++Hash)
     {
-        for (const uint8_t* Tile = Lookup[Hash]; Tile; Tile = *reinterpret_cast<const uint8_t* const*>(Tile + Detour::TileNext))
+        for (const uint8_t* Tile = Lookup[Hash]; Tile; Tile = *reinterpret_cast<const uint8_t* const*>(Tile + Natives::dtMeshTile_next))
         {
             Count += *reinterpret_cast<const uint8_t* const*>(Tile + Detour::TileHeader) ? 1 : 0;
         }
@@ -791,18 +795,18 @@ static int32_t CountBuiltTiles(const uint8_t* NavMesh)
 
 // A registered recast navmesh of Agent's that came built over the island with its level (its tiles are there before
 // any generation ran), and how many tiles it has; null when the world has none. OutAgentNavData is the agent's
-// registered recast navmesh that isn't built over the island (10.10 to 10.40's Athena_Nav_Mall AthenaNavMesh-Deimos:
-// 2.3 MB of tiles in 10.40's server-assets pak, against 81.6 MB for 6.20's island-wide Deimos_Gameplay).
+// registered recast navmesh that isn't built over the island (10.10 to 10.40's Athena_Nav_Mall AthenaNavMesh-Deimos,
+// the Retail Row Fiends': 2.3 MB in 10.40's server-assets pak, against 81.6 MB for 6.20's island-wide Deimos_Gameplay),
+// with OutTiles its tiles, or -1 where they can't be counted.
 static ANavigationData* FindBuiltNavData(UNavigationSystem* NavSys, FNavDataConfig& Agent, const FBox& IslandBounds, int32_t& OutTiles, ANavigationData*& OutAgentNavData)
 {
     static UClass* RecastClass = ARecastNavMesh::StaticClass();
     OutTiles = 0;
     OutAgentNavData = nullptr;
-    // The navmesh's Detour mesh (GetRecastMesh) is read through offsets this finds once.
-    if (!Finder::ResolveRecastNavMeshLive())
-    {
-        return nullptr;
-    }
+    // The navmesh's Detour mesh (GetRecastMesh) is read through offsets this finds once. 10.40 (CL-9380822) doesn't
+    // resolve it (its FRecastNavMeshGenerator::AddGeneratedTiles, 0x37250C0, reads no ActiveTiles): the agent's
+    // registered navmesh is still found, its tiles uncounted.
+    const bool bDetourRead = Finder::ResolveRecastNavMeshLive();
     for (ANavigationData* NavData : static_cast<TArray<ANavigationData*>&>(NavSys->NavDataSet))
     {
         if (!NavData || !RecastClass || !reinterpret_cast<UObject*>(NavData)->IsA(RecastClass))
@@ -812,8 +816,8 @@ static ANavigationData* FindBuiltNavData(UNavigationSystem* NavSys, FNavDataConf
         FNavDataConfig& Config = NavData->NavDataConfig;
         const bool bSameAgent = static_cast<FName>(Config.Name) == static_cast<FName>(Agent.Name)
             || (FMath::Abs(Config.AgentRadius - Agent.AgentRadius) < 1.0f && FMath::Abs(Config.AgentHeight - Agent.AgentHeight) < 1.0f);
-        const uint8_t* DetourNavMesh = static_cast<const uint8_t*>(reinterpret_cast<ARecastNavMesh*>(NavData)->GetRecastMesh());
-        const int32_t Tiles = bSameAgent ? CountBuiltTiles(DetourNavMesh) : 0;
+        const uint8_t* DetourNavMesh = bDetourRead ? static_cast<const uint8_t*>(reinterpret_cast<ARecastNavMesh*>(NavData)->GetRecastMesh()) : nullptr;
+        const int32_t Tiles = !bSameAgent ? 0 : bDetourRead ? CountBuiltTiles(DetourNavMesh) : -1;
         // Built over the island: a tenth of the island's tile columns at least (Core's bound; an island-wide
         // navmesh has one or more layers in most of them, a point of interest's a few hundred).
         const float TileSize = ARecastNavMesh::HasTileSettings() ? static_cast<float>(reinterpret_cast<ARecastNavMesh*>(NavData)->TileSizeUU) : 0.0f;
@@ -821,14 +825,16 @@ static ANavigationData* FindBuiltNavData(UNavigationSystem* NavSys, FNavDataConf
         const int32_t MinTiles = TileSize > 1.0f ? FMath::Max(1, static_cast<int32_t>(FMath::CeilToFloat(IslandSize.X / TileSize) * FMath::CeilToFloat(IslandSize.Y / TileSize) / 10.0f)) : 1;
         UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the world has %s for agent %s (radius %.0f, height %.0f)%s"), *NameOf(reinterpret_cast<UObject*>(NavData)),
             *static_cast<FName>(Config.Name).ToString(), static_cast<float>(Config.AgentRadius), static_cast<float>(Config.AgentHeight),
-            !bSameAgent ? L", not the bots'" : DetourNavMesh ? *FString::Printf(L", %lld tiles built (%d cover the island)", static_cast<int64_t>(Tiles), MinTiles) : L", no Detour navmesh yet");
+            !bSameAgent ? L", not the bots'" : !bDetourRead ? L", its tiles not counted" : DetourNavMesh ? *FString::Printf(L", %lld tiles built (%d cover the island)", static_cast<int64_t>(Tiles), MinTiles) : L", no Detour navmesh yet");
         if (Tiles >= MinTiles)
         {
             OutTiles = Tiles;
+            OutAgentNavData = nullptr;
             return NavData;
         }
         if (bSameAgent && !OutAgentNavData)
         {
+            OutTiles = Tiles;
             OutAgentNavData = NavData;
         }
     }
@@ -836,7 +842,7 @@ static ANavigationData* FindBuiltNavData(UNavigationSystem* NavSys, FNavDataConf
 }
 
 // A navmesh's tile jobs, set before its generator is made.
-static void UseTileGenerationSettings(ANavigationData* NavData)
+static void UseTileGenerationSettings(ANavigationData* NavData, int32_t MaxJobs)
 {
     // Each tile's geometry gathered on the game thread as its job is made (FRecastTileGenerator::Setup's GatherGeometry,
     // the engine's default), the build itself still on a worker thread, a few jobs at once. FortNavMesh gathers it on the tile
@@ -853,7 +859,7 @@ static void UseTileGenerationSettings(ANavigationData* NavData)
         const bool bWasAsync = RecastNavMesh->bDoFullyAsyncNavDataGathering;
         const int32_t WasJobs = RecastNavMesh->MaxSimultaneousTileGenerationJobsCount;
         RecastNavMesh->bDoFullyAsyncNavDataGathering = false;
-        RecastNavMesh->MaxSimultaneousTileGenerationJobsCount = FMath::Clamp(WasJobs, 1, MaxTileGenerationJobs);
+        RecastNavMesh->MaxSimultaneousTileGenerationJobsCount = FMath::Clamp(WasJobs, 1, MaxJobs);
         UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s gathers tile geometry on the game thread (was %s), %d tile jobs at once (was %d)"), *NameOf(NavData),
             bWasAsync ? L"on the jobs' threads" : L"on the game thread", static_cast<int32_t>(RecastNavMesh->MaxSimultaneousTileGenerationJobsCount), WasJobs);
     }
@@ -902,20 +908,24 @@ static void OnCachedTileRefused(uint32_t Status)
     }
 }
 
-// Puts every layer of Layers into the navmesh; false when one was refused.
+// Puts every layer of Layers into the navmesh; false when one was refused. Layers may be Base's own record, which
+// OnCachedTileRefused empties, so a refusal is handled after the last layer and Layers isn't used again.
 static bool AddCachedTiles(const FTileLayers& Layers)
 {
-    bool bAdded = true;
+    uint32_t Refused = 0;
     for (const FTileLayer& Layer : Layers)
     {
         const uint32_t Status = AddCachedTile(Layer.Data);
         if (Status & Detour::Failure)
         {
-            OnCachedTileRefused(Status);
-            bAdded = false;
+            Refused |= Status;
         }
     }
-    return bAdded;
+    if (Refused)
+    {
+        OnCachedTileRefused(Refused);
+    }
+    return Refused == 0;
 }
 
 static const FTileLayers* CachedTile(uint64_t Key)
@@ -1070,7 +1080,7 @@ static void InspectTile(uint64_t Key, bool bActive)
 static void KeepCachedTilesActiveAround(const FVector& Location, TSet<uint64_t>& Active, int32_t& Budget)
 {
     const FTileCacheParams& Params = TileCache.Params;
-    const float Reach = FMath::Min(InvokerGenerationRadius + Params.TileWidth, InvokerRemovalRadius - Params.TileWidth);
+    const float Reach = FMath::Min(InvokerGenerationRadius + Params.TileWidth, InvokerRemovalRadius);
     const int32_t Span = FMath::CeilToInt(Reach / Params.TileWidth) + 1;
     TArray<FTileCoord>& ActiveTiles = ActiveTilesOf(TileCache.Generator);
     const float RecastX = -Location.X - Params.Orig[0];
@@ -1521,7 +1531,6 @@ void UAthenaNavSystem::ResetForNewMatch()
     bReady = false;
     bTried = false;
     bLevelNavData = false;
-    bAdoptedNavData = false;
     NavDataPtr = FWeakObjectPtr();
     ResetTileCacheForNewMatch();
 }
@@ -1596,6 +1605,31 @@ bool UAthenaNavSystem::InitializeForBots(UWorld* World, const FBox& BotGoalBound
         return true;
     }
 
+    // 10.10 to 10.40: Athena_Nav_Mall's AthenaNavMesh-Deimos is registered for the agent already (one of the player's
+    // size, radius 34 height 110). It is the game's own, made for the Retail Row rift zone's Fiends inside the level's
+    // bounds volume and octree inclusion bounds (UAthenaNavSystem::OnMatchStateSet, 10.40 0x1037B90, readies its
+    // generator as the match goes InProgress), and a navmesh of Core's for the same agent is refused
+    // (UNavigationSystemV1::RegisterNavData: RegistrationFailed_AgentAlreadySupported). Core's set-up below takes
+    // that navmesh from under the Fiends: for the bounds volume over the island, FRecastNavMeshGenerator::
+    // OnNavigationBoundsChanged (10.40 0x3741040, the generator's slot 5) drops a dynamic navmesh's dtNavMesh when the
+    // bounds need another tile count (SetRecastMesh(nullptr), unless bFixedTilePoolSize) and marks every bound dirty,
+    // the whole island then; a RebuildAll does the same. On a 10.40 server whose log has that set-up 0.2 s before the
+    // encounter's first Fiend, the Fiends fought but never walked (PongooDev/CoreV2#1181). So the navigation stays as
+    // the game set it up, as with a level's island navmesh above: the bots path on that navmesh where it is built and
+    // steer without one elsewhere. Epic's 10.x server bots aren't Core's.
+    if (AgentNavData)
+    {
+        NavDataPtr = FWeakObjectPtr(reinterpret_cast<UObject*>(AgentNavData));
+        bLevelNavData = true;
+        bInitialized = true;
+        bReady = true;
+        TileCache.bDisabled = true;
+        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s is agent %d's registered navmesh, the game's own (%s, runtime generation %d): left as it is, the bots path on it where it is built"),
+            *NameOf(reinterpret_cast<UObject*>(AgentNavData)), AgentIndex, LevelTiles >= 0 ? *FString::Printf(L"%d tiles", LevelTiles) : L"tiles not counted",
+            ANavigationData::HasRuntimeGeneration() ? static_cast<int32_t>(AgentNavData->RuntimeGeneration) : -1);
+        return true;
+    }
+
     // 8.30's UAthenaNavSystemConfig: bUseNavigationInvokers and bLazyOctree. Set before any navmesh makes its generator
     // (FRecastNavMeshGenerator reads the invoker flag when it is made), and no other agent's data is spawned by itself.
     NavSys->bGenerateNavigationOnlyAroundNavigationInvokers = true;
@@ -1620,29 +1654,6 @@ bool UAthenaNavSystem::InitializeForBots(UWorld* World, const FBox& BotGoalBound
         return false;
     }
 
-    // 10.10 to 10.40: Athena_Nav_Mall's AthenaNavMesh-Deimos is registered for the agent already (one of the player's
-    // size, radius 34 height 110), built around the Mall only, so a navmesh of Core's for the same agent would be refused
-    // (UNavigationSystemV1::RegisterNavData: RegistrationFailed_AgentAlreadySupported) and the bots had no navigation.
-    // The bots build on that navmesh instead, around their invokers: made dynamic here, and its generator is made again
-    // with the invoker flag set by the navigation system's RebuildAll (ANavigationData::RebuildAll's
-    // ConditionalConstructGenerator) as the lock is released in Tick. Epic's 10.40 Battle Royale server bots aren't Core's,
-    // so this is Core's best match of 8.30's invoker navigation on the build's own navmesh.
-    if (AgentNavData)
-    {
-        if (ANavigationData::HasRuntimeGeneration())
-        {
-            UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s runtime generation %d -> dynamic"), *NameOf(AgentNavData), static_cast<int32_t>(AgentNavData->RuntimeGeneration));
-            AgentNavData->RuntimeGeneration = RuntimeDynamic;
-        }
-        UseTileGenerationSettings(AgentNavData);
-        NavDataPtr = FWeakObjectPtr(reinterpret_cast<UObject*>(AgentNavData));
-        bAdoptedNavData = true;
-        bInitialized = true;
-        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s is agent %d's registered navmesh, not built over the island: the bots build its tiles around them (%.0f ms)"), *NameOf(AgentNavData),
-            AgentIndex, NowMs() - Started);
-        return true;
-    }
-
     // The navmesh, as AFortNavigationGraph::FindOrSpawn spawns the Zone's graph: the agent's class and config, made
     // dynamic (the runtime tiles need a generator), then registered.
     FActorSpawnParameters SpawnInfo;
@@ -1660,7 +1671,7 @@ bool UAthenaNavSystem::InitializeForBots(UWorld* World, const FBox& BotGoalBound
         UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s runtime generation %d -> dynamic"), *NameOf(NavData), static_cast<int32_t>(NavData->RuntimeGeneration));
         NavData->RuntimeGeneration = RuntimeDynamic;
     }
-    UseTileGenerationSettings(NavData);
+    UseTileGenerationSettings(NavData, MaxTileGenerationJobs);
     NavSys->RequestRegistration(NavData, true);
     NavDataPtr = FWeakObjectPtr(reinterpret_cast<UObject*>(NavData));
     UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s for agent %d over the island, registering (%.0f ms)"), *NameOf(NavData), AgentIndex, NowMs() - Started);
@@ -1711,8 +1722,7 @@ void UAthenaNavSystem::Tick(UWorld* World)
     // left out runs here, the navigation system's own.
     const bool bWasLocked = NavSys->IsNavigationBuildingLocked();
     NavSys->ReleaseInitialBuildingLock();
-    // An adopted navmesh is always rebuilt: that remakes its generator with the invoker flag (see InitializeForBots).
-    const bool bRebuildLeftOut = bAdoptedNavData || (!bWasLocked && ARecastNavMesh::HasNavMeshOriginOffset());
+    const bool bRebuildLeftOut = !bWasLocked && ARecastNavMesh::HasNavMeshOriginOffset();
     if (bRebuildLeftOut)
     {
         NavSys->RebuildAll();
@@ -1905,6 +1915,2043 @@ void UAthenaNavSystem::SpawnMissingInvokerNavigationData(UWorld* World)
 #endif
 }
 
+// 13.00 (CL-13649278) ships no navigation data for the island. 11.00's Apollo_Nav_Gameplay placed AthenaNavMesh-Phoebe (still
+// registered in CL-12905909's matches, runtime generation 2); 13.00's places only the NavMeshBoundsVolume and an
+// AthenaNavSystemConfigOverride (Append) whose UAthenaNavSystemConfig has DefaultAgentName Phoebe, bAutoSpawnMissingNavData off,
+// bSpawnNavDataInNavBoundsLevel and bUseNavDataSetVariants, NavDataSetVariants naming Apollo_Nav_Gameplay_WaterLevel_0..7 by
+// OceanFloodLevel. All eight are in the client paks with nothing but foliage: each flood level's navmesh was most likely in
+// Epic's server cook, and no code that streams a variant was found in the client (Configure, 0x1B163D0, copies NavDataSetVariants
+// to +0x1818). Best guess for the absent data: the engine's own UNavigationSystemV1::SpawnMissingNavigationData for the system's
+// supported agents (Phoebe, the AthenaNavMesh class and the agent's settings from DefaultEngine.ini, RuntimeGeneration Dynamic,
+// spawned in the bounds volume's level). It becomes the system's MainNavData, which is what the bots' evaluators get whatever
+// their pawn's agent (FortAthenaAIBotEvaluator.cpp:290's GetNavDataForProps, 0x4E784F0, falls back to it; null logged a failed
+// condition each time).
+//
+// Epic's server had the island built (330000 x 320000 uu, about 100,000 tiles of 1024); Core has its tiles built in the match
+// (StartIslandTiles). Where those can't be asked for, each of Epic's bots (player bots and henchmen) is a navigation invoker
+// (RegisterPlayerBotNavigationInvoker), and a move further than its tiles fails: UFortAthenaBTTask_BotMoveTo is the engine's
+// MoveTo, which needs a goal on the navmesh. The tile jobs gather on the game thread as UseTileGenerationSettings explains.
+//
+// The client's AAthenaNavMesh has empty bodies where 21.40's PDB has its RebuildAll and UpdateActiveTiles overrides (3 bytes there
+// too: server code), and in the slot UpdateActiveTiles hands removed tiles to (13.00 slots 0xD3, 0xF4, 0xF5, all 0x902840). With
+// them empty the generator never gets its dtNavMesh nor any tile. Epic's bodies aren't known; its parent's (ARecastNavMesh, the
+// ones AFortNavMesh keeps) go back in, only once the navigation data above has to be generated.
+static bool RestoreAthenaNavMeshGeneration()
+{
+    static bool bTried = false;
+    static bool bRestored = false;
+    if (bTried)
+    {
+        return bRestored;
+    }
+    bTried = true;
+    UClass* const AthenaNavMeshClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.AthenaNavMesh");
+    UClass* const RecastClass = ARecastNavMesh::StaticClass();
+    if (!AthenaNavMeshClass || !RecastClass || !AthenaNavMeshClass->IsChildOf(RecastClass))
+    {
+        return false;
+    }
+    void** const AthenaVTable = *reinterpret_cast<void***>(AthenaNavMeshClass->GetDefaultObject());
+    void** const RecastVTable = *reinterpret_cast<void***>(RecastClass->GetDefaultObject());
+    const TPair<const wchar_t*, int32_t> Stripped[] = {
+        { L"AAthenaNavMesh::RebuildAll", Natives::ANavigationData_RebuildAllIndex },
+        { L"AAthenaNavMesh::UpdateActiveTiles", Natives::ARecastNavMesh_UpdateActiveTilesIndex },
+        { L"AAthenaNavMesh::RemoveTiles", Natives::ARecastNavMesh_RemoveTilesIndex },
+    };
+    for (const TPair<const wchar_t*, int32_t>& Function : Stripped)
+    {
+        if (Function.Value < 0 || Finder::IsStubFunction(reinterpret_cast<uintptr_t>(RecastVTable[Function.Value])))
+        {
+            return false;
+        }
+    }
+    bRestored = true;
+    for (const TPair<const wchar_t*, int32_t>& Function : Stripped)
+    {
+        // A build that has Epic's body keeps it.
+        if (Finder::IsStubFunction(reinterpret_cast<uintptr_t>(AthenaVTable[Function.Value])))
+        {
+            bRestored = Hooks::SwapVTable(Function.Key, AthenaVTable, Function.Value, RecastVTable[Function.Value]) && bRestored;
+        }
+    }
+    return bRestored;
+}
+
+static FWeakObjectPtr PlayerBotNavDataPtr;
+// The spawned data RebuildAll has run for once the build lock was open (the generator's origin and active tiles).
+static FWeakObjectPtr PlayerBotNavDataRebuilt;
+// The world whose bot manager asked for navigation data (13.00's shape), for the match's start to report it.
+static FWeakObjectPtr PlayerBotNavDataWorld;
+// Spawned, not registered yet.
+static bool bPlayerBotNavDataQueued = false;
+
+// The spawned data once it is registered. ProcessRegistrationCandidates (13.00 0x4E82FC0) leaves data whose level isn't visible
+// yet in the queue, and the navigation system's Tick registers it later: it is the system's main data then.
+static ANavigationData* PlayerBotNavData(UNavigationSystem* NavSys)
+{
+    if (bPlayerBotNavDataQueued && NavSys && NavSys->GetDefaultNavDataInstance())
+    {
+        bPlayerBotNavDataQueued = false;
+        PlayerBotNavDataPtr = FWeakObjectPtr(reinterpret_cast<UObject*>(NavSys->GetDefaultNavDataInstance()));
+    }
+    ANavigationData* const NavData = static_cast<ANavigationData*>(PlayerBotNavDataPtr.Get());
+    return NavData && NavSys && static_cast<TArray<ANavigationData*>&>(NavSys->NavDataSet).Contains(NavData) ? NavData : nullptr;
+}
+
+// The island's tiles for the spawned navigation data. Epic's server had them built (the server cook's AthenaNavMesh-Phoebe),
+// and its bots need them: BT_Phoebe_Storm, "Move To Next POI", BT_Phoebe_Loot and BT_Phoebe_PatrolAround each give one
+// UFortAthenaBTTask_BotMoveTo a goal hundreds of metres away, and the engine's MoveTo fails for one off the navmesh.
+//
+// Core asks for the tiles a few at a time, the ones around each bot first, then the rest from the island's centre outwards.
+// All at once doesn't work: MarkDirtyTiles (13.00 0x4EAAB20) goes through every waiting tile each time a tile is marked, and
+// leaves them in no order that knows the bots (see SortWaitingIslandTiles). Nor do navigation invokers: their
+// tiles go again behind a bot that walks on, and UpdateActiveTiles compares each with every other.
+namespace
+{
+    // FRecastNavMeshGenerator's (RecastNavMeshGenerator.h), not reflected: a tile that waits for its job. 13.00's
+    // MarkDirtyTiles (0x4EAAB20) steps PendingDirtyTiles by 32 and reads the tile's x and y at +0 and +4.
+    struct FPendingTileElement
+    {
+        int32_t X = 0;
+        int32_t Y = 0;
+        float SeedDistance = 0.0f;
+        bool bRebuildGeometry = false;
+        TArray<FBox> DirtyAreas;
+    };
+    static_assert(sizeof(FPendingTileElement) == 32);
+    // The last build whose code was read for that size (14.20); a later one must show it (Finder::ResolvePendingTileSizeLive).
+    constexpr uint32_t LastPendingTileChangelist = 14354056;
+
+    enum class EIslandTile : uint8_t
+    {
+        Missing,
+        // Asked for before its turn (a bot was near).
+        AskedEarly,
+        // Its turn in Order is over.
+        Asked,
+    };
+
+    struct FIslandTiles
+    {
+        FWeakObjectPtr NavData;
+        FTileCacheParams Params;
+        // The tiles the navigation bounds cover.
+        int32_t MinX = 0;
+        int32_t MinY = 0;
+        int32_t NumX = 0;
+        int32_t NumY = 0;
+        float MinZ = 0.0f;
+        float MaxZ = 0.0f;
+        TArray<EIslandTile> Tiles;
+        // Every tile's index, from the centre outwards, then the ones to build again, and the next to ask for.
+        TArray<int32_t> Order;
+        int32_t Next = 0;
+        // The ones asked for in their turn that still wait for their job.
+        TArray<int32_t> WaitingInTurn;
+        int32_t NumAgain = 0;
+        double Started = 0.0;
+        FTimerHandle Timer;
+    };
+}
+
+static FIslandTiles IslandTiles;
+// Epic's bots (player bots, henchmen) and the far points of the henchmen's patrol paths, whose tiles come first; navigation
+// invokers where the island's tiles can't be asked for.
+static TArray<FWeakObjectPtr> PlayerBotPawns;
+// The living world's creatures (13.00's Loot Sharks), whose tiles come after the bots' and before the rest of the island's.
+static TArray<FWeakObjectPtr> CreaturePawns;
+// A shark wanders in hops of 2500 and circles its goal at 5000 (Default.SpicySake.EQS.Wander.NearSpawnLocation.Water and
+// .CircleGoal.Water .Generator.CircleRadius).
+static constexpr float CreatureNavigationRadius = 5000.0f;
+
+// How often Core asks for more tiles, and how many may wait: what the jobs get through in that time, so that the tiles of a
+// bot that has moved wait no longer than that.
+static constexpr float IslandTilesInterval = 0.1f;
+static constexpr int32_t MaxWaitingIslandTiles = 4 * PlayerBotMaxTileGenerationJobs;
+// The engine's own dirty areas (levels streaming in, buildings) wait in the same queue, and one actor with large bounds queues the
+// whole island before the bots' next tiles: with more than this waiting, Core takes them back into its order.
+static constexpr int32_t MaxPendingTiles = 8 * MaxWaitingIslandTiles;
+
+// The engine's own sort of the waiting tiles (FRecastNavMeshGenerator::SortPendingBuildTiles, 13.00 0x4EB83E0: by their distance
+// to the nearest player) is off here: it needs the generator's +0x28C bit 4 (tested at 13.00 0x4EB83E9, 13.20 0x4F88919, 13.30
+// 0x4FFEE79), which Athena's generator clears as it is made unless the navigation system's bPrioritizeNavigationAroundSpawners
+// (21.40's name; nothing found that sets it) is on. They stay as MarkDirtyTiles leaves them, and
+// ProcessTileTasksAsync takes the last one first (the same on 12.00, 12.61, 13.00 and 13.20). Core asks for more of the island in
+// every pass, so a bot's tiles far from there waited behind it for minutes: six of The Fortilla's henchmen never walked. So the
+// tiles Core asked for in their turn come after all others (the bots', the creatures', and those the engine marked: a wall built),
+// which keep the order the engine left them in.
+static void SortWaitingIslandTiles(FIslandTiles& Island, TArray<FPendingTileElement>& PendingDirtyTiles)
+{
+    const auto IndexOf = [&Island](const FPendingTileElement& Tile)
+    {
+        const int32_t X = Tile.X - Island.MinX;
+        const int32_t Y = Tile.Y - Island.MinY;
+        return X >= 0 && Y >= 0 && X < Island.NumX && Y < Island.NumY ? Y * Island.NumX + X : -1;
+    };
+    // One that no longer waits has its job: marked again, it is the engine's.
+    Island.WaitingInTurn.RemoveAll([&PendingDirtyTiles, &IndexOf](int32_t Index)
+    {
+        return !PendingDirtyTiles.ContainsByPredicate([&IndexOf, Index](const FPendingTileElement& Tile) { return IndexOf(Tile) == Index; });
+    });
+    // WaitingInTurn is in Core's order, from the island's centre outwards.
+    Algo::StableSort(PendingDirtyTiles, [&Island, &IndexOf](const FPendingTileElement& A, const FPendingTileElement& B)
+    {
+        return Island.WaitingInTurn.Find(IndexOf(A)) > Island.WaitingInTurn.Find(IndexOf(B));
+    });
+}
+
+// Whether the build's waiting tiles are FPendingTileElement. Where they aren't, Core leaves them to the engine.
+static bool ArePendingTilesKnown()
+{
+    static const bool bKnown = []
+    {
+        const bool bRead = Finder::ResolvePendingTileSizeLive();
+        const bool bSame = bRead ? Natives::FRecastNavMeshGenerator_PendingTileSize == sizeof(FPendingTileElement) : Packed::Changelist() <= LastPendingTileChangelist;
+        if (!bSame)
+        {
+            UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: the generator's waiting tiles aren't as Core knows them (%d bytes, -1: not read): they are neither sorted nor emptied"), Natives::FRecastNavMeshGenerator_PendingTileSize);
+        }
+        return bSame;
+    }();
+    return bKnown;
+}
+
+// ---- The island's saved tiles (Core's) ----
+//
+// Epic's server loaded the island's navmesh from its cook; the client's paks don't have it. Core keeps the tiles a match built,
+// in NavCache\ of the server's saved folder, and gives them to the next match: dtNavMesh::addTile takes a dtMeshTile's data as it
+// is. Not beside Core.dll: the launcher gives each release its own folder, so the first match of every release built the whole
+// island again (two to three minutes). So a file outlives the Core that made it: see IslandFileVersion.
+//
+// The world isn't the same in every match (flood level, plots, playlist, what players broke or built before the save), so each
+// tile is kept with a digest of what it was built from: every element of the navigation octree that FRecastTileGenerator::
+// GatherGeometry (13.00 0x4EA1440) would find for it. A tile whose digest differs in this match is built as without the file. The
+// digests are taken again once the island is whole: a tile that changed while the file's were put in is then built again.
+// After that nothing is special about them: the engine's own dirty areas rebuild them when something is built or destroyed.
+//
+// The file is written whole to a name of this process, then renamed over the old one, unless that one is of a more complete world
+// (another server's may have come in between). A world with levels missing isn't saved.
+// Little-endian: FIslandFileHeader, the tiles' data (each layer at a multiple of 16), then the FIslandFileTile table.
+namespace
+{
+    // One layer of a tile. A tile with no navmesh has one entry with no data.
+    struct FIslandFileTile
+    {
+        int32_t Index;
+        int32_t Size;
+        uint64_t Digest;
+        int64_t Offset;
+        uint32_t Crc;
+        int32_t Layer;
+    };
+    static_assert(sizeof(FIslandFileTile) == 32);
+
+    struct FIslandFileHeader
+    {
+        uint32_t Magic;
+        uint32_t Version;
+        uint32_t Changelist;
+        wchar_t Map[64];
+        // ARecastNavMesh's settings a tile depends on, then the generator's BBoxGrowth.
+        float Settings[13];
+        FTileCacheParams Params;
+        int32_t Grid[4];
+        float MinZ;
+        float MaxZ;
+        int32_t NumTiles;
+        // How complete the world and the island were: the levels in the world, and the tiles the file has an answer for.
+        int32_t NumLevels;
+        int32_t NumSettled;
+        int64_t TableOffset;
+        uint32_t TableCrc;
+        // Of everything before it.
+        uint32_t Crc;
+    };
+    constexpr uint32_t IslandFileMagic = 'L' << 24 | 'S' << 16 | 'I' << 8 | 'C';
+    // Raise it when Core changes what a tile is built from (UNavCollision, the digest): the next release reads this one's file.
+    constexpr uint32_t IslandFileVersion = 3;
+    constexpr int64_t MaxIslandFileSize = 1024ll * 1024 * 1024;
+
+    // The file as the worker read it. The navmesh points into Bytes (Core keeps the data: addTile's flags are 0), so it has to
+    // outlive the navmesh.
+    struct FIslandFile
+    {
+        TAtomic<bool> bDone = false;
+        FString Problem;
+        // There is a file and it can't be used: any whole one replaces it.
+        bool bUnusable = false;
+        TArray<uint8_t> Bytes;
+        TArray<FIslandFileTile> Tiles;
+        double Ms = 0.0;
+    };
+    using FIslandFilePtr = TSharedPtr<FIslandFile, ESPMode::ThreadSafe>;
+
+    // An element of the navigation octree: its bounds and its FNavigationRelevantData's SourceObject.
+    struct FIslandSource
+    {
+        FVector Min;
+        FVector Max;
+        FWeakObjectPtr Object;
+    };
+
+    // What of a source's class the digest reads, found once per class.
+    struct FIslandSourceClass
+    {
+        uint64_t Name = 0;
+        int32_t RootComponent = -1;
+        int32_t MeshComponent = -1;
+        int32_t Mesh = -1;
+        int32_t Instances = -1;
+        int32_t HeightfieldGuid = -1;
+        int32_t AreaClass = -1;
+        bool bSceneComponent = false;
+    };
+
+    // Every tile's digest, taken over several frames from one frame's copy of the octree.
+    struct FIslandDigests
+    {
+        TArray<FIslandSource> Sources;
+        int32_t Next = 0;
+        // The sum of the hashes of the elements over a tile; until the last step, its two-dimensional differences.
+        TArray<uint64_t> Tiles;
+        TMap<const void*, uint64_t> Names;
+        TMap<const void*, FIslandSourceClass> Classes;
+        double Ms = 0.0;
+        double WorstMs = 0.0;
+        bool bDone = false;
+    };
+
+    // The parts of the file a save hands to the worker.
+    struct FIslandSave
+    {
+        bool bReplacesUnusable = false;
+        FString Path;
+        FString TempPath;
+        FIslandFileHeader Header;
+        TArray<FIslandFileTile> Tiles;
+        HANDLE File = INVALID_HANDLE_VALUE;
+        int64_t Offset = 0;
+        // Set by the worker; the game thread then stops copying tiles for it.
+        TAtomic<bool> bFailed = false;
+        DWORD Error = 0;
+
+        // Still open only when the world went before every tile was copied (CloseIslandSave never ran). Left open, the file
+        // couldn't be made again by this process's next match, nor deleted. The worker's jobs hold the save, so none is left.
+        ~FIslandSave()
+        {
+            if (File != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(File);
+                DeleteFileW(*TempPath);
+            }
+        }
+    };
+    using FIslandSavePtr = TSharedPtr<FIslandSave, ESPMode::ThreadSafe>;
+
+    enum class EIslandFileStep : uint8_t
+    {
+        // No file, or done with it.
+        Off,
+        // The fill waits in these four: for the file, for the levels to stop streaming in, for the digests, for the tiles.
+        Reading,
+        Settling,
+        Comparing,
+        Loading,
+        // The island is being built.
+        Filling,
+        // The digests of what was built, then its tiles handed to the worker.
+        Checking,
+        Saving,
+    };
+
+    struct FIslandFileState
+    {
+        EIslandFileStep Step = EIslandFileStep::Off;
+        FString Path;
+        FIslandFileHeader Header;
+        FIslandFilePtr File;
+        // The first of a tile's entries in File, -1 without one.
+        TArray<int32_t> FirstEntry;
+        // Tiles put in from File.
+        TArray<uint8_t> Loaded;
+        FIslandDigests Digests;
+        // What each tile held as the digests were begun.
+        TArray<uint64_t> Contents;
+        TArray<uint8_t> Waiting;
+        FIslandSavePtr Save;
+        int32_t Next = 0;
+        int32_t LastElements = 0;
+        int32_t Checks = 0;
+        double StepStarted = 0.0;
+        double Settled = 0.0;
+        double NextPartialSave = 0.0;
+        bool bPartial = false;
+        int32_t NumLoaded = 0;
+        int32_t NumEmpty = 0;
+        int32_t NumDiffer = 0;
+        int32_t NumNew = 0;
+        int32_t NumRefused = 0;
+        double AddMs = 0.0;
+        // The frame's mean time, for the tile jobs.
+        double LastTick = 0.0;
+        double FrameMs = 0.0;
+        int32_t Frames = 0;
+        // The engine's own MaxTileGeneratorTasks, put back once the island is whole.
+        int32_t Jobs = 0;
+        // How far AdjustIslandTileJobs goes down: Jobs, or LoadedIslandTileJobs with a file that has nearly all of the island.
+        int32_t LowestJobs = 0;
+        int32_t NumInFile = 0;
+        // The most streamed levels the world has had since the build lock opened.
+        int32_t MostLevels = 0;
+        FTimerHandle Timer;
+    };
+}
+
+static FIslandFileState IslandFile;
+// The navigation data IslandFile is for.
+static FWeakObjectPtr IslandFileNavData;
+// Files whose navmesh may still be there: freed at a later match's start, once their navigation data is gone.
+static TArray<TPair<FWeakObjectPtr, FIslandFilePtr>> RetiredIslandFiles;
+
+// Core's: how many island files stay on the disk, this one with the newest others.
+static constexpr int32_t IslandFilesKept = 4;
+// Core's: the game thread's time for the file's work in a frame, how long the octree has to stay as it is before the digests are
+// taken and how long that is waited for, how often an island that takes long is saved unfinished, and how many tiles have to
+// differ from the file's before it is written again (about 500 did between two matches: chests and pieces placed at random).
+static constexpr double IslandFileFrameMs = 5.0;
+static constexpr double IslandSettleMs = 1500.0;
+static constexpr double IslandSettleLimitMs = 20000.0;
+static constexpr double IslandPartialSaveMs = 120000.0;
+static constexpr int32_t MinChangedIslandTiles = 2048;
+static constexpr int32_t IslandSaveChunk = 4 * 1024 * 1024;
+
+static uint64_t MixHash(uint64_t Hash, uint64_t Value)
+{
+    Hash = (Hash ^ Value) * 0x9E3779B97F4A7C15ull;
+    return Hash ^ (Hash >> 32);
+}
+
+static uint64_t HashBytes(uint64_t Hash, const void* Data, int64_t Size)
+{
+    const uint8_t* Bytes = static_cast<const uint8_t*>(Data);
+    for (; Size >= 8; Size -= 8, Bytes += 8)
+    {
+        uint64_t Value;
+        FMemory::Memcpy(&Value, Bytes, 8);
+        Hash = MixHash(Hash, Value);
+    }
+    uint64_t Last = 0;
+    FMemory::Memcpy(&Last, Bytes, static_cast<size_t>(Size));
+    return MixHash(Hash, Last ^ static_cast<uint64_t>(Size) << 56);
+}
+
+// UNavigationSystemV1's NavOctree (a TSharedPtr<FNavigationOctree>, not reflected; 13.00 +0x2B8), as FRecastTileGenerator::
+// GatherGeometry and TOctree2's walk (13.00 0x4E8FFD0) read it: the TOctree2 at +16, its TreeNodes at +48 (first child, number of
+// elements below), TreeElements at +80 (a TArray with 16 inline elements of 56 bytes each: bounds, then the data at +32), and
+// SourceObject at +192 of the data. Nothing here is taken on trust: the offset is the one pointer whose two arrays are as long as each other and
+// whose nodes' elements add up to what the root counts.
+namespace
+{
+    constexpr int32_t OctreeElementSize = 56;
+    constexpr int32_t OctreeInlineElements = 16;
+    constexpr int32_t OctreeNodeElementsSize = OctreeElementSize * OctreeInlineElements + 16;
+    constexpr ptrdiff_t RelevantDataSourceObject = 192;
+
+    struct FNavOctreeView
+    {
+        const uint8_t* NodeElements = nullptr;
+        int32_t NumNodes = 0;
+        int32_t NumElements = 0;
+    };
+}
+
+static bool ReadNavOctree(const uint8_t* Octree, FNavOctreeView& View)
+{
+    const uint8_t* const Tree = Octree + 16;
+    if (!Octree || !Finder::IsReadable(Tree, 96))
+    {
+        return false;
+    }
+    const uint8_t* const Nodes = *reinterpret_cast<const uint8_t* const*>(Tree + 48);
+    View.NumNodes = *reinterpret_cast<const int32_t*>(Tree + 56);
+    View.NodeElements = *reinterpret_cast<const uint8_t* const*>(Tree + 80);
+    if (View.NumNodes < 9 || View.NumNodes > 4000000 || *reinterpret_cast<const int32_t*>(Tree + 88) != View.NumNodes || !Finder::IsReadable(Nodes, 8)
+        || !Finder::IsReadable(View.NodeElements, OctreeNodeElementsSize))
+    {
+        return false;
+    }
+    View.NumElements = *reinterpret_cast<const int32_t*>(Nodes + 4);
+    return View.NumElements > 0 && View.NumElements < 10000000;
+}
+
+template <typename FunctionType>
+static bool ForEachNavOctreeElement(const FNavOctreeView& View, FunctionType&& Visit)
+{
+    int32_t Count = 0;
+    for (int32_t Node = 0; Node < View.NumNodes; ++Node)
+    {
+        const uint8_t* const Elements = View.NodeElements + static_cast<int64_t>(Node) * OctreeNodeElementsSize;
+        const uint8_t* const Secondary = *reinterpret_cast<const uint8_t* const*>(Elements + OctreeElementSize * OctreeInlineElements);
+        const int32_t Num = *reinterpret_cast<const int32_t*>(Elements + OctreeElementSize * OctreeInlineElements + 8);
+        const int32_t Max = *reinterpret_cast<const int32_t*>(Elements + OctreeElementSize * OctreeInlineElements + 12);
+        if (Num < 0 || Max < Num || Max < OctreeInlineElements || Count + Num > View.NumElements)
+        {
+            return false;
+        }
+        Count += Num;
+        for (int32_t Index = 0; Index < Num; ++Index)
+        {
+            Visit((Secondary ? Secondary : Elements) + Index * OctreeElementSize);
+        }
+    }
+    return Count == View.NumElements;
+}
+
+static bool FindNavOctree(UNavigationSystem* NavSys, FNavOctreeView& View)
+{
+    static ptrdiff_t Offset = -1;
+    const uint8_t* const Base = reinterpret_cast<const uint8_t*>(NavSys);
+    if (Offset > 0)
+    {
+        return ReadNavOctree(*reinterpret_cast<const uint8_t* const*>(Base + Offset), View);
+    }
+    const ptrdiff_t Size = reinterpret_cast<UObject*>(NavSys)->GetClass()->GetPropertiesSize();
+    for (ptrdiff_t Candidate = 0x28; Candidate + 8 <= Size; Candidate += 8)
+    {
+        const uint8_t* const Octree = *reinterpret_cast<const uint8_t* const*>(Base + Candidate);
+        if (!Octree || reinterpret_cast<uintptr_t>(Octree) % 8 != 0 || !ReadNavOctree(Octree, View))
+        {
+            continue;
+        }
+        // The elements' data has its source object: nearly all alive in a loaded world.
+        int32_t Sampled = 0;
+        int32_t Alive = 0;
+        const bool bWhole = ForEachNavOctreeElement(View, [&Sampled, &Alive](const uint8_t* Element)
+        {
+            if (Sampled < 1000)
+            {
+                ++Sampled;
+                const uint8_t* const Data = *reinterpret_cast<const uint8_t* const*>(Element + 32);
+                Alive += Data && Finder::IsReadable(Data + RelevantDataSourceObject, sizeof(FWeakObjectPtr)) && reinterpret_cast<const FWeakObjectPtr*>(Data + RelevantDataSourceObject)->Get() ? 1 : 0;
+            }
+        });
+        if (bWhole && Alive * 10 >= Sampled * 9)
+        {
+            Offset = Candidate;
+            UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the navigation octree is at +0x%X: %d elements in %d nodes"), static_cast<int32_t>(Offset), View.NumElements, View.NumNodes);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int32_t PropertyOffset(UClass* Class, const wchar_t* Name, int32_t Size)
+{
+    const FName PropertyName(Name, FNAME_Find);
+    const UProperty* const Property = PropertyName.IsNone() ? nullptr : Class->FindPropertyByName(PropertyName);
+    return Property && Property->ElementSize == Size ? Property->GetOffset_ForInternal() : -1;
+}
+
+template <typename ValueType>
+static const ValueType* ValueAt(const UObject* Object, int32_t Offset)
+{
+    return Object && Offset >= 0 ? reinterpret_cast<const ValueType*>(reinterpret_cast<const uint8_t*>(Object) + Offset) : nullptr;
+}
+
+// An asset or class by its path: names' and pointers' numbers differ from run to run.
+static uint64_t HashObjectPath(FIslandDigests& Digests, const UObject* Object)
+{
+    if (!Object)
+    {
+        return 0;
+    }
+    if (const uint64_t* Known = Digests.Names.Find(Object))
+    {
+        return *Known;
+    }
+    const FString Path = Object->GetPathName();
+    return Digests.Names.Add(Object, HashBytes(1, *Path, Path.Len() * sizeof(wchar_t)));
+}
+
+static const FIslandSourceClass& SourceClassOf(FIslandDigests& Digests, const UObject* Object)
+{
+    UClass* const Class = Object->GetClass();
+    if (const FIslandSourceClass* Known = Digests.Classes.Find(Class))
+    {
+        return *Known;
+    }
+    FIslandSourceClass Info;
+    Info.Name = HashObjectPath(Digests, reinterpret_cast<const UObject*>(Class));
+    Info.bSceneComponent = Class->IsChildOf(USceneComponent::StaticClass());
+    Info.RootComponent = PropertyOffset(Class, L"RootComponent", sizeof(void*));
+    // ABuildingSMActor's, whose mesh its texture data and damage can change.
+    Info.MeshComponent = PropertyOffset(Class, L"StaticMeshComponent", sizeof(void*));
+    Info.Mesh = PropertyOffset(Class, L"StaticMesh", sizeof(void*));
+    Info.Instances = PropertyOffset(Class, L"PerInstanceSMData", sizeof(TArray<uint8_t>));
+    // ULandscapeHeightfieldCollisionComponent's: its heights.
+    Info.HeightfieldGuid = PropertyOffset(Class, L"HeightfieldGuid", 16);
+    Info.AreaClass = PropertyOffset(Class, L"AreaClass", sizeof(void*));
+    return Digests.Classes.Add(Class, Info);
+}
+
+// A component's mesh, instances, heights and how it is turned and scaled (where it is, its bounds say).
+static uint64_t HashComponent(FIslandDigests& Digests, uint64_t Hash, const UObject* Component)
+{
+    const FIslandSourceClass& Info = SourceClassOf(Digests, Component);
+    Hash = MixHash(Hash, Info.Name);
+    if (UObject* const* const Mesh = ValueAt<UObject*>(Component, Info.Mesh))
+    {
+        Hash = MixHash(Hash, HashObjectPath(Digests, *Mesh));
+    }
+    if (const TArray<uint8_t>* const Instances = ValueAt<TArray<uint8_t>>(Component, Info.Instances))
+    {
+        // FInstancedStaticMeshInstanceData: a matrix. A felled tree or harvested bush takes its instance out.
+        Hash = HashBytes(Hash, Instances->GetData(), static_cast<int64_t>(Instances->Num()) * 64);
+    }
+    if (const uint8_t* const Guid = ValueAt<uint8_t>(Component, Info.HeightfieldGuid))
+    {
+        Hash = HashBytes(Hash, Guid, 16);
+    }
+    static const int32_t Attach = PropertyOffset(USceneComponent::StaticClass(), L"AttachParent", sizeof(void*));
+    static const int32_t Rotation = PropertyOffset(USceneComponent::StaticClass(), L"RelativeRotation", sizeof(FVector));
+    static const int32_t Scale = PropertyOffset(USceneComponent::StaticClass(), L"RelativeScale3D", sizeof(FVector));
+    for (int32_t Depth = 0; Component && Info.bSceneComponent && Rotation >= 0 && Scale >= 0 && Depth < 8; ++Depth)
+    {
+        for (const FVector* const Value : { ValueAt<FVector>(Component, Rotation), ValueAt<FVector>(Component, Scale) })
+        {
+            Hash = MixHash(Hash, static_cast<uint32_t>(FMath::RoundToInt(Value->X * 100.0f)) | static_cast<uint64_t>(static_cast<uint32_t>(FMath::RoundToInt(Value->Y * 100.0f))) << 32);
+            Hash = MixHash(Hash, static_cast<uint32_t>(FMath::RoundToInt(Value->Z * 100.0f)));
+        }
+        UObject* const* const Parent = ValueAt<UObject*>(Component, Attach);
+        Component = Parent ? *Parent : nullptr;
+    }
+    return Hash;
+}
+
+static uint64_t HashSource(FIslandDigests& Digests, const FIslandSource& Source)
+{
+    uint64_t Hash = 0x434F5245ull;
+    for (const float Value : { Source.Min.X, Source.Min.Y, Source.Min.Z, Source.Max.X, Source.Max.Y, Source.Max.Z })
+    {
+        Hash = MixHash(Hash, static_cast<uint32_t>(FMath::RoundToInt(Value)));
+    }
+    // Gone since the copy was taken: its tiles are marked dirty by the engine.
+    const UObject* const Object = Source.Object.Get();
+    if (!Object)
+    {
+        return Hash;
+    }
+    const FIslandSourceClass Info = SourceClassOf(Digests, Object);
+    if (UObject* const* const Area = ValueAt<UObject*>(Object, Info.AreaClass))
+    {
+        Hash = MixHash(Hash, HashObjectPath(Digests, *Area));
+    }
+    if (Info.bSceneComponent)
+    {
+        return HashComponent(Digests, Hash, Object);
+    }
+    Hash = MixHash(Hash, Info.Name);
+    for (const int32_t Offset : { Info.MeshComponent, Info.MeshComponent >= 0 ? -1 : Info.RootComponent })
+    {
+        UObject* const* const Component = ValueAt<UObject*>(Object, Offset);
+        Hash = Component && *Component ? HashComponent(Digests, Hash, *Component) : Hash;
+    }
+    return Hash;
+}
+
+static uint8_t* GeneratorOf(ANavigationData* NavData)
+{
+    return *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(NavData) + Natives::ANavigationData_NavDataGenerator);
+}
+
+static uint8_t* DetourNavMeshOf(ANavigationData* NavData)
+{
+    return static_cast<uint8_t*>(reinterpret_cast<ARecastNavMesh*>(NavData)->GetRecastMesh());
+}
+
+// FRecastNavMeshGenerator's BBoxGrowth, which GatherGeometry grows a tile's box by (13.00 +0xA0). NumActiveTiles and
+// MaxTileGeneratorTasks (+0xAC, +0xB0) come right after it.
+static FVector BBoxGrowthOf(ANavigationData* NavData)
+{
+    return *reinterpret_cast<const FVector*>(GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_NumActiveTiles - sizeof(FVector));
+}
+
+static bool BeginDigests(ANavigationData* NavData, FIslandDigests& Digests)
+{
+    const double Started = NowMs();
+    Digests = FIslandDigests();
+    UNavigationSystem* const NavSys = reinterpret_cast<AActor*>(NavData)->GetWorld()->GetNavigationSystem();
+    FNavOctreeView View;
+    if (!NavSys || !FindNavOctree(NavSys, View))
+    {
+        return false;
+    }
+    Digests.Sources.Reserve(View.NumElements);
+    const bool bWhole = ForEachNavOctreeElement(View, [&Digests](const uint8_t* Element)
+    {
+        const FVector& Origin = *reinterpret_cast<const FVector*>(Element);
+        const FVector& Extent = *reinterpret_cast<const FVector*>(Element + sizeof(FVector));
+        const uint8_t* const Data = *reinterpret_cast<const uint8_t* const*>(Element + 32);
+        Digests.Sources.Add(FIslandSource{ Origin - Extent, Origin + Extent, *reinterpret_cast<const FWeakObjectPtr*>(Data + RelevantDataSourceObject) });
+    });
+    Digests.Tiles.AddZeroed((IslandTiles.NumX + 1) * (IslandTiles.NumY + 1));
+    Digests.Ms = Digests.WorstMs = NowMs() - Started;
+    return bWhole;
+}
+
+// A few milliseconds of it; true once Tiles (NumX + 1 wide) has every tile's digest.
+static bool StepDigests(const FVector& Growth, FIslandDigests& Digests)
+{
+    if (Digests.bDone)
+    {
+        return true;
+    }
+    const FIslandTiles& Island = IslandTiles;
+    const int32_t Row = Island.NumX + 1;
+    const double Started = NowMs();
+    const auto Clamped = [](float Value, int32_t Num) { return static_cast<int32_t>(FMath::Clamp(FMath::FloorToFloat(Value), -1.0f, static_cast<float>(Num))); };
+    while (Digests.Next < Digests.Sources.Num())
+    {
+        const FIslandSource& Source = Digests.Sources[Digests.Next++];
+        const int32_t MinX = Clamped((-Source.Max.X - Growth.X - Island.Params.Orig[0]) / Island.Params.TileWidth - static_cast<float>(Island.MinX), Island.NumX);
+        const int32_t MaxX = Clamped((-Source.Min.X + Growth.X - Island.Params.Orig[0]) / Island.Params.TileWidth - static_cast<float>(Island.MinX), Island.NumX);
+        const int32_t MinY = Clamped((-Source.Max.Y - Growth.Y - Island.Params.Orig[2]) / Island.Params.TileHeight - static_cast<float>(Island.MinY), Island.NumY);
+        const int32_t MaxY = Clamped((-Source.Min.Y + Growth.Y - Island.Params.Orig[2]) / Island.Params.TileHeight - static_cast<float>(Island.MinY), Island.NumY);
+        if (MaxX < 0 || MaxY < 0 || MinX >= Island.NumX || MinY >= Island.NumY || Source.Min.Z > Island.MaxZ + Growth.Z || Source.Max.Z < Island.MinZ - Growth.Z)
+        {
+            continue;
+        }
+        const uint64_t Hash = HashSource(Digests, Source);
+        const int32_t X0 = FMath::Max(MinX, 0);
+        const int32_t Y0 = FMath::Max(MinY, 0);
+        const int32_t X1 = FMath::Min(MaxX, Island.NumX - 1) + 1;
+        const int32_t Y1 = FMath::Min(MaxY, Island.NumY - 1) + 1;
+        Digests.Tiles[Y0 * Row + X0] += Hash;
+        Digests.Tiles[Y0 * Row + X1] -= Hash;
+        Digests.Tiles[Y1 * Row + X0] -= Hash;
+        Digests.Tiles[Y1 * Row + X1] += Hash;
+        if (Digests.Next % 16 == 0 && NowMs() - Started > IslandFileFrameMs)
+        {
+            break;
+        }
+    }
+    Digests.bDone = Digests.Next >= Digests.Sources.Num();
+    if (Digests.bDone)
+    {
+        for (int32_t Y = 0; Y <= Island.NumY; ++Y)
+        {
+            for (int32_t X = 0; X <= Island.NumX; ++X)
+            {
+                const int32_t Index = Y * Row + X;
+                Digests.Tiles[Index] += (X ? Digests.Tiles[Index - 1] : 0) + (Y ? Digests.Tiles[Index - Row] : 0) - (X && Y ? Digests.Tiles[Index - Row - 1] : 0);
+            }
+        }
+    }
+    const double Ms = NowMs() - Started;
+    Digests.Ms += Ms;
+    Digests.WorstMs = FMath::Max(Digests.WorstMs, Ms);
+    return Digests.bDone;
+}
+
+static uint64_t DigestOf(const FIslandDigests& Digests, int32_t Index)
+{
+    return Digests.Tiles[Index / IslandTiles.NumX * (IslandTiles.NumX + 1) + Index % IslandTiles.NumX];
+}
+
+// dtMeshTile's end, up to 13.40: data, dataSize, flags, next (13.00's addTile 0x4E2A070: +80, +88, +92, +96); its salt, which
+// removeTile raises, is its first member.
+static uint64_t HashTile(const uint8_t* Tile)
+{
+    return MixHash(MixHash(reinterpret_cast<uintptr_t>(Tile), *reinterpret_cast<const uint32_t*>(Tile)), *reinterpret_cast<const uintptr_t*>(Tile + Natives::dtMeshTile_next - 16));
+}
+
+template <typename FunctionType>
+static void ForEachIslandTileLayer(const uint8_t* NavMesh, int32_t Index, FunctionType&& Visit)
+{
+    const int32_t X = IslandTiles.MinX + Index % IslandTiles.NumX;
+    const int32_t Y = IslandTiles.MinY + Index / IslandTiles.NumX;
+    const uint32_t Mask = static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(NavMesh + Detour::NavMeshTileLutMask));
+    const uint8_t* const* const Lookup = *reinterpret_cast<const uint8_t* const* const*>(NavMesh + Detour::NavMeshPosLookup);
+    const uint32_t Hash = (0x8DA6B343u * static_cast<uint32_t>(X) + 0xD8163841u * static_cast<uint32_t>(Y)) & Mask;
+    for (const uint8_t* Tile = Lookup ? Lookup[Hash] : nullptr; Tile; Tile = *reinterpret_cast<const uint8_t* const*>(Tile + Natives::dtMeshTile_next))
+    {
+        const uint8_t* const Header = *reinterpret_cast<const uint8_t* const*>(Tile + Detour::TileHeader);
+        if (Header && *reinterpret_cast<const int32_t*>(Header + Detour::HeaderX) == X && *reinterpret_cast<const int32_t*>(Header + Detour::HeaderY) == Y)
+        {
+            Visit(Tile, Header);
+        }
+    }
+}
+
+static uint64_t ContentOf(const uint8_t* NavMesh, int32_t Index)
+{
+    uint64_t Content = 0;
+    ForEachIslandTileLayer(NavMesh, Index, [&Content](const uint8_t* Tile, const uint8_t*) { Content += HashTile(Tile); });
+    return Content;
+}
+
+// The tiles that wait for their job or have it.
+static void MarkWaitingTiles(ANavigationData* NavData, TArray<uint8_t>& Waiting)
+{
+    const FIslandTiles& Island = IslandTiles;
+    const auto Mark = [&Island, &Waiting](int32_t TileX, int32_t TileY)
+    {
+        const int32_t X = TileX - Island.MinX;
+        const int32_t Y = TileY - Island.MinY;
+        if (X >= 0 && Y >= 0 && X < Island.NumX && Y < Island.NumY)
+        {
+            Waiting[Y * Island.NumX + X] = 1;
+        }
+    };
+    const uint8_t* const Arrays = GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_ActiveTiles - 0x20;
+    for (const FPendingTileElement& Tile : *reinterpret_cast<const TArray<FPendingTileElement>*>(Arrays))
+    {
+        Mark(Tile.X, Tile.Y);
+    }
+    // FRunningTileElement: 24 bytes, its Coord first (13.00 0x4EAFC80).
+    const uint8_t* const Running = *reinterpret_cast<const uint8_t* const*>(Arrays + 0x10);
+    for (int32_t Index = 0; Index < *reinterpret_cast<const int32_t*>(Arrays + 0x18); ++Index)
+    {
+        Mark(*reinterpret_cast<const int32_t*>(Running + Index * 24), *reinterpret_cast<const int32_t*>(Running + Index * 24 + 4));
+    }
+}
+
+static bool MakeIslandFileHeader(ANavigationData* NavData, FIslandFileHeader& Header)
+{
+    ARecastNavMesh* const RecastNavMesh = reinterpret_cast<ARecastNavMesh*>(NavData);
+    const FIslandTiles& Island = IslandTiles;
+    FMemory::Memzero(&Header, sizeof(Header));
+    Header.Magic = IslandFileMagic;
+    Header.Version = IslandFileVersion;
+    Header.Changelist = Packed::Changelist();
+    const FString Map = NameOf(reinterpret_cast<UObject*>(reinterpret_cast<AActor*>(NavData)->GetWorld()));
+    if (Header.Changelist == 0 || Map.IsEmpty() || Map.Len() >= 64 || !ARecastNavMesh::HasTileSettings())
+    {
+        return false;
+    }
+    FMemory::Memcpy(Header.Map, *Map, Map.Len() * sizeof(wchar_t));
+    int32_t Num = 0;
+    for (const float Value : { static_cast<float>(RecastNavMesh->TileSizeUU), static_cast<float>(RecastNavMesh->CellSize), static_cast<float>(RecastNavMesh->CellHeight), static_cast<float>(RecastNavMesh->AgentRadius),
+             static_cast<float>(RecastNavMesh->AgentHeight) })
+    {
+        Header.Settings[Num++] = Value;
+    }
+    for (const wchar_t* const Name : { L"AgentMaxSlope", L"AgentMaxStepHeight", L"MinRegionArea", L"MergeRegionSize", L"MaxSimplificationError" })
+    {
+        const float* const Value = ValueAt<float>(NavData, PropertyOffset(reinterpret_cast<UObject*>(NavData)->GetClass(), Name, sizeof(float)));
+        Header.Settings[Num++] = Value ? *Value : -1.0f;
+    }
+    const FVector Growth = BBoxGrowthOf(NavData);
+    Header.Settings[Num++] = Growth.X;
+    Header.Settings[Num++] = Growth.Y;
+    Header.Settings[Num++] = Growth.Z;
+    Header.Params = Island.Params;
+    Header.Grid[0] = Island.MinX;
+    Header.Grid[1] = Island.MinY;
+    Header.Grid[2] = Island.NumX;
+    Header.Grid[3] = Island.NumY;
+    Header.MinZ = Island.MinZ;
+    Header.MaxZ = Island.MaxZ;
+    return true;
+}
+
+// The files of other builds, maps and settings: the newest few are kept, each is over 100 MB.
+static void DeleteOldIslandFiles(const FString& Path)
+{
+    const FString Directory = Path.Left(FindLastSlash(Path) + 1);
+    TArray<TPair<uint64_t, FString>> Others;
+    WIN32_FIND_DATAW Found;
+    const HANDLE Search = FindFirstFileW(*(Directory + L"*.island"), &Found);
+    for (bool bMore = Search != INVALID_HANDLE_VALUE; bMore; bMore = FindNextFileW(Search, &Found))
+    {
+        if (!(Directory + Found.cFileName).Equals(Path))
+        {
+            Others.Emplace(static_cast<uint64_t>(Found.ftLastWriteTime.dwHighDateTime) << 32 | Found.ftLastWriteTime.dwLowDateTime, Directory + Found.cFileName);
+        }
+    }
+    if (Search != INVALID_HANDLE_VALUE)
+    {
+        FindClose(Search);
+    }
+    Algo::Sort(Others, [](const TPair<uint64_t, FString>& A, const TPair<uint64_t, FString>& B) { return A.Key > B.Key; });
+    for (int32_t Index = IslandFilesKept - 1; Index < Others.Num(); ++Index)
+    {
+        DeleteFileW(*Others[Index].Value);
+    }
+}
+
+// Whether the file there now is of a more complete world or island than Save (another server may have written it since Core read
+// it). A few tiles are always being built again as a whole island is saved.
+static bool IsIslandFileMoreComplete(const FIslandSave& Save)
+{
+    FIslandFileHeader Old;
+    DWORD Got = 0;
+    const HANDLE File = CreateFileW(*Save.Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    const bool bRead = File != INVALID_HANDLE_VALUE && ReadFile(File, &Old, sizeof(Old), &Got, nullptr) && Got == sizeof(Old);
+    if (File != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(File);
+    }
+    return bRead && FMemory::Memcmp(&Old, &Save.Header, offsetof(FIslandFileHeader, NumTiles)) == 0 && FCrc::MemCrc32(&Old, static_cast<int32_t>(offsetof(FIslandFileHeader, Crc))) == Old.Crc
+        && (Old.NumLevels > Save.Header.NumLevels || Old.NumSettled / 100 * 99 > Save.Header.NumSettled);
+}
+
+// The worker's read. Anything that isn't as Core writes it leaves Problem, and the island is built as without a file.
+static void ReadIslandFile(const FString& Path, const FIslandFileHeader& Expected, FIslandFile& Read)
+{
+    const double Started = NowMs();
+    // Files another server left unfinished.
+    WIN32_FIND_DATAW Found;
+    const HANDLE Search = FindFirstFileW(*(Path + L".*.tmp"), &Found);
+    for (bool bMore = Search != INVALID_HANDLE_VALUE; bMore; bMore = FindNextFileW(Search, &Found))
+    {
+        FILETIME Now;
+        GetSystemTimeAsFileTime(&Now);
+        const auto Hours = [](const FILETIME& Time) { return (static_cast<uint64_t>(Time.dwHighDateTime) << 32 | Time.dwLowDateTime) / 36000000000ull; };
+        if (Hours(Now) > Hours(Found.ftLastWriteTime) + 1)
+        {
+            DeleteFileW(*(Path.Left(FindLastSlash(Path) + 1) + Found.cFileName));
+        }
+    }
+    if (Search != INVALID_HANDLE_VALUE)
+    {
+        FindClose(Search);
+    }
+    DeleteOldIslandFiles(Path);
+    const auto Load = [&]() -> const wchar_t*
+    {
+        const HANDLE File = CreateFileW(*Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (File == INVALID_HANDLE_VALUE)
+        {
+            return L"there is none yet";
+        }
+        LARGE_INTEGER Size{};
+        bool bRead = GetFileSizeEx(File, &Size) && Size.QuadPart >= static_cast<int64_t>(sizeof(FIslandFileHeader)) && Size.QuadPart <= MaxIslandFileSize;
+        if (bRead)
+        {
+            Read.Bytes.AddUninitialized(static_cast<int32_t>(Size.QuadPart));
+        }
+        for (int64_t Offset = 0; bRead && Offset < Size.QuadPart;)
+        {
+            DWORD Got = 0;
+            bRead = ReadFile(File, Read.Bytes.GetData() + Offset, static_cast<DWORD>(FMath::Min<int64_t>(Size.QuadPart - Offset, 16 * 1024 * 1024)), &Got, nullptr) && Got > 0;
+            Offset += Got;
+        }
+        CloseHandle(File);
+        if (!bRead)
+        {
+            return L"it can't be read";
+        }
+        const FIslandFileHeader& Header = *reinterpret_cast<const FIslandFileHeader*>(Read.Bytes.GetData());
+        if (Header.Magic != IslandFileMagic || Header.Version != IslandFileVersion)
+        {
+            return L"it is another version's";
+        }
+        if (FCrc::MemCrc32(&Header, static_cast<int32_t>(offsetof(FIslandFileHeader, Crc))) != Header.Crc)
+        {
+            return L"its header is damaged";
+        }
+        if (FMemory::Memcmp(&Header, &Expected, offsetof(FIslandFileHeader, NumTiles)) != 0)
+        {
+            return L"it is for another build, map or navigation settings";
+        }
+        const int64_t TableSize = static_cast<int64_t>(Header.NumTiles) * sizeof(FIslandFileTile);
+        if (Header.NumTiles <= 0 || Header.TableOffset < static_cast<int64_t>(sizeof(FIslandFileHeader)) || Header.TableOffset + TableSize != Size.QuadPart
+            || FCrc::MemCrc32(Read.Bytes.GetData() + Header.TableOffset, static_cast<int32_t>(TableSize)) != Header.TableCrc)
+        {
+            return L"its table is damaged";
+        }
+        Read.Tiles.AddUninitialized(Header.NumTiles);
+        FMemory::Memcpy(Read.Tiles.GetData(), Read.Bytes.GetData() + Header.TableOffset, static_cast<size_t>(TableSize));
+        const int32_t NumIndices = Header.Grid[2] * Header.Grid[3];
+        int32_t Last = -1;
+        for (const FIslandFileTile& Tile : Read.Tiles)
+        {
+            // A tile's layers follow each other, and each tile is there once: Core writes them in the grid's order.
+            if (Tile.Index < 0 || Tile.Index >= NumIndices || Tile.Index < Last || Tile.Size < 0 || (Tile.Size == 0 && Tile.Index == Last))
+            {
+                return L"its table is damaged";
+            }
+            Last = Tile.Index;
+            if (Tile.Size == 0)
+            {
+                continue;
+            }
+            if (Tile.Size < 100 || static_cast<uint32_t>(Tile.Size) > MaxTileDataSize || Tile.Offset < static_cast<int64_t>(sizeof(FIslandFileHeader)) || Tile.Offset + Tile.Size > Header.TableOffset)
+            {
+                return L"its table is damaged";
+            }
+            const uint8_t* const Data = Read.Bytes.GetData() + Tile.Offset;
+            if (FCrc::MemCrc32(Data, Tile.Size) != Tile.Crc || *reinterpret_cast<const uint32_t*>(Data) != Detour::NavMeshMagic
+                || *reinterpret_cast<const int32_t*>(Data + Detour::HeaderX) != Header.Grid[0] + Tile.Index % Header.Grid[2]
+                || *reinterpret_cast<const int32_t*>(Data + Detour::HeaderY) != Header.Grid[1] + Tile.Index / Header.Grid[2])
+            {
+                return L"a tile in it is damaged";
+            }
+        }
+        return nullptr;
+    };
+    if (const wchar_t* const Problem = Load())
+    {
+        Read.Problem = Problem;
+        Read.bUnusable = Read.Bytes.Num() > 0;
+        Read.Bytes.Empty();
+        Read.Tiles.Empty();
+    }
+    Read.Ms = NowMs() - Started;
+}
+
+// The worker's writes. A folder or disk that can't be written ends in CloseIslandSave's one log line.
+static void FailIslandSave(FIslandSave& Save)
+{
+    Save.Error = GetLastError();
+    Save.bFailed.Store(true);
+}
+
+static void WriteIslandBytes(FIslandSave& Save, const void* Data, int64_t Size)
+{
+    DWORD Written = 0;
+    if (!Save.bFailed.Load() && (!WriteFile(Save.File, Data, static_cast<DWORD>(Size), &Written, nullptr) || Written != static_cast<DWORD>(Size)))
+    {
+        FailIslandSave(Save);
+    }
+}
+
+static void OpenIslandSave(FIslandSave& Save)
+{
+    CreateDirectoryW(*Save.Path.Left(FindLastSlash(Save.Path)), nullptr);
+    Save.File = CreateFileW(*Save.TempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (Save.File == INVALID_HANDLE_VALUE)
+    {
+        FailIslandSave(Save);
+    }
+    WriteIslandBytes(Save, &Save.Header, sizeof(Save.Header));
+}
+
+static void CloseIslandSave(FIslandSave& Save)
+{
+    const double Started = NowMs();
+    const int64_t TableSize = static_cast<int64_t>(Save.Tiles.Num()) * sizeof(FIslandFileTile);
+    FIslandFileHeader& Header = Save.Header;
+    Header.NumTiles = Save.Tiles.Num();
+    Header.TableOffset = Save.Offset;
+    Header.TableCrc = FCrc::MemCrc32(Save.Tiles.GetData(), static_cast<int32_t>(TableSize));
+    Header.Crc = FCrc::MemCrc32(&Header, static_cast<int32_t>(offsetof(FIslandFileHeader, Crc)));
+    WriteIslandBytes(Save, Save.Tiles.GetData(), TableSize);
+    if (!Save.bFailed.Load() && SetFilePointer(Save.File, 0, nullptr, FILE_BEGIN) != 0)
+    {
+        FailIslandSave(Save);
+    }
+    WriteIslandBytes(Save, &Header, sizeof(Header));
+    if (!Save.bFailed.Load() && !FlushFileBuffers(Save.File))
+    {
+        FailIslandSave(Save);
+    }
+    if (Save.File != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(Save.File);
+        Save.File = INVALID_HANDLE_VALUE;
+    }
+    if (!Save.bFailed.Load() && !Save.bReplacesUnusable && IsIslandFileMoreComplete(Save))
+    {
+        DeleteFileW(*Save.TempPath);
+        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's tiles aren't saved: %s has more levels or tiles than this match (%d levels, %d tiles)"), *Save.Path, Header.NumLevels, Header.NumSettled);
+        return;
+    }
+    // Another server may be reading the old one: a few tries.
+    bool bMoved = false;
+    for (int32_t Try = 0; !Save.bFailed.Load() && !bMoved && Try < 10; ++Try)
+    {
+        bMoved = MoveFileExW(*Save.TempPath, *Save.Path, MOVEFILE_REPLACE_EXISTING) != 0;
+        if (!bMoved)
+        {
+            Save.Error = GetLastError();
+            Sleep(500);
+        }
+    }
+    if (!bMoved)
+    {
+        DeleteFileW(*Save.TempPath);
+        UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: the island's tiles weren't saved to %s (%s, error %u)"), *Save.Path, Save.bFailed.Load() ? L"not written" : L"the old file is in use", Save.Error);
+        return;
+    }
+    UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's tiles are saved for the next match: %s, %.1f MB, %d entries (%.0f ms to finish on a worker thread)"), *Save.Path,
+        static_cast<double>(Save.Offset + TableSize) / (1024.0 * 1024.0), Save.Tiles.Num(), NowMs() - Started);
+}
+
+static bool IsIslandFileHoldingTheFill()
+{
+    return IslandFile.Step >= EIslandFileStep::Reading && IslandFile.Step <= EIslandFileStep::Loading;
+}
+
+static void SetIslandFileStep(EIslandFileStep Step)
+{
+    IslandFile.Step = Step;
+    IslandFile.StepStarted = NowMs();
+    IslandFile.Next = 0;
+}
+
+// A tile's data from the file put into the navmesh. False when Detour refuses a layer: the tile is built then.
+static bool AddSavedTile(uint8_t* NavMesh, uint8_t* Generator, int32_t Entry)
+{
+    TArray<FIslandFileTile>& Tiles = IslandFile.File->Tiles;
+    for (int32_t Index = Entry; Index < Tiles.Num() && Tiles[Index].Index == Tiles[Entry].Index && Tiles[Index].Size > 0; ++Index)
+    {
+        uint64_t Ref = 0;
+        if (Natives::dtNavMesh_addTile(NavMesh, IslandFile.File->Bytes.GetData() + Tiles[Index].Offset, Tiles[Index].Size, 0, 0, &Ref) & Detour::Failure)
+        {
+            return false;
+        }
+        ++*reinterpret_cast<int32_t*>(Generator + Natives::FRecastNavMeshGenerator_NumActiveTiles);
+    }
+    return true;
+}
+
+static void AskForIslandTiles();
+
+// The world's streamed levels that are in it, and those that should be and aren't.
+static int32_t CountIslandLevels(UWorld* World, int32_t& OutMissing)
+{
+    static UFunction* const IsLevelVisible = FindObject<UFunction>(nullptr, L"/Script/Engine.LevelStreaming:IsLevelVisible");
+    static UFunction* const IsStreamingStatePending = FindObject<UFunction>(nullptr, L"/Script/Engine.LevelStreaming:IsStreamingStatePending");
+    const auto Ask = [](UFunction* Function, ULevelStreaming* Streaming)
+    {
+        Reflection::FParams Params(Function);
+        Params.Call(reinterpret_cast<UObject*>(Streaming));
+        const uint8_t* const Value = Params.Get<uint8_t>(L"ReturnValue");
+        return Value && *Value != 0;
+    };
+    int32_t Levels = 0;
+    OutMissing = 0;
+    if (!IsLevelVisible || !IsStreamingStatePending)
+    {
+        return 0;
+    }
+    for (ULevelStreaming* const Streaming : static_cast<TArray<ULevelStreaming*>&>(World->StreamingLevels))
+    {
+        if (Streaming)
+        {
+            Levels += Ask(IsLevelVisible, Streaming) ? 1 : 0;
+            OutMissing += Ask(IsStreamingStatePending, Streaming) ? 1 : 0;
+        }
+    }
+    IslandFile.MostLevels = FMath::Max(IslandFile.MostLevels, Levels);
+    return Levels;
+}
+
+// What the tiles are as the digests are begun.
+static bool BeginIslandCheck(ANavigationData* NavData, bool bPartial)
+{
+    FIslandFileState& File = IslandFile;
+    const uint8_t* const NavMesh = DetourNavMeshOf(NavData);
+    if (!NavMesh || !BeginDigests(NavData, File.Digests))
+    {
+        return false;
+    }
+    const double Started = NowMs();
+    const int32_t Num = IslandTiles.NumX * IslandTiles.NumY;
+    File.Waiting.Empty();
+    File.Waiting.AddZeroed(Num);
+    MarkWaitingTiles(NavData, File.Waiting);
+    File.Contents.Empty();
+    File.Contents.Reserve(Num);
+    for (int32_t Index = 0; Index < Num; ++Index)
+    {
+        File.Contents.Add(ContentOf(NavMesh, Index));
+    }
+    File.Digests.WorstMs += NowMs() - Started;
+    File.bPartial = bPartial;
+    SetIslandFileStep(EIslandFileStep::Checking);
+    return true;
+}
+
+// The digests are there: tiles of the file that no longer fit are built again, and when enough of the island isn't in the file as
+// it is now, a save begins.
+static void EndIslandCheck(ANavigationData* NavData, UWorld* World)
+{
+    FIslandFileState& File = IslandFile;
+    FIslandTiles& Island = IslandTiles;
+    const uint8_t* const NavMesh = DetourNavMeshOf(NavData);
+    const int32_t Num = Island.NumX * Island.NumY;
+    MarkWaitingTiles(NavData, File.Waiting);
+    int32_t Again = 0;
+    int32_t Changed = 0;
+    int32_t Settled = 0;
+    for (int32_t Index = 0; Index < Num; ++Index)
+    {
+        // Not built yet, or built or changed since the digests were begun.
+        if (Island.Tiles[Index] != EIslandTile::Asked || File.Waiting[Index] || ContentOf(NavMesh, Index) != File.Contents[Index])
+        {
+            File.Waiting[Index] = 1;
+            continue;
+        }
+        const int32_t Entry = File.FirstEntry[Index];
+        const bool bInFile = Entry >= 0 && File.File->Tiles[Entry].Digest == DigestOf(File.Digests, Index);
+        if (File.Loaded[Index] && !bInFile)
+        {
+            File.Waiting[Index] = 1;
+            File.Loaded[Index] = 0;
+            Island.Tiles[Index] = EIslandTile::Missing;
+            Island.Order.Add(Index);
+            ++Again;
+        }
+        Changed += bInFile ? 0 : 1;
+        ++Settled;
+    }
+    UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's tiles checked against the world (%d elements, %.0f ms in all, %.1f ms the most in a frame): %d of the file's are built again, %d aren't in the file as they are now"),
+        File.Digests.Sources.Num(), File.Digests.Ms, File.Digests.WorstMs, Again, Changed);
+    if (Again > 0)
+    {
+        SetIslandFileStep(EIslandFileStep::Filling);
+        World->GetTimerManager().SetTimer(Island.Timer, FTimerDelegate::CreateLambda([]() { AskForIslandTiles(); }), IslandTilesInterval, false);
+        return;
+    }
+    // An unfinished island doesn't replace a file that has more of it.
+    if (Changed < MinChangedIslandTiles || (File.bPartial && Settled < File.NumInFile))
+    {
+        SetIslandFileStep(File.bPartial ? EIslandFileStep::Filling : EIslandFileStep::Off);
+        return;
+    }
+    // Nor does a world with holes make one: a place that left it, or is still streaming, would be saved as water.
+    int32_t Missing = 0;
+    const int32_t Levels = CountIslandLevels(World, Missing);
+    if (Levels == 0 || Missing > 0 || Levels < File.MostLevels)
+    {
+        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's tiles aren't saved: %d of the world's levels are in it, it had %d, and %d are streaming"), Levels, File.MostLevels, Missing);
+        SetIslandFileStep(File.bPartial ? EIslandFileStep::Filling : EIslandFileStep::Off);
+        return;
+    }
+    const FIslandSavePtr Save = MakeShared<FIslandSave, ESPMode::ThreadSafe>();
+    Save->Path = File.Path;
+    Save->TempPath = FString::Printf(L"%s.%u.tmp", *File.Path, GetCurrentProcessId());
+    Save->Header = File.Header;
+    Save->Header.NumLevels = Levels;
+    Save->Header.NumSettled = Settled;
+    Save->bReplacesUnusable = File.File->bUnusable;
+    Save->Offset = sizeof(FIslandFileHeader);
+    File.Save = Save;
+    FTileCacheWorker::Enqueue([Save] { OpenIslandSave(*Save); });
+    SetIslandFileStep(EIslandFileStep::Saving);
+}
+
+// A few megabytes of tiles copied for the worker; true once all are.
+static bool StepIslandSave(ANavigationData* NavData)
+{
+    FIslandFileState& File = IslandFile;
+    const uint8_t* const NavMesh = DetourNavMeshOf(NavData);
+    const int32_t Num = IslandTiles.NumX * IslandTiles.NumY;
+    FIslandSave& Save = *File.Save;
+    const TSharedRef<TArray<uint8_t>, ESPMode::ThreadSafe> Chunk = MakeShared<TArray<uint8_t>, ESPMode::ThreadSafe>();
+    Chunk->Reserve(IslandSaveChunk + IslandSaveChunk / 4);
+    const double Started = NowMs();
+    for (; !Save.bFailed.Load() && File.Next < Num && Chunk->Num() < IslandSaveChunk && NowMs() - Started < IslandFileFrameMs; ++File.Next)
+    {
+        if (File.Waiting[File.Next] || ContentOf(NavMesh, File.Next) != File.Contents[File.Next])
+        {
+            continue;
+        }
+        const uint64_t Digest = DigestOf(File.Digests, File.Next);
+        const int32_t FirstLayer = Save.Tiles.Num();
+        ForEachIslandTileLayer(NavMesh, File.Next, [&](const uint8_t* Tile, const uint8_t* Header)
+        {
+            const uint8_t* const Data = *reinterpret_cast<const uint8_t* const*>(Tile + Natives::dtMeshTile_next - 16);
+            const int32_t Size = *reinterpret_cast<const int32_t*>(Tile + Natives::dtMeshTile_next - 8);
+            Save.Tiles.Add(FIslandFileTile{ File.Next, Size, Digest, Save.Offset, FCrc::MemCrc32(Data, Size), *reinterpret_cast<const int32_t*>(Header + Detour::HeaderLayer) });
+            AppendBytes(*Chunk, Data, Size);
+            const int32_t Padding = -Size & 15;
+            Chunk->AddZeroed(Padding);
+            Save.Offset += Size + Padding;
+        });
+        if (Save.Tiles.Num() == FirstLayer)
+        {
+            Save.Tiles.Add(FIslandFileTile{ File.Next, 0, Digest, 0, 0, 0 });
+        }
+    }
+    FTileCacheWorker::Enqueue([Save = File.Save, Chunk] { WriteIslandBytes(*Save, Chunk->GetData(), Chunk->Num()); });
+    if (File.Next < Num && !Save.bFailed.Load())
+    {
+        return false;
+    }
+    FTileCacheWorker::Enqueue([Save = File.Save] { CloseIslandSave(*Save); });
+    File.Save = nullptr;
+    return true;
+}
+
+// The tile jobs at once (FRecastNavMeshGenerator's MaxTileGeneratorTasks). The engine takes the smaller of the navigation data's
+// setting and twice its worker threads: 12 on 8 logical processors, where the island took 671 s in a match (13.00). It is the
+// length of a queue: jobs are only started in the game thread's tick, so with a short one the workers run dry before the next.
+// A longer one has no more workers busy at a time, only fewer gaps. Core goes up from the engine's number while the server's
+// frames, 33 ms at its 30 Hz, have time left, and down to it when they get longer.
+//
+// It is also how many can start in one tick: TickAsyncBuild (13.20 0x4F897D0) gives ProcessTileTasksAsync (0x4F80060) this number
+// less the running ones, and each start gathers its tile on the game thread, with the lazy export of every element no tile has
+// used yet (geometry, and the link processor's sweeps). The tiles a file doesn't have are the costly ones, places that differ from
+// match to match: 468 of them took 4.8 s of 85 ms frames with 12 (13.00). So with few left to build after a file Core starts from two.
+// On a busy PC the frames never have time left, and two took 68 s for 461 tiles: after LoadedIslandTileJobsMs it is the engine's
+// number again.
+static constexpr int32_t LoadedIslandTileJobs = 2;
+static constexpr double LoadedIslandTileJobsMs = 15000.0;
+
+static void SetIslandTileJobs(ANavigationData* NavData, int32_t Jobs)
+{
+    *reinterpret_cast<int32_t*>(GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_NumActiveTiles + 4) = Jobs;
+}
+
+static void AdjustIslandTileJobs(ANavigationData* NavData)
+{
+    FIslandFileState& File = IslandFile;
+    const double Now = NowMs();
+    File.FrameMs += File.LastTick > 0.0 ? Now - File.LastTick : 0.0;
+    File.Frames += File.LastTick > 0.0 ? 1 : 0;
+    File.LastTick = Now;
+    int32_t& MaxTileGeneratorTasks = *reinterpret_cast<int32_t*>(GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_NumActiveTiles + 4);
+    if (File.LowestJobs < File.Jobs && Now - File.StepStarted > LoadedIslandTileJobsMs)
+    {
+        File.LowestJobs = File.Jobs;
+        MaxTileGeneratorTasks = FMath::Max(MaxTileGeneratorTasks, File.Jobs);
+    }
+    if (File.Frames < 30)
+    {
+        return;
+    }
+    const double Mean = File.FrameMs / File.Frames;
+    File.FrameMs = 0.0;
+    File.Frames = 0;
+    if (Mean < 34.0)
+    {
+        MaxTileGeneratorTasks = FMath::Min(MaxTileGeneratorTasks + (MaxTileGeneratorTasks < File.Jobs ? 1 : 4), 2 * PlayerBotMaxTileGenerationJobs);
+    }
+    else if (Mean > 35.5)
+    {
+        MaxTileGeneratorTasks = FMath::Max(MaxTileGeneratorTasks - 4, File.LowestJobs);
+    }
+}
+
+// Each frame while there is something to do with the file or the island is being built; a timer set again each time, as
+// AskForIslandTiles'.
+static void TickIslandFile()
+{
+    FIslandFileState& File = IslandFile;
+    FIslandTiles& Island = IslandTiles;
+    ANavigationData* const NavData = static_cast<ANavigationData*>(Island.NavData.Get());
+    UWorld* const World = NavData ? reinterpret_cast<AActor*>(NavData)->GetWorld() : nullptr;
+    uint8_t* const NavMesh = World && GeneratorOf(NavData) ? DetourNavMeshOf(NavData) : nullptr;
+    if (!NavMesh)
+    {
+        File.Step = EIslandFileStep::Off;
+        File.Save = nullptr;
+        return;
+    }
+    const double Now = NowMs();
+    const bool bFilled = Island.Next >= Island.Order.Num();
+    if (!bFilled && !IsIslandFileHoldingTheFill())
+    {
+        AdjustIslandTileJobs(NavData);
+    }
+    switch (File.Step)
+    {
+    case EIslandFileStep::Reading:
+        if (File.File->bDone.Load())
+        {
+            if (!File.File->Problem.IsEmpty())
+            {
+                UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's saved tiles (%s) aren't used, %s: every tile is built, and saved"), *File.Path, *File.File->Problem);
+                SetIslandFileStep(EIslandFileStep::Filling);
+                break;
+            }
+            for (int32_t Index = File.File->Tiles.Num() - 1; Index >= 0; --Index)
+            {
+                int32_t& First = File.FirstEntry[File.File->Tiles[Index].Index];
+                File.NumInFile += First < 0 ? 1 : 0;
+                First = Index;
+            }
+            UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the island's saved tiles read: %s, %.1f MB, %d entries in %.0f ms on a worker thread"), *File.Path,
+                static_cast<double>(File.File->Bytes.Num()) / (1024.0 * 1024.0), File.File->Tiles.Num(), File.File->Ms);
+            // The tiles around the bots, which aren't held, are mostly in the file too.
+            SetIslandTileJobs(NavData, FMath::Min(LoadedIslandTileJobs, File.Jobs));
+            SetIslandFileStep(EIslandFileStep::Settling);
+            File.Settled = Now;
+        }
+        break;
+    case EIslandFileStep::Settling:
+    {
+        FNavOctreeView View;
+        const int32_t Elements = FindNavOctree(World->GetNavigationSystem(), View) ? View.NumElements : 0;
+        // A few come and go all the time; a level that streams in brings hundreds.
+        if (FMath::Abs(Elements - File.LastElements) > 64)
+        {
+            File.LastElements = Elements;
+            File.Settled = Now;
+        }
+        if (Now - File.Settled < IslandSettleMs && Now - File.StepStarted < IslandSettleLimitMs)
+        {
+            break;
+        }
+        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %d elements in the navigation octree, %.1f s after the build lock opened: the saved tiles are compared with them"), Elements, (Now - Island.Started) / 1000.0);
+        int32_t Missing = 0;
+        CountIslandLevels(World, Missing);
+        if (!BeginDigests(NavData, File.Digests))
+        {
+            UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: the navigation octree isn't as Core reads it: the island's saved tiles aren't used"));
+            SetIslandTileJobs(NavData, File.Jobs);
+            SetIslandFileStep(EIslandFileStep::Off);
+            break;
+        }
+        SetIslandFileStep(EIslandFileStep::Comparing);
+        break;
+    }
+    case EIslandFileStep::Comparing:
+        if (StepDigests(BBoxGrowthOf(NavData), File.Digests))
+        {
+            SetIslandFileStep(EIslandFileStep::Loading);
+        }
+        break;
+    case EIslandFileStep::Loading:
+    {
+        const double Started = NowMs();
+        while (File.Next < Island.Order.Num() && NowMs() - Started < IslandFileFrameMs)
+        {
+            const int32_t Index = Island.Order[File.Next++];
+            const int32_t Entry = File.FirstEntry[Index];
+            // Asked for already (a bot is near), or the engine built it.
+            if (Island.Tiles[Index] != EIslandTile::Missing || ContentOf(NavMesh, Index) != 0)
+            {
+                continue;
+            }
+            if (Entry < 0 || File.File->Tiles[Entry].Digest != DigestOf(File.Digests, Index))
+            {
+                ++(Entry < 0 ? File.NumNew : File.NumDiffer);
+                continue;
+            }
+            if (!AddSavedTile(NavMesh, GeneratorOf(NavData), Entry))
+            {
+                ++File.NumRefused;
+                continue;
+            }
+            ++(File.File->Tiles[Entry].Size > 0 ? File.NumLoaded : File.NumEmpty);
+            File.Loaded[Index] = 1;
+            Island.Tiles[Index] = EIslandTile::Asked;
+        }
+        File.AddMs += NowMs() - Started;
+        if (File.Next >= Island.Order.Num())
+        {
+            UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %d of the island's tiles come from the file and %d more have nothing to walk on, %.1f s after the build lock opened (%.0f ms adding; digests of %d elements %.0f ms, %.1f ms the most in a frame); ")
+                TEXT("left to build: %d changed, %d not in the file, %d refused"), File.NumLoaded, File.NumEmpty, (NowMs() - Island.Started) / 1000.0, File.AddMs, File.Digests.Sources.Num(), File.Digests.Ms, File.Digests.WorstMs,
+                File.NumDiffer, File.NumNew, File.NumRefused);
+            // With many left the engine's number is the least again: two would take minutes.
+            if (File.NumDiffer + File.NumNew + File.NumRefused < MinChangedIslandTiles)
+            {
+                File.LowestJobs = FMath::Min(LoadedIslandTileJobs, File.Jobs);
+            }
+            else
+            {
+                SetIslandTileJobs(NavData, File.Jobs);
+            }
+            SetIslandFileStep(EIslandFileStep::Filling);
+        }
+        break;
+    }
+    case EIslandFileStep::Filling:
+    {
+        const uint8_t* const Arrays = GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_ActiveTiles - 0x20;
+        const bool bWhole = bFilled && *reinterpret_cast<const int32_t*>(Arrays + 8) + *reinterpret_cast<const int32_t*>(Arrays + 0x18) == 0;
+        if (!bWhole && Now < File.NextPartialSave)
+        {
+            break;
+        }
+        File.NextPartialSave = Now + IslandPartialSaveMs;
+        // Three at most: what still changes then changes all the time.
+        if ((bWhole && ++File.Checks > 3) || !BeginIslandCheck(NavData, !bWhole))
+        {
+            SetIslandFileStep(EIslandFileStep::Off);
+        }
+        break;
+    }
+    case EIslandFileStep::Checking:
+        // A second at least, so that what was already dirty as it began has reached the generator.
+        if (StepDigests(BBoxGrowthOf(NavData), File.Digests) && Now - File.StepStarted > 1000.0)
+        {
+            EndIslandCheck(NavData, World);
+        }
+        break;
+    case EIslandFileStep::Saving:
+        if (StepIslandSave(NavData))
+        {
+            SetIslandFileStep(File.bPartial ? EIslandFileStep::Filling : EIslandFileStep::Off);
+        }
+        break;
+    default:
+        break;
+    }
+    if (File.Step != EIslandFileStep::Off || !bFilled)
+    {
+        File.Timer = World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([]() { TickIslandFile(); }));
+        return;
+    }
+    SetIslandTileJobs(NavData, File.Jobs);
+    File.Digests = FIslandDigests();
+    File.Contents.Empty();
+    File.Waiting.Empty();
+}
+
+// The builds whose navigation octree (ReadNavOctree), dtMeshTile's end, FRunningTileElement and generator members were read:
+// 13.00 to 13.40 (addTile, UpdateActiveTiles, GatherGeometry, the octree's walk, MarkDirtyTiles and ProcessTileTasksAsync
+// are the same code in all four), and 14.00: the same but for virtual slots one higher, the world's navigation system at +0x110
+// and TickAsyncBuild leaving early without a world. 14.10's and 14.20's are 14.00's instruction by instruction. 14.30's
+// (CL-14456520) too, but for profiling scopes, the actors' and components' virtual slots (two higher) and their flags' bits.
+// 14.40's (CL-14550713) are 14.30's byte for byte but for two world and level members eight bytes on.
+// 14.50's (CL-14643651) are 14.40's but for two unreflected UWorld members 0x18 further on, which Core doesn't read here.
+// 14.60's (CL-14786821) are 14.50's, with those members where 14.50 has them.
+// 15.00's (CL-14835335) are 14.60's but for jump tables and GatherGeometry's (0x543A9A0) inlined log line; the waiting tiles are at
+// +0xF0 and 32 bytes each there too.
+// 15.10's (CL-15014719) are 15.00's but for jump tables and the thread-local block's offsets.
+// StartIslandTiles runs on 12.x too, UE 4.25, where they weren't: every tile is built there, with the engine's jobs.
+static constexpr uint32_t FirstIslandFileChangelist = 13649278;
+static constexpr uint32_t LastIslandFileChangelist = 15014719;
+
+// With the island's fill: its file is read, or, where Core can't use one, only the tile jobs are looked after.
+static void StartIslandFile(ANavigationData* NavData)
+{
+    if (Packed::Changelist() < FirstIslandFileChangelist || Packed::Changelist() > LastIslandFileChangelist || !Finder::ResolveDetourAddTileLive())
+    {
+        return;
+    }
+    // An earlier fill of the same navigation data that isn't whole yet still has Core's number of jobs there.
+    if (IslandFile.Jobs > 0 && IslandFileNavData.Get() == reinterpret_cast<UObject*>(NavData))
+    {
+        SetIslandTileJobs(NavData, IslandFile.Jobs);
+    }
+    // The generator's members around NumActiveTiles are what Core takes them for.
+    const FVector Growth = BBoxGrowthOf(NavData);
+    const int32_t MaxTileGeneratorTasks = *reinterpret_cast<const int32_t*>(GeneratorOf(NavData) + Natives::FRecastNavMeshGenerator_NumActiveTiles + 4);
+    if (MaxTileGeneratorTasks < 1 || MaxTileGeneratorTasks > PlayerBotMaxTileGenerationJobs || !(Growth.X > 1.0f && Growth.X < 5000.0f && Growth.X == Growth.Y))
+    {
+        UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: the tile generator isn't as Core reads it (%d jobs, growth %.0f, %.0f, %.0f): the island's tiles aren't saved or loaded"), MaxTileGeneratorTasks, Growth.X, Growth.Y, Growth.Z);
+        return;
+    }
+    RetiredIslandFiles.RemoveAll([](const TPair<FWeakObjectPtr, FIslandFilePtr>& Retired) { return !Retired.Key.Get(true); });
+    if (IslandFile.File)
+    {
+        RetiredIslandFiles.Emplace(IslandFileNavData, IslandFile.File);
+    }
+    reinterpret_cast<AActor*>(NavData)->GetWorld()->GetTimerManager().ClearTimer(IslandFile.Timer);
+    IslandFile = FIslandFileState();
+    IslandFileNavData = IslandTiles.NavData;
+    IslandFile.Jobs = MaxTileGeneratorTasks;
+    IslandFile.LowestJobs = MaxTileGeneratorTasks;
+    const int32_t Num = IslandTiles.NumX * IslandTiles.NumY;
+    IslandFile.FirstEntry.Reserve(Num);
+    for (int32_t Index = 0; Index < Num; ++Index)
+    {
+        IslandFile.FirstEntry.Add(-1);
+    }
+    IslandFile.Loaded.AddZeroed(Num);
+    IslandFile.NextPartialSave = NowMs() + IslandPartialSaveMs;
+    int32_t Missing = 0;
+    CountIslandLevels(reinterpret_cast<AActor*>(NavData)->GetWorld(), Missing);
+    const FString SavedDirectory = FPaths::ProjectSavedDir();
+    const FString Directory = SavedDirectory.IsEmpty() ? FPlatformProcess::GetModulesDirectory() : SavedDirectory;
+    if (MakeIslandFileHeader(NavData, IslandFile.Header) && !Directory.IsEmpty())
+    {
+        IslandFile.Path = FString::Printf(L"%sNavCache\\%u-%s-R%.0f-H%.0f.island", *Directory, IslandFile.Header.Changelist, IslandFile.Header.Map, IslandFile.Header.Settings[3], IslandFile.Header.Settings[4]);
+        IslandFile.File = MakeShared<FIslandFile, ESPMode::ThreadSafe>();
+        FTileCacheWorker::Enqueue([Path = IslandFile.Path, Header = IslandFile.Header, Read = IslandFile.File]
+        {
+            ReadIslandFile(Path, Header, *Read);
+            Read->bDone.Store(true);
+        });
+        SetIslandFileStep(EIslandFileStep::Reading);
+    }
+    IslandFile.Timer = reinterpret_cast<AActor*>(NavData)->GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([]() { TickIslandFile(); }));
+}
+
+// One pass. It sets its timer again only while the navigation data lives and tiles are missing: the timer manager is the game
+// instance's and outlives the world.
+static void AskForIslandTiles()
+{
+    FIslandTiles& Island = IslandTiles;
+    ANavigationData* const NavData = static_cast<ANavigationData*>(Island.NavData.Get());
+    UWorld* const World = NavData ? reinterpret_cast<AActor*>(NavData)->GetWorld() : nullptr;
+    uint8_t* const Generator = NavData ? *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(NavData) + Natives::ANavigationData_NavDataGenerator) : nullptr;
+    if (!World || !Generator)
+    {
+        return;
+    }
+    // PendingDirtyTiles, RunningDirtyTiles, ActiveTiles: three TArrays in a row.
+    TArray<FPendingTileElement>& PendingDirtyTiles = *reinterpret_cast<TArray<FPendingTileElement>*>(Generator + Natives::FRecastNavMeshGenerator_ActiveTiles - 0x20);
+    if (PendingDirtyTiles.Num() > MaxPendingTiles && ArePendingTilesKnown())
+    {
+        for (const FPendingTileElement& Tile : PendingDirtyTiles)
+        {
+            const int32_t X = Tile.X - Island.MinX;
+            const int32_t Y = Tile.Y - Island.MinY;
+            if (X < 0 || Y < 0 || X >= Island.NumX || Y >= Island.NumY)
+            {
+                continue;
+            }
+            const int32_t Index = Y * Island.NumX + X;
+            if (Island.Tiles[Index] == EIslandTile::Asked)
+            {
+                Island.Order.Add(Index);
+                ++Island.NumAgain;
+            }
+            Island.Tiles[Index] = EIslandTile::Missing;
+        }
+        PendingDirtyTiles.Empty();
+        Island.WaitingInTurn.Empty();
+    }
+    const int32_t Pending = PendingDirtyTiles.Num();
+    const int32_t Running = *reinterpret_cast<const int32_t*>(Generator + Natives::FRecastNavMeshGenerator_ActiveTiles - 0x10 + 8);
+    TArray<FNavigationDirtyArea> Areas;
+    const auto Ask = [&Island, &Areas](int32_t Index)
+    {
+        if (Island.Tiles[Index] != EIslandTile::Missing)
+        {
+            return;
+        }
+        Island.Tiles[Index] = EIslandTile::AskedEarly;
+        // A tile's middle: MarkDirtyTiles takes every tile the area touches.
+        const float X = -(Island.Params.Orig[0] + (static_cast<float>(Island.MinX + Index % Island.NumX) + 0.5f) * Island.Params.TileWidth);
+        const float Y = -(Island.Params.Orig[2] + (static_cast<float>(Island.MinY + Index / Island.NumX) + 0.5f) * Island.Params.TileHeight);
+        Areas.Emplace(FBox(FVector(X - 1.0f, Y - 1.0f, Island.MinZ), FVector(X + 1.0f, Y + 1.0f, Island.MaxZ)), ENavigationDirtyFlag::All);
+    };
+    const auto AskAround = [&Island, &Ask](const FVector& Location, float Radius)
+    {
+        const float RecastX = (-Location.X - Island.Params.Orig[0]) / Island.Params.TileWidth - static_cast<float>(Island.MinX);
+        const float RecastY = (-Location.Y - Island.Params.Orig[2]) / Island.Params.TileHeight - static_cast<float>(Island.MinY);
+        const float Reach = Radius / Island.Params.TileWidth;
+        for (int32_t Y = FMath::Max(FMath::FloorToInt(RecastY - Reach), 0); Y <= FMath::Min(FMath::FloorToInt(RecastY + Reach), Island.NumY - 1); ++Y)
+        {
+            for (int32_t X = FMath::Max(FMath::FloorToInt(RecastX - Reach), 0); X <= FMath::Min(FMath::FloorToInt(RecastX + Reach), Island.NumX - 1); ++X)
+            {
+                const float DX = static_cast<float>(X) + 0.5f - RecastX;
+                const float DY = static_cast<float>(Y) + 0.5f - RecastY;
+                if (DX * DX + DY * DY <= Reach * Reach)
+                {
+                    Ask(Y * Island.NumX + X);
+                }
+            }
+        }
+    };
+    // The bots, then the far points of the henchmen's patrol paths, which don't move: once each, when no bot needs a tile.
+    for (int32_t Index = PlayerBotPawns.Num() - 1; Index >= 0 && Island.Next < Island.Order.Num(); --Index)
+    {
+        AActor* const Actor = static_cast<AActor*>(PlayerBotPawns[Index].Get());
+        if (!Actor)
+        {
+            PlayerBotPawns.RemoveAt(Index);
+        }
+        else if (Actor->IsA(APawn::StaticClass()))
+        {
+            AskAround(Actor->GetTransform().GetLocation(), PlayerBotInvokerGenerationRadius);
+        }
+    }
+    for (int32_t Index = PlayerBotPawns.Num() - 1; Index >= 0 && Areas.Num() == 0; --Index)
+    {
+        AActor* const Actor = static_cast<AActor*>(PlayerBotPawns[Index].Get());
+        if (Actor && !Actor->IsA(APawn::StaticClass()))
+        {
+            AskAround(Actor->GetTransform().GetLocation(), PlayerBotInvokerGenerationRadius);
+            PlayerBotPawns.RemoveAt(Index);
+        }
+    }
+    // The file's tiles go in before the creatures' and the rest are asked for.
+    for (int32_t Index = CreaturePawns.Num() - 1; Index >= 0 && !IsIslandFileHoldingTheFill() && Island.Next < Island.Order.Num() && Pending + Areas.Num() < MaxWaitingIslandTiles; --Index)
+    {
+        if (AActor* const Creature = static_cast<AActor*>(CreaturePawns[Index].Get()))
+        {
+            AskAround(Creature->GetTransform().GetLocation(), CreatureNavigationRadius);
+        }
+        else
+        {
+            CreaturePawns.RemoveAt(Index);
+        }
+    }
+    for (; !IsIslandFileHoldingTheFill() && Island.Next < Island.Order.Num() && Pending + Areas.Num() < MaxWaitingIslandTiles; ++Island.Next)
+    {
+        if (Island.Tiles[Island.Order[Island.Next]] == EIslandTile::Missing)
+        {
+            Island.WaitingInTurn.Add(Island.Order[Island.Next]);
+        }
+        Ask(Island.Order[Island.Next]);
+        Island.Tiles[Island.Order[Island.Next]] = EIslandTile::Asked;
+    }
+    if (Areas.Num() > 0)
+    {
+        NavData->RebuildDirtyAreas(Areas);
+    }
+    else if (Island.Next >= Island.Order.Num() && Pending + Running == 0)
+    {
+        PlayerBotPawns.Empty();
+        CreaturePawns.Empty();
+        UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: the whole island is built, %.0f s after the build lock opened (%d tiles built again): %s"), (NowMs() - Island.Started) / 1000.0, Island.NumAgain, *UAthenaNavSystem::DescribePlayerBotTiles(World));
+        // The engine's OnNavigationGenerationFinishedDelegate comes each time the queue is empty, so for every wall built too.
+        if (UFortAthenaLivingWorldManager* const LivingWorld = UFortAthenaLivingWorldManager::Get(reinterpret_cast<AActor*>(NavData)))
+        {
+            LivingWorld->OnNavigationGenerationFinished();
+        }
+        return;
+    }
+    if (ArePendingTilesKnown())
+    {
+        SortWaitingIslandTiles(Island, PendingDirtyTiles);
+    }
+    World->GetTimerManager().SetTimer(Island.Timer, FTimerDelegate::CreateLambda([]() { AskForIslandTiles(); }), IslandTilesInterval, false);
+}
+
+// Whether the island's tiles can be asked for on this build.
+static bool CanAskForIslandTiles()
+{
+    return Natives::ANavigationData_CancelBuildIndex >= 0 && Finder::ResolveRecastNavMeshTilesLive() && Natives::ANavigationData_NavDataGenerator >= 0
+        && Natives::FRecastNavMeshGenerator_ActiveTiles >= 0x20;
+}
+
+// Starts them once the generator has its navmesh, over the level's own NavMeshBoundsVolumes.
+static bool StartIslandTiles(ANavigationData* NavData)
+{
+    UWorld* const World = reinterpret_cast<AActor*>(NavData)->GetWorld();
+    const uint8_t* const NavMesh = World && CanAskForIslandTiles() ? static_cast<const uint8_t*>(reinterpret_cast<ARecastNavMesh*>(NavData)->GetRecastMesh()) : nullptr;
+    if (!NavMesh)
+    {
+        return false;
+    }
+    FBox Bounds;
+    for (TObjectIterator<ANavMeshBoundsVolume> It; It; ++It)
+    {
+        AActor* const Volume = reinterpret_cast<AActor*>(*It);
+        if (Volume->GetWorld() == World && !Volume->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)))
+        {
+            FVector Origin;
+            FVector Extent;
+            Volume->GetActorBounds(false, Origin, Extent);
+            Bounds += FBox(Origin - Extent, Origin + Extent);
+        }
+    }
+    FIslandTiles Island;
+    Island.NavData = FWeakObjectPtr(reinterpret_cast<UObject*>(NavData));
+    FMemory::Memcpy(Island.Params.Orig, NavMesh + Detour::NavMeshOrig, sizeof(Island.Params.Orig));
+    Island.Params.TileWidth = *reinterpret_cast<const float*>(NavMesh + Detour::NavMeshTileWidth);
+    Island.Params.TileHeight = *reinterpret_cast<const float*>(NavMesh + Detour::NavMeshTileHeight);
+    if (!Bounds.IsValid || Island.Params.TileWidth <= 1.0f || Island.Params.TileHeight <= 1.0f)
+    {
+        return false;
+    }
+    Island.MinX = FMath::FloorToInt((-Bounds.Max.X - Island.Params.Orig[0]) / Island.Params.TileWidth);
+    Island.MinY = FMath::FloorToInt((-Bounds.Max.Y - Island.Params.Orig[2]) / Island.Params.TileHeight);
+    Island.NumX = FMath::FloorToInt((-Bounds.Min.X - Island.Params.Orig[0]) / Island.Params.TileWidth) - Island.MinX + 1;
+    Island.NumY = FMath::FloorToInt((-Bounds.Min.Y - Island.Params.Orig[2]) / Island.Params.TileHeight) - Island.MinY + 1;
+    Island.MinZ = Bounds.Min.Z;
+    Island.MaxZ = Bounds.Max.Z;
+    // 13.00's bounds are 330000 x 320000 with tiles of 1024. An empty volume, or far more tiles than an island's, is no island.
+    if (Island.NumX < 8 || Island.NumY < 8 || static_cast<int64_t>(Island.NumX) * Island.NumY > 400000)
+    {
+        UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: the navigation bounds give %d x %d tiles: no island to build"), Island.NumX, Island.NumY);
+        return false;
+    }
+    const int32_t Num = Island.NumX * Island.NumY;
+    Island.Tiles.AddZeroed(Num);
+    Island.Order.Reserve(Num);
+    // Square rings around the middle tile.
+    const int32_t CentreX = Island.NumX / 2;
+    const int32_t CentreY = Island.NumY / 2;
+    for (int32_t Ring = 0; Island.Order.Num() < Num; ++Ring)
+    {
+        for (int32_t Y = FMath::Max(CentreY - Ring, 0); Y <= FMath::Min(CentreY + Ring, Island.NumY - 1); ++Y)
+        {
+            const bool bWholeRow = Y == CentreY - Ring || Y == CentreY + Ring;
+            for (int32_t X = CentreX - Ring; X <= CentreX + Ring; X += bWholeRow ? 1 : 2 * Ring)
+            {
+                if (X >= 0 && X < Island.NumX)
+                {
+                    Island.Order.Add(Y * Island.NumX + X);
+                }
+            }
+        }
+    }
+    Island.Started = NowMs();
+    World->GetTimerManager().ClearTimer(IslandTiles.Timer);
+    IslandTiles = MoveTemp(Island);
+    World->GetTimerManager().SetTimer(IslandTiles.Timer, FTimerDelegate::CreateLambda([]() { AskForIslandTiles(); }), IslandTilesInterval, false);
+    StartIslandFile(NavData);
+    return true;
+}
+
+static void RebuildPlayerBotNavigationData(UNavigationSystem* NavSys, const wchar_t* When)
+{
+    ANavigationData* const NavData = PlayerBotNavData(NavSys);
+    if (!NavData || PlayerBotNavDataRebuilt.Get() == reinterpret_cast<UObject*>(NavData) || NavSys->IsNavigationBuildingLocked())
+    {
+        return;
+    }
+    // The game's release of the initial lock (UFortNavSystem::ReleaseInitialBuildingLock) rebuilds only with
+    // bRebuildOnInitialUnlock, and the generator's RebuildAll is what gives it its origin (see Tick).
+    PlayerBotNavDataRebuilt = FWeakObjectPtr(reinterpret_cast<UObject*>(NavData));
+    const double Started = NowMs();
+    // The octree the tiles gather from: nothing to do where the game's unlock populated it.
+    if (!NavSys->IsNavigationOctreeLocked())
+    {
+        NavSys->ConditionalPopulateNavOctree();
+    }
+    NavSys->RebuildAll();
+    // RebuildAll marks the whole navigation bounds dirty: 104,304 tiles queued on 13.00, with the bots' own tiles waiting among
+    // them. So everything queued here goes, and StartIslandTiles asks again in Core's order. In the invoker fallback the
+    // invokers' first update comes with the open lock's next Tick, and UpdateActiveTiles queues each tile that becomes active.
+    const bool bDropped = NavData->CancelBuild();
+    const bool bIsland = StartIslandTiles(NavData);
+    NavSys->bGenerateNavigationOnlyAroundNavigationInvokers = !bIsland;
+    for (int32_t Index = 0; !bIsland && Index < PlayerBotPawns.Num(); ++Index)
+    {
+        if (AActor* const Pawn = static_cast<AActor*>(PlayerBotPawns[Index].Get()))
+        {
+            NavSys->RegisterNavigationInvoker(Pawn, PlayerBotInvokerGenerationRadius, PlayerBotInvokerRemovalRadius);
+        }
+    }
+    for (int32_t Index = 0; !bIsland && Index < CreaturePawns.Num(); ++Index)
+    {
+        if (AActor* const Creature = static_cast<AActor*>(CreaturePawns[Index].Get()))
+        {
+            NavSys->RegisterNavigationInvoker(Creature, PlayerBotInvokerGenerationRadius, PlayerBotInvokerRemovalRadius);
+        }
+    }
+    UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s rebuilt %s with the build lock open (%.0f ms)%s: %s"), *NameOf(NavData), When, NowMs() - Started,
+        bDropped ? TEXT(", the island's tiles it queued dropped") : TEXT(", CancelBuild not found: the island's tiles are queued before the bots'"),
+        bIsland ? *FString::Printf(L"its tiles are built around the bots first, then over the island (%d x %d)", IslandTiles.NumX, IslandTiles.NumY) : L"its tiles are generated around the bots");
+}
+
+FString UAthenaNavSystem::DescribePlayerBotTiles(UWorld* World)
+{
+    UNavigationSystem* const NavSys = World ? World->GetNavigationSystem() : nullptr;
+    ANavigationData* const NavData = PlayerBotNavData(NavSys);
+    if (!NavData)
+    {
+        return L"no navigation data of Core's making";
+    }
+    if (!Finder::ResolveRecastNavMeshTilesLive())
+    {
+        return L"tiles Core can't count on this build";
+    }
+    const uint8_t* const DetourNavMesh = static_cast<const uint8_t*>(reinterpret_cast<ARecastNavMesh*>(NavData)->GetRecastMesh());
+    FString Text = DetourNavMesh ? FString::Printf(L"%d tiles built", CountBuiltTiles(DetourNavMesh)) : FString(L"no Detour navmesh yet");
+    const uint8_t* const Generator = Natives::ANavigationData_NavDataGenerator >= 0 ? *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(NavData) + Natives::ANavigationData_NavDataGenerator) : nullptr;
+    if (Generator)
+    {
+        // PendingDirtyTiles, RunningDirtyTiles, ActiveTiles: three TArrays in a row; their Num is 8 bytes in.
+        const uint8_t* const ActiveNum = Generator + Natives::FRecastNavMeshGenerator_ActiveTiles + 8;
+        Text += FString::Printf(L", %d pending, %d active", *reinterpret_cast<const int32_t*>(ActiveNum - 0x20), *reinterpret_cast<const int32_t*>(ActiveNum));
+    }
+    return Text;
+}
+
+bool UAthenaNavSystem::SpawnMissingPlayerBotNavigationData(UWorld* World)
+{
+#if WITH_SERVER_CODE
+    static UClass* const AthenaNavSystemClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.AthenaNavSystem");
+    static const bool bVariantShape = AthenaNavSystemClass && AthenaNavSystemClass->FindPropertyByName(FName(L"NavDataSetVariants", FNAME_Find));
+    UNavigationSystem* const NavSys = World ? World->GetNavigationSystem() : nullptr;
+    if (!bVariantShape || !NavSys || !reinterpret_cast<UObject*>(NavSys)->IsA(AthenaNavSystemClass))
+    {
+        return false;
+    }
+    PlayerBotNavDataWorld = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+    PlayerBotNavDataPtr = FWeakObjectPtr();
+    bPlayerBotNavDataQueued = false;
+    PlayerBotPawns.Empty();
+    // Their scans run here, while the match still loads.
+    Finder::ResolveRecastNavMeshTilesLive();
+    ArePendingTilesKnown();
+    TArray<ANavigationData*>& NavDataSet = NavSys->NavDataSet;
+    // A level's navigation data (the server cook's flood-level variant, or a later build's) stays the bots'.
+    if (NavDataSet.Num() > 0 || NavSys->GetDefaultNavDataInstance())
+    {
+        return false;
+    }
+    if (!UNavigationSystem::CanSpawnMissingNavigationData())
+    {
+        UE_LOG(LogAthenaNavMesh, Error, TEXT("Battle Royale navigation: %s has no navigation data and SpawnMissingNavigationData wasn't found: the bots and henchmen won't move"), *NameOf(reinterpret_cast<UObject*>(NavSys)));
+        return false;
+    }
+    if (Natives::UNavigationSystemV1_RebuildAllIndex < 0 || !RestoreAthenaNavMeshGeneration())
+    {
+        UE_LOG(LogAthenaNavMesh, Error, TEXT("Battle Royale navigation: %s has no navigation data and AAthenaNavMesh's stripped generation wasn't restored (slots 0x%X, 0x%X, 0x%X, 0x%X): the bots and henchmen won't move"),
+            *NameOf(reinterpret_cast<UObject*>(NavSys)), Natives::UNavigationSystemV1_RebuildAllIndex, Natives::ANavigationData_RebuildAllIndex, Natives::ARecastNavMesh_UpdateActiveTilesIndex, Natives::ARecastNavMesh_RemoveTilesIndex);
+        return false;
+    }
+    // SpawnMissingNavigationData spawns only the agents in SupportedAgentsMask (the config's: Phoebe). Should the mask have
+    // lost the default agent's bit (11.00's UpdateNavigationLocks cleared it without a bot manager), it is set again as
+    // RestoreNavigation does.
+    static const UProperty* const MaskProperty = UNavigationSystem::StaticClass()->FindPropertyByName(FName(L"SupportedAgentsMask", FNAME_Find));
+    static const UProperty* const DefaultAgentProperty = UNavigationSystem::StaticClass()->FindPropertyByName(FName(L"DefaultAgentName", FNAME_Find));
+    uint32_t* const Mask = MaskProperty ? MaskProperty->ContainerPtrToValuePtr<uint32_t>(NavSys) : nullptr;
+    const FName DefaultAgent = DefaultAgentProperty && DefaultAgentProperty->ElementSize == sizeof(FName) ? *DefaultAgentProperty->ContainerPtrToValuePtr<FName>(NavSys) : FName();
+    TStructArray<FNavDataConfig>& Agents = NavSys->SupportedAgents;
+    const uint32_t OldMask = Mask ? *Mask : 0xFFFFFFFFu;
+    for (int32_t Index = 0; Mask && Index < Agents.Num() && Index < 16; ++Index)
+    {
+        if (!DefaultAgent.IsNone() && static_cast<FName>(Agents[Index].Name) == DefaultAgent && !(*Mask & (1u << Index)) && Natives::UNavigationSystem_SetSupportedAgentsMask)
+        {
+            const uint32_t NewMask = (*Mask | (1u << Index)) & 0x7FFFFFFFu;
+            Natives::UNavigationSystem_SetSupportedAgentsMask(NavSys, &NewMask);
+        }
+    }
+
+    // Before any navmesh makes its generator, which reads it then: invoker-only where the island's tiles can't be asked for. The
+    // config has it off, and with it on, dirty areas are dropped while the world has no AAthenaNavInvokerBox (the system's
+    // RebuildDirtyAreas, 13.00 0x1B2EF40, slot 0x77) and marked past the navigation bounds (0x1B28060). And the classes'
+    // tile job settings, through their class defaults so the spawned data is born with them (put back afterwards).
+    NavSys->bGenerateNavigationOnlyAroundNavigationInvokers = !CanAskForIslandTiles();
+    TArray<ARecastNavMesh*> Defaults;
+    TArray<TPair<bool, int32_t>> WasSettings;
+    static UClass* const RecastClass = ARecastNavMesh::StaticClass();
+    for (int32_t Index = 0; Index < Agents.Num() && Index < 16; ++Index)
+    {
+        UClass* const DataClass = Agents[Index].GetNavDataClass();
+        ARecastNavMesh* const Default = (!Mask || (*Mask & (1u << Index))) && DataClass && RecastClass && DataClass->IsChildOf(RecastClass) && ARecastNavMesh::HasTileGenerationSettings()
+            ? reinterpret_cast<ARecastNavMesh*>(DataClass->GetDefaultObject()) : nullptr;
+        if (Default && !Defaults.Contains(Default))
+        {
+            Defaults.Add(Default);
+            WasSettings.Emplace(static_cast<bool>(Default->bDoFullyAsyncNavDataGathering), static_cast<int32_t>(Default->MaxSimultaneousTileGenerationJobsCount));
+            UseTileGenerationSettings(reinterpret_cast<ANavigationData*>(Default), PlayerBotMaxTileGenerationJobs);
+        }
+    }
+    const double Started = NowMs();
+    NavSys->SpawnMissingNavigationData();
+    NavSys->ProcessRegistrationCandidates();
+    const double SpawnMs = NowMs() - Started;
+    for (int32_t Index = 0; Index < Defaults.Num(); ++Index)
+    {
+        Defaults[Index]->bDoFullyAsyncNavDataGathering = WasSettings[Index].Key;
+        Defaults[Index]->MaxSimultaneousTileGenerationJobsCount = WasSettings[Index].Value;
+    }
+
+    ANavigationData* const NavData = NavSys->GetDefaultNavDataInstance() ? NavSys->GetDefaultNavDataInstance() : (NavDataSet.Num() > 0 ? NavDataSet[0] : nullptr);
+    static const UProperty* const QueueProperty = UNavigationSystem::StaticClass()->FindPropertyByName(FName(L"NavDataRegistrationQueue", FNAME_Find));
+    const int32_t Queued = QueueProperty ? QueueProperty->ContainerPtrToValuePtr<TArray<UObject*>>(NavSys)->Num() : 0;
+    if (!NavData && Queued > 0)
+    {
+        bPlayerBotNavDataQueued = true;
+        UE_LOG(LogAthenaNavMesh, Warning, TEXT("Battle Royale navigation: SpawnMissingNavigationData made %d navigation data for %s, not registered yet (their level isn't visible): the navigation system's Tick registers them, until then the bots have none"),
+            Queued, *NameOf(reinterpret_cast<UObject*>(NavSys)));
+        return true;
+    }
+    if (!NavData)
+    {
+        UE_LOG(LogAthenaNavMesh, Error, TEXT("Battle Royale navigation: %s has no navigation data and SpawnMissingNavigationData made none (SupportedAgentsMask 0x%X -> 0x%X, default agent %s, %d agents): the bots and henchmen won't move"),
+            *NameOf(reinterpret_cast<UObject*>(NavSys)), OldMask, Mask ? *Mask : 0xFFFFFFFFu, *DefaultAgent.ToString(), Agents.Num());
+        return false;
+    }
+    PlayerBotNavDataPtr = FWeakObjectPtr(reinterpret_cast<UObject*>(NavData));
+    // The geometry the tiles are gathered from; under the octree lock the game's own unlock at the match's start populates it.
+    double OctreeMs = -1.0;
+    if (!NavSys->IsNavigationOctreeLocked())
+    {
+        const double OctreeStarted = NowMs();
+        NavSys->ConditionalPopulateNavOctree();
+        OctreeMs = NowMs() - OctreeStarted;
+    }
+    FNavDataConfig& Config = NavData->NavDataConfig;
+    UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s had no navigation data (none in the build's levels); the engine's SpawnMissingNavigationData made %s for agent %s (radius %.0f, height %.0f) in %s, runtime generation %d, ")
+        TEXT("its tiles made in the match, %d in all, SupportedAgentsMask 0x%X -> 0x%X, %.0f ms; build lock 0x%X, octree %s"),
+        *NameOf(reinterpret_cast<UObject*>(NavSys)), *NameOf(reinterpret_cast<UObject*>(NavData)), *static_cast<FName>(Config.Name).ToString(), static_cast<float>(Config.AgentRadius), static_cast<float>(Config.AgentHeight),
+        *NameOf(reinterpret_cast<UObject*>(reinterpret_cast<UObject*>(NavData)->GetOuter())), ANavigationData::HasRuntimeGeneration() ? static_cast<int32_t>(NavData->RuntimeGeneration) : -1, NavDataSet.Num(),
+        OldMask, Mask ? *Mask : 0xFFFFFFFFu, SpawnMs, static_cast<int32_t>(NavSys->NavBuildingLockFlags),
+        *(OctreeMs < 0.0 ? FString(L"locked (the match's start populates it)") : FString::Printf(L"populated in %.0f ms", OctreeMs)));
+    RebuildPlayerBotNavigationData(NavSys, L"as it was spawned");
+    return true;
+#else
+    return false;
+#endif
+}
+
+int32_t UAthenaNavSystem::RegisterPatrolPathNavigationInvokers(const TArray<AActor*>& PatrolPoints)
+{
+    TArray<AActor*> Far;
+    for (int32_t Index = 0; Index < PatrolPoints.Num(); ++Index)
+    {
+        AActor* const Point = PatrolPoints[Index];
+        AActor* const Next = PatrolPoints[(Index + 1) % PatrolPoints.Num()];
+        if (Point && Next && HasGeneratedPlayerBotNavigationData(Point->GetWorld())
+            && (Point->GetTransform().GetLocation() - Next->GetTransform().GetLocation()).Size() > PlayerBotInvokerGenerationRadius)
+        {
+            Far.AddUnique(Point);
+            Far.AddUnique(Next);
+        }
+    }
+    for (AActor* const Point : Far)
+    {
+        RegisterPlayerBotNavigationInvoker(Point);
+    }
+    return Far.Num();
+}
+
+bool UAthenaNavSystem::HasGeneratedPlayerBotNavigationData(UWorld* World)
+{
+    return World && PlayerBotNavData(World->GetNavigationSystem()) != nullptr;
+}
+
+bool UAthenaNavSystem::IsBuildingPlayerBotTilesAt(UWorld* World, const FVector& Location)
+{
+    const FIslandTiles& Island = IslandTiles;
+    ANavigationData* const NavData = World ? PlayerBotNavData(World->GetNavigationSystem()) : nullptr;
+    if (!NavData || Island.NavData.Get() != reinterpret_cast<UObject*>(NavData) || !GeneratorOf(NavData))
+    {
+        return false;
+    }
+    TArray<uint8_t> Waiting;
+    Waiting.AddZeroed(Island.Tiles.Num());
+    MarkWaitingTiles(NavData, Waiting);
+    const float RecastX = (-Location.X - Island.Params.Orig[0]) / Island.Params.TileWidth - static_cast<float>(Island.MinX);
+    const float RecastY = (-Location.Y - Island.Params.Orig[2]) / Island.Params.TileHeight - static_cast<float>(Island.MinY);
+    const float Reach = PlayerBotInvokerGenerationRadius / Island.Params.TileWidth;
+    for (int32_t Y = FMath::Max(FMath::FloorToInt(RecastY - Reach), 0); Y <= FMath::Min(FMath::FloorToInt(RecastY + Reach), Island.NumY - 1); ++Y)
+    {
+        for (int32_t X = FMath::Max(FMath::FloorToInt(RecastX - Reach), 0); X <= FMath::Min(FMath::FloorToInt(RecastX + Reach), Island.NumX - 1); ++X)
+        {
+            const float DX = static_cast<float>(X) + 0.5f - RecastX;
+            const float DY = static_cast<float>(Y) + 0.5f - RecastY;
+            const int32_t Index = Y * Island.NumX + X;
+            if (DX * DX + DY * DY <= Reach * Reach && (Island.Tiles[Index] == EIslandTile::Missing || Waiting[Index]))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void RegisterNavigationInvokerIn(TArray<FWeakObjectPtr>& Pawns, AActor* Pawn)
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = Pawn ? Pawn->GetWorld() : nullptr;
+    UNavigationSystem* const NavSys = World ? World->GetNavigationSystem() : nullptr;
+    if (!PlayerBotNavData(NavSys) && !(bPlayerBotNavDataQueued && PlayerBotNavDataWorld.Get() == reinterpret_cast<UObject*>(World)))
+    {
+        return;
+    }
+    // Before the build lock opens, RebuildPlayerBotNavigationData decides what the pawns are for.
+    const bool bRebuilt = PlayerBotNavDataPtr.Get() && PlayerBotNavDataRebuilt.Get() == PlayerBotNavDataPtr.Get();
+    if (!bRebuilt || IslandTiles.NavData.Get() == PlayerBotNavDataPtr.Get())
+    {
+        if (!bRebuilt || IslandTiles.Next < IslandTiles.Order.Num())
+        {
+            Pawns.Emplace(reinterpret_cast<UObject*>(Pawn));
+        }
+        return;
+    }
+    NavSys->RegisterNavigationInvoker(Pawn, PlayerBotInvokerGenerationRadius, PlayerBotInvokerRemovalRadius);
+#endif
+}
+
+void UAthenaNavSystem::RegisterPlayerBotNavigationInvoker(AActor* Pawn)
+{
+    RegisterNavigationInvokerIn(PlayerBotPawns, Pawn);
+}
+
+void UAthenaNavSystem::RegisterCreatureNavigationInvoker(AActor* Creature)
+{
+    RegisterNavigationInvokerIn(CreaturePawns, Creature);
+}
+
 void UAthenaNavSystem::RemoveNavigationLocks(UWorld* World, bool bMatchStarted, const wchar_t* When)
 {
 #if WITH_SERVER_CODE
@@ -1945,7 +3992,8 @@ void UAthenaNavSystem::RemoveNavigationLocks(UWorld* World, bool bMatchStarted, 
     for (TObjectIterator<AActor> It; It && !SpawnerClassName.IsNone(); ++It)
     {
         AActor* Actor = *It;
-        if (Actor->GetWorld() != World || Actor->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || Actor->GetClass()->GetFName() != SpawnerClassName)
+        // The class first: the world of each of a map's actors costs more than the walk itself.
+        if (Actor->GetClass()->GetFName() != SpawnerClassName || Actor->GetWorld() != World || Actor->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)))
         {
             continue;
         }
@@ -1991,6 +4039,19 @@ void UAthenaNavSystem::RemoveNavigationLocks(UWorld* World, bool bMatchStarted, 
         *NameOf(reinterpret_cast<UObject*>(NavSys)), When, OldBuildLock, OldOctreeLock, WasActive, Spawners, SpawnersClosed, SpawnedBots, Retried,
         bRelease ? Released : (OldBuildLock & ENavigationBuildLock::InitialLock) ? (bMatchStarted ? L"; RemoveNavigationLocks not found" : L"; left to the match's start") : L"",
         bRelease ? *FString::Printf(L" (build lock now 0x%X, IsInitialNavigationLockActive %d)", static_cast<int32_t>(NavSys->NavBuildingLockFlags), IsLockActive()) : L"");
+    // 13.00+: the navigation data the engine spawned for the bots, rebuilt once the game has released the lock.
+    RebuildPlayerBotNavigationData(NavSys, When);
+    if (bMatchStarted && PlayerBotNavDataWorld.Get() == reinterpret_cast<UObject*>(World))
+    {
+        if (static_cast<TArray<ANavigationData*>&>(NavSys->NavDataSet).Num() == 0)
+        {
+            UE_LOG(LogAthenaNavMesh, Error, TEXT("Battle Royale navigation: %s the match has a bot manager and no navigation data: the bots and henchmen won't move (%s)"), When, *DescribeNavigationData(World));
+        }
+        else if (ANavigationData* const NavData = PlayerBotNavData(NavSys))
+        {
+            UE_LOG(LogAthenaNavMesh, Log, TEXT("Battle Royale navigation: %s %s has %s"), When, *NameOf(reinterpret_cast<UObject*>(NavData)), *DescribePlayerBotTiles(World));
+        }
+    }
 #endif
 }
 

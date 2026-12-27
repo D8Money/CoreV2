@@ -1,5 +1,8 @@
 #include "pch.h"
 #include "Building/BuildingActor.h"
+#include "Building/BuildingSMActor.h"
+#include "Components/ShapeComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Finder.h"
 #include "FortKismetLibrary.h"
 #include "Hooks.h"
@@ -142,6 +145,71 @@ void ABuildingActor::PostInitializeComponentsHK(ABuildingActor* This)
     This->PostInitializeComponents();
 }
 
+bool ABuildingActor::ServerOnAttemptInteract(AFortPawn* InteractingPawn, bool bLongPress, UObject* InteractComponent, const FVector* InteractPoint, AFortPlayerController* RequestingPlayerController)
+{
+#if WITH_SERVER_CODE
+    // ETInteractionType::IT_Simple and IT_LongPress.
+    constexpr uint8_t InteractSimple = 1;
+    constexpr uint8_t InteractLongPress = 2;
+    static UClass* const InteractInterface = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortInteractInterface");
+    static UScriptStruct* const InteractionStruct = []() -> UScriptStruct*
+    {
+        UFunction* const Function = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortInteractInterface:ServerOnAttemptInteract");
+        UProperty* const Param = Function ? Function->FindPropertyByName(FName(L"InteractType", FNAME_Find)) : nullptr;
+        return Param && Param->GetClass()->HasAnyCastFlag(CASTCLASS_UStructProperty) ? static_cast<UStructProperty*>(Param)->Struct : nullptr;
+    }();
+    const auto Offset = [](const wchar_t* Name)
+    {
+        UProperty* const Member = InteractionStruct ? InteractionStruct->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+        return Member ? Member->GetOffset_ForInternal() : -1;
+    };
+    static const int32_t Size = InteractionStruct ? InteractionStruct->GetStructureSize() : -1;
+    static const int32_t TypeOffset = Offset(L"InteractionType");
+    static const int32_t PawnOffset = Offset(L"RequestingPawn");
+    static const int32_t ControllerOffset = Offset(L"RequestingPlayerController");
+    static const int32_t ComponentOffset = Offset(L"InteractComponent");
+    static const int32_t PointOffset = Offset(L"InteractPoint");
+    if (!InteractingPawn || !InteractInterface || Size <= 0 || Size > 0x80 || TypeOffset < 0 || PawnOffset < 0 || ComponentOffset < 0 || !Natives::UObject_GetInterfaceAddress
+        || !Finder::ResolveServerOnAttemptInteractLive())
+    {
+        return false;
+    }
+    void* const Interface = Natives::UObject_GetInterfaceAddress(reinterpret_cast<UObject*>(this), InteractInterface);
+    if (!Interface)
+    {
+        return false;
+    }
+
+    alignas(8) uint8_t InteractType[0x80] = {};
+    InteractType[TypeOffset] = bLongPress ? InteractLongPress : InteractSimple;
+    const FWeakObjectPtr Pawn(reinterpret_cast<UObject*>(InteractingPawn));
+    FMemory::Memcpy(InteractType + PawnOffset, &Pawn, sizeof(Pawn));
+    const int32_t UnreflectedPawnOffset = ComponentOffset - static_cast<int32_t>(sizeof(Pawn));
+    const int32_t AfterReflectedPawn = (ControllerOffset > PawnOffset ? ControllerOffset : PawnOffset) + static_cast<int32_t>(sizeof(Pawn));
+    if (UnreflectedPawnOffset >= AfterReflectedPawn)
+    {
+        FMemory::Memcpy(InteractType + UnreflectedPawnOffset, &Pawn, sizeof(Pawn));
+    }
+    if (RequestingPlayerController && ControllerOffset >= 0)
+    {
+        const FWeakObjectPtr PlayerController(reinterpret_cast<UObject*>(RequestingPlayerController));
+        FMemory::Memcpy(InteractType + ControllerOffset, &PlayerController, sizeof(PlayerController));
+    }
+    const FWeakObjectPtr Component(InteractComponent);
+    FMemory::Memcpy(InteractType + ComponentOffset, &Component, sizeof(Component));
+    if (PointOffset >= 0 && InteractPoint)
+    {
+        FMemory::Memcpy(InteractType + PointOffset, InteractPoint, sizeof(FVector));
+    }
+
+    using FServerOnAttemptInteract = bool (*)(void* This, const void* InteractType);
+    void** const VTable = *static_cast<void***>(Interface);
+    return reinterpret_cast<FServerOnAttemptInteract>(VTable[Natives::IFortInteractInterface_ServerOnAttemptInteractIndex])(Interface, InteractType);
+#else
+    return false;
+#endif
+}
+
 float ABuildingActor::GetHealth() const
 {
     Reflection::FParams Params(StaticFunction_GetHealth());
@@ -152,6 +220,51 @@ FVector ABuildingActor::GetCentroid() const
 {
     Reflection::FParams Params(StaticFunction_GetCentroid());
     return Params.Call(const_cast<ABuildingActor*>(this)) ? Params.Take<FVector>(L"ReturnValue") : FVector();
+}
+
+bool ABuildingActor::IsDestroyedByPlacementOf(const ABuildingSMActor* Piece, const FTransform& PieceTransform) const
+{
+    if (!bDestroyOnPlayerBuildingPlacement)
+    {
+        return false;
+    }
+    // UBuildingStructuralSupportSystem::CheckStaticGeometryCollision (14.10 0x22CB0E0, 21.40 0x1496BFF60) sweeps the piece's
+    // box over every object type and lists each building it hits that has this flag, whichever component was hit.
+    // Creative's TV (BP_Creative_TV_Stream: this flag, no bUseCentroidForBlockBuildingsCheck, two spheres as wide as its View
+    // Distance, 10 m and up, that only overlap pawns) is so listed for every piece built within its view distance (#1225).
+    // The server's step that destroys the listed ones is stripped, so whether Epic's looks at more than the flag can't be
+    // read; best guess: an actor with such a trigger is only in the way of a piece that meets one of its other components.
+    // The trigger's own bounds don't say whether it was the one hit: the TV's spheres report their mesh's (14.10).
+    const UStaticMeshComponent* const PieceMesh = Piece ? static_cast<UStaticMeshComponent*>(const_cast<ABuildingSMActor*>(Piece)->StaticMeshComponent) : nullptr;
+    const UStaticMesh* const Mesh = PieceMesh ? static_cast<UStaticMesh*>(const_cast<UStaticMeshComponent*>(PieceMesh)->StaticMesh) : nullptr;
+    const FBox PieceBox = Mesh ? Mesh->GetBoundingBox().TransformBy(PieceTransform) : FBox();
+    if (!PieceBox.IsValid || !UPrimitiveComponent::FindStaticFunction_GetCollisionResponseToChannel())
+    {
+        return true;
+    }
+    constexpr uint8_t PawnChannel = 2;
+    constexpr uint8_t BlockResponse = 2;
+    bool bHasTrigger = false;
+    const TArray<UActorComponent*> Components = GetComponentsByClass(UPrimitiveComponent::StaticClass());
+    for (UActorComponent* Component : Components)
+    {
+        UPrimitiveComponent* const Primitive = static_cast<UPrimitiveComponent*>(Component);
+        if (!Primitive)
+        {
+            continue;
+        }
+        if (Primitive->IsA(UShapeComponent::StaticClass()) && Primitive->GetCollisionResponseToChannel(PawnChannel) != BlockResponse)
+        {
+            bHasTrigger = true;
+            continue;
+        }
+        const FBoxSphereBounds& Bounds = Primitive->GetBounds();
+        if (PieceBox.Intersect(FBox(Bounds.Origin - Bounds.BoxExtent, Bounds.Origin + Bounds.BoxExtent)))
+        {
+            return true;
+        }
+    }
+    return !bHasTrigger;
 }
 
 static UProperty* BaseLocToPivotOffsetProperty()

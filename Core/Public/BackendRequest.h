@@ -33,6 +33,13 @@ namespace BackendRequest
     void GetContent(FString What, FString Path, FString ClientId, FString Secret, FOnContent OnContent, bool bNotFoundIsAnswer = false);
     void PostContent(FString What, FString Path, FString Body, FString ClientId, FString Secret, FOnContent OnContent);
 
+    // PostJson for a report that must not get lost: OnReport also hears whether the request may have reached the backend.
+    // bSent false: it didn't (no connection, or no token), so sending it again can't count it twice.
+    using FOnReport = TFunction<void(uint32_t Status, bool bSent, const FString& Body)>;
+    void PostReport(FString What, FString Path, FString Body, FString ClientId, FString Secret, FOnReport OnReport);
+    // PostReport with another verb (DELETE), and with headers of its own ("Name: value", lines apart by \r\n).
+    void SendReport(const wchar_t* Verb, FString What, FString Path, FString Body, FString Headers, FString ClientId, FString Secret, FOnReport OnReport);
+
     // The value of a top-level "Name": "..." or "Name": number/true/false/null in a JSON object, as text (a string's
     // without its quotes, its escapes left in), or "" when it has none.
     FString JsonField(const FString& Json, const wchar_t* Name);
@@ -40,6 +47,10 @@ namespace BackendRequest
     // The first "Name": "..." of a JSON object, unescaped (JsonField leaves a string's escapes in and ends it at an
     // escaped quote): the links service's texts.
     FString JsonText(const FString& Json, const wchar_t* Name);
+
+    // An MCP account id is 32 hex digits (an invalid id's ToString is "INVALID"): for one
+    // that goes into a request.
+    bool IsAccountId(const FString& Id);
 
     // The links service's path of an island code, which may name a version ("1234-5678-9012?v=3", 11.01 0x1758AE0);
     // empty for anything else a client sent.

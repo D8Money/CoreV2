@@ -64,14 +64,21 @@ public:
     DefineBitfieldUProperty(bCanBeDamaged)
     DefineBitfieldUProperty(bActorEnableCollision)
     DefineBitfieldUProperty(bAllowReceiveTickEventOnDedicatedServer)
+    // Set as DestroyActor begins, before EndPlay.
+    DefineBitfieldUProperty(bActorIsBeingDestroyed)
+    static bool HasActorIsBeingDestroyed() { return Member_bActorIsBeingDestroyed.IsAvailable(); }
     DefineUProperty(FName, NetDriverName)
+    DefineUProperty(float, CustomTimeDilation)
     DefineUProperty(TEnumAsByte<ENetRole>, Role)
     static ptrdiff_t RoleOffset() { return Member_Role.GetOffsetChecked(); }
     DefineUProperty(TEnumAsByte<ENetRole>, RemoteRole)
     DefineUProperty(AActor*, Owner)
+    // The actors this one owns. AActor::SetOwner and the destruction of an owned actor keep it up to date.
+    DefineOptionalUProperty(TArray<AActor*>, Children)
     // The pawn responsible for what the actor does (a game mode's is the one its spawns are instigated by).
     DefineUProperty(APawn*, Instigator)
     DefineUProperty(int32_t, NetTag)
+    DefineUProperty(TArray<FName>, Tags)
     DefineUProperty(float, NetUpdateFrequency)
     DefineUProperty(float, MinNetUpdateFrequency)
     DefineOptionalUProperty(float, NetCullDistanceSquared)
@@ -80,6 +87,9 @@ public:
     DefineNativeMember(TEnumAsByte<ENetDormancy>, NetDormancy, AActor_NetDormancy)
     DefineNativeBitfield(bActorInitialized, AActor_bActorInitialized, Natives::AActor_bActorInitializedMask)
     DefineUProperty(USceneComponent*, RootComponent)
+    // The components a level saved with this one actor. The garbage collector finds them through it.
+    DefineOptionalUProperty(TArray<UActorComponent*>, InstanceComponents)
+    static bool HasInstanceComponents() { return Member_InstanceComponents.IsAvailable(); }
     // What AActor::EndPlay broadcasts as the actor leaves play (FActorEndPlaySignature: Actor, EndPlayReason): destroyed
     // (AActor::Destroyed routes EndPlay before its OnDestroyed, while the actor is still valid), or its level or world
     // going away. Sparse from 8.20 (SparseDelegate.h), as is OnDestroyed.
@@ -87,6 +97,9 @@ public:
     // What AActor::Destroyed broadcasts as the actor goes (one parameter, DestroyedActor), after the class's own
     // Destroyed (a player state's takes it out of the game state's PlayerArray first).
     DefineDynamicMulticastDelegateUProperty(OnDestroyed)
+    // What AActor::DispatchPhysicsCollisionHit broadcasts for each physics hit of a body that notifies them
+    // (FActorHitSignature: SelfActor, OtherActor, NormalImpulse, Hit).
+    DefineDynamicMulticastDelegateUProperty(OnActorHit)
     DefineUFunction(GetTransform)
     DefineUFunction(GetActorBounds)
     DefineUFunction(K2_SetActorLocation)
@@ -105,13 +118,17 @@ public:
     DefineUFunction(K2_SetActorRelativeLocation)
     DefineUFunction(K2_DetachFromActor)
     DefineUFunction(K2_DestroyActor)
+    DefineUFunction(SetLifeSpan)
     DefineUFunction(GetComponentsByClass)
     // UE 4.24 (11.00) reflects it as K2_GetComponentsByClass; GetComponentsByClass is C++-only from then on.
     DefineUFunction(K2_GetComponentsByClass)
     DefineUFunction(GetDistanceTo)
+    DefineUFunction(GetGameTimeSinceCreation)
     DefineUFunction(IsOverlappingActor)
 
     ENetRole GetRemoteRole() const { return RemoteRole; }
+    // Destroys the actor after InLifespan seconds, 0 for never.
+    void SetLifeSpan(float InLifespan);
     AActor* GetOwner() const { return Owner; }
     bool IsNetStartupActor() const { return bNetStartup; }
     bool IsActorInitialized() const { return bActorInitialized; }
@@ -157,6 +174,8 @@ public:
     FVector GetVelocity() const;
     // The distance between the two actors' locations, in cm; 0 without OtherActor.
     float GetDistanceTo(const AActor* OtherActor) const;
+    // The seconds since the actor was made, in the world's time; 0 on builds without it.
+    float GetGameTimeSinceCreation() const;
     bool IsOverlappingActor(const AActor* Other) const;
     float GetNetPriority(const FVector& ViewPos, const FVector& ViewDir, AActor* Viewer, AActor* ViewTarget, UActorChannel* InChannel, float Time, bool bLowBandwidth);
     bool GetNetDormancy(const FVector& ViewPos, const FVector& ViewDir, AActor* Viewer, AActor* ViewTarget, UActorChannel* InChannel, float Time, bool bLowBandwidth);

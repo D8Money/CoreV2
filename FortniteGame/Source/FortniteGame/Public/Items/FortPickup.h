@@ -139,6 +139,7 @@ class AFortPickup : public AActor
     DefineUFunction(OnRep_PickupLocationData)
     // From 4.0: what the movement component's OnProjectileStop calls on the server (PostInitializeComponents binds it).
     DefineUFunction(OnServerStopCallback)
+    DefineUFunction(OnServerBounceCallback)
 
 public:
     DefineUStructProperty(FFortItemEntry, PrimaryPickupItemEntry)
@@ -146,7 +147,8 @@ public:
     DefineUStructProperty(FFortPickupLocationData, PickupLocationData)
     static bool HasPickupLocationData() { return Member_PickupLocationData.IsAvailable(); }
     DefineUProperty(FGuid, OptionalMissionGuid)
-    DefineUProperty(int32_t, OptionalOwnerID)
+    // A WorldPlayerId, narrowed with it: an int16 in 12.60 (CL-13315662 FPropertyParams 0x7FF61D4C2500, +0x452).
+    DefineNarrowedUProperty(int32_t, int16_t, OptionalOwnerID)
     DefineUProperty(AFortPawn*, PawnWhoDroppedPickup)
     DefineUProperty(UProjectileMovementComponent*, MovementComponent)
     DefineBitfieldUProperty(bPickedUp)
@@ -163,6 +165,9 @@ public:
     // From 4.0: whether the pickup merges into one of the same stack near it when its toss completes (its movement's
     // OnProjectileStop, OnServerStopCallback). Server code alone reads it; 21.40 sets it with SetCombinePickupsWhenTossCompletes.
     DefineUProperty(bool, bCombinePickupsWhenTossCompletes)
+    // GetFlyTime's. Not in 7.40's image; 12.40 and 12.50 reflect both (12.50 +0x4B0 and +0x4AC).
+    DefineBitfieldUProperty(bForceDefaultFlyTime)
+    DefineUProperty(float, DefaultFlyTime)
     // From 4.5: bumped on the server when the pickup lands with its landed sound, so clients that don't simulate its
     // movement play the sound too (OnRep_ServerImpactSoundFlash, 4.5 0xDC2B50, 5.40 0xFA20A0: the movement's
     // bSimulationEnabled off, as a pickup with bClientUseInterpolationOnly has it on clients, 5.40 0xFA817E, and a
@@ -229,6 +234,16 @@ public:
     // bDestroyPickup (9.10+): false keeps the pickup in the world, as AFortPickupCreative::GivePickupToPawn(Pawn, false)
     // asks. Earlier builds' give has no such parameter and always destroys it.
     void GivePickupTo(IFortInventoryOwnerInterface* InventoryOwner, bool bDestroyPickup = true);
+    // 21.40's: the give itself, the pickup stays.
+    void GivePickupToOwner(IFortInventoryOwnerInterface* InventoryOwner);
+    // Gives PlayerController what is still flying to Pawn, as its arrival would (Core's; the build's own is a pawn virtual,
+    // see AFortPlayerControllerAthena::DropInventoryOnDeath). The number given.
+    static int32_t GiveIncomingPickups(AFortPawn* Pawn, AFortPlayerController* PlayerController);
+    // Core's, for an actor that is picked up without an AFortPickup (a Gas Can). The first drops the held item when ItemEntry has no
+    // room, as a pickup's swap does, and says whether it did; the second gives ItemEntry with that swap, what doesn't fit goes down
+    // at the pawn.
+    static bool DropHeldItemForSwap(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry);
+    static bool GiveItemEntryToPlayer(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry);
     void SetOptionalMissionGuid(const FGuid& InMissionGuid);
     void OnRep_PickupLocationData();
 
@@ -243,8 +258,11 @@ public:
     // sound for bumps ServerImpactSoundFlash.
     void OnServerBounceCallback(const FHitResult& Hit, const FVector& ImpactVelocity);
 
-    // 21.40's name (its signature isn't in the exports): a pickup's fly time to a pawn, from the game data's PickupSplineCurve.
-    static float CalculateItemFlyTime();
+    // 21.40's (0x14A296A80; 12.50 0x1FF1BB0): the pickup's fly time to a pawn, from the game data's PickupSplineCurve, or
+    // its DefaultFlyTime where bForceDefaultFlyTime says so or the curve is missing. What SetPickupTarget takes for a fly
+    // time of 0 or less. (21.40's static CalculateItemFlyTime(BaseFlyTime, Index, NumPickups), 0x14A2836A0, is another
+    // function: the stagger of several pickups.)
+    float GetFlyTime() const;
     // Core's: the half height of a spawned pickup's collision (its root capsule), where it rests over a floor.
     static float GetCollisionHalfHeight();
     // Core's: the radius of a spawned pickup's collision (its root capsule), how far its middle stays from a wall.
@@ -252,6 +270,8 @@ public:
     static ptrdiff_t PrimaryPickupItemEntryOffset();
     static ptrdiff_t PickedUpOffset();
     static void HookVTables();
+    // From 10.00, once Finder::ResolveVehicleShareLive proved GivePickupToOwner's slot, the one before GivePickupTo.
+    static void HookGivePickupToOwner();
     // Core's OnServerStopCallback in the build's UFunction (4.0 on) or as a native of its own (before 4.0), its
     // OnServerBounceCallback (4.5 on) and HandleCombineTargetPickupAttempted. At boot, after
     // Finder::ResolveClassFunctionMap.
@@ -275,4 +295,5 @@ private:
     DECLARE_FUNCTION(execHandleCombineTargetPickupAttempted);
 
     static void GivePickupToHK(AFortPickup* This, IFortInventoryOwnerInterface* InventoryOwner, bool bDestroyPickup);
+    static void GivePickupToOwnerHK(AFortPickup* This, IFortInventoryOwnerInterface* InventoryOwner);
 };

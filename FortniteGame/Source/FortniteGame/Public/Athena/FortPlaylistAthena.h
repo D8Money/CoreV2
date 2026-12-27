@@ -12,6 +12,7 @@
 #include "UObject/Object.h"
 
 class UDataTable;
+class UFortSupplyDropInfo;
 class UPlaylistUserOptions;
 class UWorld;
 
@@ -38,6 +39,12 @@ public:
     static bool HasConditionalAssetsToLoad() { return Member_ConditionalAssetsToLoad.IsAvailable(); }
 };
 
+// What kind of game a playlist is. Social is Party Royale's (Playlist_Papaya*, 12.50+).
+class EFortGameType
+{
+    DefineUnrealEnum(EFortGameType, FortniteGame)
+};
+
 // A playlist's settings as a data asset (from 3.5, where it replaced AFortAthenaPlaylistBase and the game mode's
 // PlaylistDataTables). AFortGameStateAthena::SetCurrentPlaylistId (3.5.1 0x9FA020) looks the match's up by its id and
 // keeps it as CurrentPlaylistData (from 6.01 in CurrentPlaylistInfo, an FPlaylistPropertyArray); ApplyPlaylistDataTables
@@ -56,6 +63,9 @@ public:
     // Endgame: the villains are VillainTeamNum past it).
     DefineUProperty(uint8_t, DefaultFirstTeam)
     static bool HasDefaultFirstTeam() { return Member_DefaultFirstTeam.IsAvailable(); }
+    // EFriendlyFireType: Off 0, On 1.
+    DefineUProperty(uint8_t, FriendlyFireType)
+    static bool HasFriendlyFireType() { return Member_FriendlyFireType.IsAvailable(); }
     // The name as text, from whichever class the build keeps PlaylistName in: UFortPlaylist's from 4.4, else
     // UFortPlaylistAthena's (3.5 to 4.2). "none" where neither has it, so nothing here goes through a checked accessor
     // that isn't there (4.1's first run stopped on UFortPlaylist's lookup).
@@ -73,6 +83,9 @@ public:
     // (Apollo_POI_Agency_MANG, the spy bases' and small POIs' *_MANG levels: BP_MANG_Spawner, the patrol paths).
     DefineUProperty(TArray<TAssetPtr<UWorld>>, AdditionalLevelsServerOnly)
     static bool HasAdditionalLevelsServerOnly() { return Member_AdditionalLevelsServerOnly.IsAvailable(); }
+    // Above 0, the seconds between garbage collections with this playlist, which the game mode sets as it loads (13.20
+    // +0x3B0, 0x1DC9933). 13.00: Creative's and the Playground's 900, Party Royale's 300; Battle Royale's have none.
+    DefineOptionalUProperty(float, GarbageCollectionFrequency)
     // 8.51+ (+0x170): the asset lists the playlist brings under the runtime options' PlaylistConditionalFlags.
     // Playlist_PlaygroundV2's Conditional_BR_Portal_Group: BR_Portals_Enabled streams the hub's Battle Royale rifts
     // (PG_Island_GroupMaster_BR_Portals), BR_Portals_Disabled their closed copy.
@@ -86,6 +99,8 @@ public:
     TArray<FString> GetAdditionalLevelPackageNames() const;
     // The package names of AdditionalLevelsServerOnly (empty before 12.00; Core's name, 21.40 names none).
     TArray<FString> GetAdditionalLevelServerOnlyPackageNames() const;
+    DefineUProperty(TArray<TAssetPtr<UFortSupplyDropInfo>>, SupplyDropInfoList)
+    static bool HasSupplyDropInfoList() { return Member_SupplyDropInfoList.IsAvailable(); }
     DefineUProperty(TAssetPtr<UDataTable>, LootTierData)
     DefineUProperty(TAssetPtr<UDataTable>, LootPackages)
     static bool HasLootTables() { return Member_LootTierData.IsAvailable() && Member_LootPackages.IsAvailable(); }
@@ -154,7 +169,12 @@ class EAthenaWinCondition
 {
     DefineUnrealEnum(EAthenaWinCondition, FortniteGame)
     DefineUEnumValue(LastManStanding)
+    DefineUEnumValue(TimedTeamFinalFight)
     DefineUEnumValue(FirstToGoalScore)
+    DefineUEnumValue(TimedLastMenStanding)
+    DefineUEnumValue(MutatorControlled)
+    DefineUEnumValue(MutatorControlledGoalScore)
+    DefineUEnumValue(MutatorControlledChinaSupported)
 };
 
 // A FirstToGoalScore playlist's scoring (from 4.4): the score that wins and the points of each scoring event, whose
@@ -199,6 +219,10 @@ public:
     // OnRep_Kills), and AFortGameModeAthena's Tick sorts the teams by score and ends the match for the first at GoalScore
     // (5.30 0xC006E0 and 0xBD9E80: the team places, ClientNotifyWon, StartEndGamePhase's end).
     DefineUProperty(EAthenaWinCondition, WinConditionType)
+    static bool HasWinConditionType() { return Member_WinConditionType.IsAvailable(); }
+    // The circle after which the storm stops and the playlist's timer runs, -1 for none.
+    DefineUProperty(int32_t, LastSafeZoneIndex)
+    static bool HasLastSafeZoneIndex() { return Member_LastSafeZoneIndex.IsAvailable(); }
     DefineUStructProperty(FWinConditionScoreData, ScoringData)
     static bool HasScoringData() { return Member_WinConditionType.IsAvailable() && Member_ScoringData.IsAvailable(); }
     bool IsScoringPlaylist() const { return HasScoringData() && WinConditionType == EAthenaWinCondition::GetFirstToGoalScore(); }
@@ -206,12 +230,26 @@ public:
     // isn't None; IsRespawningAllowed (0xA19780) reads it again for InfiniteRespawnExceptStorm.
     DefineUProperty(EAthenaRespawnType, RespawnType)
     static bool HasRespawnType() { return Member_RespawnType.IsAvailable(); }
+    static ptrdiff_t RespawnTypeOffset() { return HasRespawnType() ? Member_RespawnType.GetOffsetChecked() : -1; }
     // How far over the death a respawning player comes back (from 5.41, and still the playlist's own on 6.01 and 6.02).
     // 6.00's Playlist_Playground has its game data's row Playground.RespawnHeight, 15000. Only the server read it: the
     // client builds keep no reader (6.00's AFortGameModeAthena::SpawnDefaultPawnFor_Implementation, 0xC35C70, is the
     // stripped stub, and nothing else in the game mode's or the controller's code takes the member's address).
     DefineUStructProperty(FScalableFloat, RespawnHeight)
+    // How long an eliminated player waits (Respawn.RespawnTime).
+    DefineUStructProperty(FScalableFloat, RespawnTime)
+    static bool HasRespawnTime() { return Member_RespawnTime.IsAvailable(); }
     static bool HasRespawnHeight() { return Member_RespawnHeight.IsAvailable(); }
+    // Whether the match's average MMR counts for its AI (13.40's UFortAthenaAISpawnerDataComponent_SkillsetBase::OnSpawned).
+    DefineBitfieldUProperty(bUsePlayerRating)
+    bool UsesPlayerRating() const { return Member_bUsePlayerRating.IsAvailable() && bUsePlayerRating; }
+    // Whether the match gives XP, and what its XP events are multiplied by; UFortKismetLibrary::IsXPSystemEnabledForWorld
+    // wants the first set and the second above 0. 13.30: off for Horde Rush, Battle Lab and Playground among others, and 0 for
+    // Wild West (its AthenaPlaylistXpToggle row) and Party Royale.
+    DefineBitfieldUProperty(bRewardsAllowXPProgression)
+    static bool HasRewardsAllowXPProgression() { return Member_bRewardsAllowXPProgression.IsAvailable(); }
+    DefineUStructProperty(FScalableFloat, InMatchXPRewardScalar)
+    static bool HasInMatchXPRewardScalar() { return Member_InMatchXPRewardScalar.IsAvailable(); }
     // Set on Playground (4.5's Playlist_Playground, unlike Solo, Duo, Squad and 50v50): the match makes no progress on
     // the profile's quests, the battle pass and daily challenges. The build reads it only for the playlist's context
     // tags (4.5 AFortGameStateAthena::GetAthenaPlaylistContextTags, 0xA6A670); the quest progress the server sent from
@@ -237,6 +275,13 @@ public:
     // Playground with its island tools (6.x).
     DefineBitfieldUProperty(bEnableCreativeMode)
     static bool HasEnableCreativeMode() { return Member_bEnableCreativeMode.IsAvailable(); }
+    // An EFortGameType of four bytes (13.40 +0x3C: its underlying property is an int).
+    DefineOptionalUProperty(int32_t, GameType)
+    // Party Royale's. False on a build without the property or the value.
+    bool IsSocialGameType() const { return Member_GameType.IsAvailable() && GameType >= 0 && GameType < Reflection::InvalidEnumValue && EFortGameType::StaticEnumInfo().GetValueName(static_cast<uint8_t>(GameType)) == L"Social"; }
+    // Off only on Party Royale's playlists (Playlist_Papaya*; 13.00's and 13.20's paks): no pickaxe there.
+    DefineBitfieldUProperty(bRequirePickaxeInStartingInventory)
+    static bool HasRequirePickaxeInStartingInventory() { return Member_bRequirePickaxeInStartingInventory.IsAvailable(); }
 };
 
 // One of a match's changes to its playlist's properties (from 6.01), an item of FPlaylistPropertyArray: the property

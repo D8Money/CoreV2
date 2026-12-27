@@ -5,6 +5,7 @@
 #include "Math/Transform.h"
 #include "ObjectLayout.h"
 #include "Reflection.h"
+#include "UObject/AssetPtr.h"
 #include "UObject/Stack.h"
 
 class ULevelStreaming;
@@ -33,9 +34,18 @@ class EDynamicFoundationEnabledState
 // FoundationEnabledState, which are no longer replicated themselves.
 struct FDynamicBuildingFoundationRepData
 {
-    FVector Translation;
-    FQuat Rotation;
-    uint8_t EnabledState;
+    DefineUnrealStruct(FDynamicBuildingFoundationRepData, FortniteGame)
+
+public:
+    DefineUProperty(FVector, Translation)
+    DefineUProperty(uint8_t, EnabledState)
+
+    void SetRotation(const FQuat& NewRotation);
+
+private:
+    // Rotation: an FQuat until 13.20 (CL-13777676) makes it an FRotator (0x30 -> 0x1C bytes, Rotation first).
+    static inline Reflection::FMemberInfo Member_Rotation{ &StaticReflectionOwner, TEXT("Rotation"), sizeof(FQuat), Reflection::EMemberKind::Value };
+    static inline Reflection::FMemberInfo Member_RotationRotator{ &StaticReflectionOwner, TEXT("Rotation"), sizeof(FRotator), Reflection::EMemberKind::Value };
 };
 
 // A building's or a POI's plot: its static mesh is the plot, and the level it streams in (a building or POI sublevel,
@@ -53,14 +63,17 @@ class ABuildingFoundation : public ABuildingSMActor
 public:
     // The streamed level's package (/Temp/Game/Athena/Maps/POI/Athena_POI_City_001_43); None until it streams.
     DefineUProperty(FName, LevelToStream)
+    // The levels the plot picks from, set even while the plot is off.
+    DefineUProperty(TArray<FSoftObjectPtr>, AdditionalWorlds)
+    static bool HasAdditionalWorlds() { return Member_AdditionalWorlds.IsAvailable(); }
     // The plot's box in the foundation's space. Present on every build; it is the only bounds Core reads. (The
     // editor-built FoundationBasedBoundingBox it sat beside until 3.0 became the transient
     // StreamingData.BoundingBox (FBuildingFoundationStreamingData) in 3.1, so Core declares neither.)
     DefineUProperty(FBox, StreamingBoundingBox)
     // The world manager's conditional foundation quota picks which of these stream; the plot's own PostUpdate skips them.
     DefineBitfieldUProperty(bConditionalFoundation)
-    // 12.21+ (replicated, OnRep_ServerStreamedInLevel): the server has the plot's level. OnLevelStreamedIn sets it and
-    // nothing in the build clears it. Absent on older builds: check Member_bServerStreamedInLevel.IsAvailable().
+    // From 9.41 at the latest (replicated, OnRep_ServerStreamedInLevel): the server has the plot's level. OnLevelStreamedIn
+    // sets it and nothing in the build clears it. Absent on older builds: check Member_bServerStreamedInLevel.IsAvailable().
     DefineBitfieldUProperty(bServerStreamedInLevel)
     // From 6.00 (EDynamicFoundationType).
     DefineUProperty(uint8_t, DynamicFoundationType)
@@ -73,7 +86,7 @@ public:
     DefineUProperty(EDynamicFoundationEnabledState, FoundationEnabledState)
     // 9.30: what replicates the transform and the state, with OnRep_DynamicFoundationRepData (0x1B6EED0 -> 0x12B16E0),
     // which takes the place of both OnReps.
-    DefineUProperty(FDynamicBuildingFoundationRepData, DynamicFoundationRepData)
+    DefineUStructProperty(FDynamicBuildingFoundationRepData, DynamicFoundationRepData)
     static bool HasDynamicFoundationRepData() { return Member_DynamicFoundationRepData.IsAvailable() && FindStaticFunction_OnRep_DynamicFoundationRepData(); }
     static bool HasFoundationEnabledState()
     {
@@ -84,8 +97,9 @@ public:
     {
         return (Member_bFoundationEnabled.IsAvailable() && FindStaticFunction_OnRep_FoundationEnabled()) || HasFoundationEnabledState();
     }
-    // The level streaming object for the plot's level, once StreamInMyBuilding has made it.
+    // The level streaming object for the plot's level, once StreamInMyBuilding has made it. 1.7.2 and 1.8 don't have it.
     DefineUProperty(ULevelStreaming*, LevelStreamInfo)
+    static bool HasLevelStreamInfo() { return Member_LevelStreamInfo.IsAvailable(); }
     // Unreflected (21.40's names; Finder::ResolveBuildingFoundationLive): the transform has been set, and the plot's
     // PostUpdate has run.
     DefineNativeBitfield(bTransformSet, ABuildingFoundation_bTransformSet, Natives::ABuildingFoundation_bTransformSetMask)
@@ -116,6 +130,11 @@ public:
 
     DECLARE_FUNCTION(execSetDynamicFoundationTransform);
     DECLARE_FUNCTION(execSetDynamicFoundationEnabled);
+
+    // Core's: the level of a plot turned on in the match is shown (its ULevelStreaming's OnLevelShown, bound in
+    // SetDynamicFoundationEnabled).
+    void OnDynamicLevelShown();
+    DECLARE_FUNCTION(execOnDynamicLevelShown);
 
     // From 6.00: SetDynamicFoundationTransform's native, and from 6.20 SetDynamicFoundationEnabled's, where the build's
     // is the empty stub. Nothing on older builds.

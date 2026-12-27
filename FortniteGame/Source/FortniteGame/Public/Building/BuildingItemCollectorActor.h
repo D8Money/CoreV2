@@ -12,7 +12,10 @@
 
 #include <cstdint>
 
+class AFortPawn;
+class AFortPickup;
 class AFortPlayerController;
+class UFortItemDefinition;
 class UFortVehicleItemDefinition;
 class UFortWorldItemDefinition;
 struct FTransform;
@@ -86,6 +89,10 @@ public:
     DefineUProperty(float, LootTossConeHalfAngle)
     DefineUProperty(float, LootTossSpeed)
     DefineUProperty(bool, bTossOnGround)
+    // Set on Party Royale's machines (14.00's B_Papaya_VendingMachine), off on B_Athena_VendingMachine: a weapon comes with
+    // ammo of its own, and a player who carries that weapon already gets the ammo alone (best guess, see GrantOutput).
+    DefineBitfieldUProperty(bSpawnAmmoOnlyWhenCarryingWeapon)
+    static bool HasSpawnAmmoOnlyWhenCarryingWeapon() { return Member_bSpawnAmmoOnlyWhenCarryingWeapon.IsAvailable(); }
     // Replicated: the inputs' InputCount level, and a vending machine's rarity (its screen and lights: StartingSeedValue
     // of UpdateCollectorsActiveItem, 0 Common to 4 Legendary). BeginPlay sets it to 0 (0xA84BEA); nothing else does.
     DefineUProperty(int32_t, StartingGoalLevel)
@@ -96,6 +103,11 @@ public:
     // ItemCollectorHandle row's).
     DefineUProperty(bool, bUseInstanceLootValueOverrides)
     DefineUStructArrayProperty(FFortItemQuantityPair, OverrideOutputItems)
+    static bool HasInstanceOverrideItems() { return Member_bUseInstanceLootValueOverrides.IsAvailable() && Member_OverrideOutputItems.IsAvailable(); }
+    // Broadcast in place of the pickups when a Blueprint binds it, with (InteractingController, InputItem).
+    DefineUProperty(FMulticastScriptDelegate, ManualOutputOverride)
+    // Epic's spelling. CheckDepositGoalReached gives the output after this time, or at once when it is 0.
+    DefineUProperty(float, DespensingDelayTime)
     // From 8.20: broadcast for each pickup the collector gives. B_Athena_VendingMachine binds PickupSpawned_Bind to it,
     // which counts the pickups and, at MaxItemsToSpawn (Default.VendingMachine.MaxItemsToDrop, 1), plays DoVendDeath and
     // destroys the machine.
@@ -109,6 +121,9 @@ public:
     DefineUFunction(SetLootSpawnWorldTransformOverride)
 
     static bool HasOutputItems() { return Member_ItemCollections.IsAvailable() && Member_StartingGoalLevel.IsAvailable() && FCollectorUnitInfo::StaticStruct(); }
+    // ItemSelectionHandle (21.40's name, unreflected): the FDelegateHandle that leads the collector's members, 0x20 before
+    // ItemCollectorBehavior (6.21 +0x740). -1 without the 6.20+ members.
+    static int32_t ItemSelectionHandleOffset() { return Member_ItemCollectorHandle.IsAvailable() && Member_ItemCollectorBehavior.IsAvailable() ? Member_ItemCollectorBehavior.GetOffsetChecked() - 0x20 : -1; }
     // The collector's ItemCollectorHandle row, or null (no handle on this build, or none set).
     const FItemCollectorRow* GetItemCollectorRow() const;
 
@@ -128,6 +143,9 @@ public:
     // 6.20, BeginPlay's call of FinishItemSelectionSetup (the client half the builds keep) goes through
     // FinishItemSelectionSetupHK, for the collectors that begin play after the match's machines were set up.
     static void HookVTables();
+    // Save the World: the BluGlo pylons' output (ManualOutputOverride): GrantOutput's slot from 11.00, before it the two
+    // branches of CheckDepositGoalReached.
+    static void HookCampaignVTables();
 
 private:
     // LootSpawnWorldTransformOverride when bUseLootSpawnWorldTransformOverride is set, else null (12.50+; both
@@ -136,15 +154,18 @@ private:
     // GrantOutput's vehicle branch (12.50+): VehicleItem's VehicleActorClass spawned at SpawnTransform, then
     // VehicleSpawned broadcast with it. Core's name: the server code isn't in any client build.
     bool SpawnVehicleOutput(UFortVehicleItemDefinition* VehicleItem, const FTransform& SpawnTransform);
+    // GrantOutput's ammo for a weapon (bSpawnAmmoOnlyWhenCarryingWeapon), null for one without ammo of its own (a
+    // grenade, a fishing rod) or none to spawn. Core's name, as above.
+    AFortPickup* SpawnAmmoOutput(UFortItemDefinition* ItemDefinition, const FVector& Location, AFortPawn* Pawn);
     // A collector beginning play once the playlist's tables are applied (a Playground playset's, streamed with its level):
     // the build's FinishItemSelectionSetup, then the server half (AFortAthenaMapInfo::SetUpLateVendingMachine).
     static void FinishItemSelectionSetupHK(ABuildingItemCollectorActor* This);
-    // Its OverrideItemsTable's items for the inputs, in row order. False when the row doesn't override the loot.
-    bool ApplyOverrideItems(const FItemCollectorRow& Row);
-    // Its OverrideOutputItems for the inputs, in order. False when the collector doesn't use its instance overrides.
-    bool ApplyInstanceOverrideItems();
     // 11.00+: GrantOutput's stripped virtual slot.
     static void GrantOutputHK(ABuildingItemCollectorActor* This, AFortPlayerController* PlayerController, UFortWorldItemDefinition* InputItem);
+    // Before 11.00: the output timer's stripped Execute and ExecuteIfSafe, and the undelayed output.
+    static void HookGrantOutputTimer();
+    static inline void (*OnReachedDepositGoalOG)(ABuildingItemCollectorActor*, AFortPlayerController*, UFortWorldItemDefinition*) = nullptr;
+    static void OnReachedDepositGoalCall(ABuildingItemCollectorActor* This, AFortPlayerController* PlayerController, UFortWorldItemDefinition* InputItem);
     static void GrantOutputDelegateExecuteHK(void* DelegateInstance);
     static bool GrantOutputDelegateExecuteIfSafeHK(void* DelegateInstance);
 };

@@ -22,6 +22,7 @@ class UFortAbilitySystemComponent;
 class UAthenaAIPerceptionManager;
 class UAthenaMarkerComponent;
 class AAthenaAIController;
+struct FActiveGameplayCueContainer;
 struct FActiveGameplayModifier;
 struct FFortAthenaLoadout;
 struct FGameplayAbilityActivationInfo;
@@ -31,6 +32,7 @@ class UNavigationSystem;
 class ANavigationData;
 class AFortNavigationGraph;
 class UBuildingStructuralSupportSystem;
+struct FMinimalGameplayCueReplicationProxy;
 struct FNavGraphCells;
 struct FBox;
 class FOutputDeviceRedirector;
@@ -47,6 +49,7 @@ class AFortGameMode;
 class AFortInventory;
 class AFortWeapon;
 class UFortWorldItem;
+class UFortItem;
 class UFortWorldItemDefinition;
 struct FGuid;
 struct FFortCreatePickupData;
@@ -55,7 +58,6 @@ class AFortGameStateZone;
 class UFortMissionInfo;
 struct FFortMissionManagerRecord;
 class AFortGameModeZone;
-class AFortLobbyBeaconHost;
 class AOnlineBeaconHost;
 class AFortPlayerController;
 class UFortPickupInstigatorRegistryComponent;
@@ -80,6 +82,7 @@ class AFortPlayerPawn;
 class UFortItemDefinition;
 class UFortWeaponItemDefinition;
 class UFortSchematicItem;
+class UFortSchematicItemDefinition;
 class UFortQuestManager;
 class UFortRegisteredPlayerInfo;
 class UGameInstance;
@@ -108,6 +111,7 @@ class FTextLocalizationManager;
 class IConsoleManager;
 template <typename T>
 class TArray;
+class AFortAthenaVehicle;
 class FScriptArray;
 class UGameViewportClient;
 class UFortUITeamInfo;
@@ -137,6 +141,8 @@ struct FGameplayAbilitySpec;
 struct FGameplayAbilitySpecHandle;
 struct FActiveGameplayEffectHandle;
 struct FGameplayEventData;
+class UCurveTable;
+class UDataTable;
 class UWorld;
 struct FActorSpawnParameters;
 struct FFrame;
@@ -194,6 +200,9 @@ namespace Natives
     // 10.00+: the game mode asks for the feature as "VivoxVoiceChatToken" (or "GVoiceVoiceChatToken", by [VoiceChatManager]
     // VoiceChatImplementation; 11.01 CL-9728272 0x16EAB90). The interface is 8.20's. Finder::ResolveModularFeaturesLive.
     inline bool bVivoxVoiceChatTokenFeature = false;
+    // 13.00 on: the join's slot 2 takes the client's address after the account id (IVoiceChatTokenFeatureWithClientIP).
+    // Finder::ResolveModularFeaturesLive, from the call's six arguments.
+    inline bool bVoiceChatTokenJoinTakesClientIP = false;
     // FThreadHeartBeat::GetNoInit, SuspendHeartBeat and ResumeHeartBeat (Finder::ResolveThreadHeartBeat). 9.10 CL-6573057
     // 0x1D7DF90, 0x1D8B200, 0x1D88E00; 9.01 0x1CE1F90, 0x1CEEFD0, 0x1CECBC0; 3.3 0x11FBA90, 0x120B100, 0x1207340.
     inline FThreadHeartBeat* (*FThreadHeartBeat_GetNoInit)() = nullptr;
@@ -219,6 +228,9 @@ namespace Natives
     // four arguments and never read the fifth, so it is always passed.
     inline bool (*FPakPlatformFile_Mount)(FPakPlatformFile* This, const wchar_t* InPakFilename, uint32_t PakOrder, const wchar_t* InPath, bool bLoadIndex) = nullptr;
     inline ptrdiff_t FPakPlatformFile_bSigned = -1;
+    // Finder::ResolveUncompressMemory (14.40 0x34DCFC0), UE 4.23's signature on: with the format's name.
+    inline bool (*FCompression_UncompressMemory)(FName FormatName, void* UncompressedBuffer, int32_t UncompressedSize, const void* CompressedBuffer, int32_t CompressedSize, int32_t Flags,
+        uintptr_t CompressionFormatData) = nullptr;
     // 8.40+ (Finder::ResolvePakPlatformFileVTable): FPakPlatformFile's vtable (8.40 0x4899308), found from GetName's
     // "PakFile" at slot 14. CoreRedirect takes over the OpenRead slot (25) on it to turn pak signing off: Initialize
     // (slot 4) and InitializeAfterSetActive (slot 5) are called on the concrete type here, not through the vtable, so a
@@ -256,7 +268,7 @@ namespace Natives
 
     inline UObject* (*StaticFindObject)(UClass* Class, UObject* InOuter, const wchar_t* Name, bool ExactClass) = nullptr;
     inline UObject* (*StaticLoadObject)(UClass* Class, UObject* InOuter, const wchar_t* Name, const wchar_t* Filename, uint32_t LoadFlags, void* Sandbox, bool bAllowObjectReconciliation, const FLinkerInstancingContext* InstancingContext) = nullptr;
-    inline UObject* (*StaticConstructObject_Internal)(UClass* Class, UObject* InOuter, FName Name, int32_t SetFlags, int32_t InternalSetFlags, UObject* Template, bool bCopyTransientsFromClassDefaults, void* InstanceGraph, bool bAssumeTemplateIsArchetype) = nullptr;
+    inline UObject* (*StaticConstructObject_Internal)(UClass* Class, UObject* InOuter, FName Name, int32_t SetFlags, int32_t InternalSetFlags, UObject* Template, bool bCopyTransientsFromClassDefaults, void* InstanceGraph, bool bAssumeTemplateIsArchetype, UObject* ExternalPackage) = nullptr;
     inline void (*CollectGarbage)(int32_t KeepFlags, bool bPerformFullPurge) = nullptr;
 
     inline const wchar_t* (*FCommandLine_Get)() = nullptr;
@@ -265,6 +277,7 @@ namespace Natives
     inline void (*GetSourceIniHierarchyFilenames)(const wchar_t* InBaseIniName, const wchar_t* InPlatformName, const wchar_t* EngineConfigDir, const wchar_t* SourceConfigDir, void* OutHierarchy, bool bRequireDefaultIni) = nullptr;
     inline bool (*FConfigCacheIni_GetBool)(void* This, const wchar_t* Section, const wchar_t* Key, bool& Value, const FString& Filename) = nullptr;
     inline void* (*FConfigCacheIni_Find)(void* This, const FString& Filename, bool bCreateIfNotFound) = nullptr;
+    inline bool (*FConfigCacheIni_GetString)(void* This, const wchar_t* Section, const wchar_t* Key, FString& Value, const FString& Filename) = nullptr;
     inline void (*FConfigFile_CombineFromBuffer)(void* This, const FString& Buffer) = nullptr;
     inline void** GConfig = nullptr;
     inline const FString* GEngineIni = nullptr;
@@ -279,6 +292,12 @@ namespace Natives
     inline int32_t FOnlineVoiceImpl_RegisterLocalTalkerIndex = -1;
     inline int32_t FOnlineVoiceImpl_GetLocalPacketIndex = -1;
     inline int32_t FOnlineVoiceImpl_TickIndex = -1;
+    inline int32_t FOnlineVoiceImpl_StartNetworkedVoiceIndex = -1;
+    inline int32_t FOnlineVoiceImpl_StopNetworkedVoiceIndex = -1;
+    // Where the voice engine's Init asks its own GetOnlineSubSystem (FVoiceEngineImpl).
+    inline ptrdiff_t FOnlineVoiceImpl_OnlineSubsystemOffset = -1;
+    inline void** FVoiceEngineImpl_VTable = nullptr;
+    inline int32_t FVoiceEngineImpl_GetOnlineSubSystemIndex = -1;
     inline int32_t FVoicePacket_GetSenderIndex = -1;
     inline ptrdiff_t APlayerController_VoiceHandshakeCompletedOffset = -1;
     // AFortPlayerControllerZone's unreflected TMap<const UFortGadgetItemDefinition*, FGuid>: each applied gadget with
@@ -313,7 +332,9 @@ namespace Natives
     // remnant's one call, 9603448 0x12D6C50: Fort controllers whose player state isn't bOnlySpectator and whose
     // bReadyToStartMatch is set; 21.40 has no name for it), AFortGameState::AreAllAdditionalPlaylistLevelsVisible
     // (0x16E1E90) and the offset of the AdditonalPlaylistLevels array both read (+0x328, 24-byte entries).
-    inline int32_t (*AFortGameModeAthena_NumReadyPlayers)(const AFortGameModeAthena* This) = nullptr;
+    // From 13.00 (0x1D31090) it can leave out the controllers with a flag of their own set (14.00 0x1EF77D0: +0x2F11,
+    // unreflected; the parameter's name is Core's); the remnant passes false. Older builds ignore it.
+    inline int32_t (*AFortGameModeAthena_NumReadyPlayers)(const AFortGameModeAthena* This, bool bOnlyUnflagged) = nullptr;
     inline bool (*AFortGameState_AreAllAdditionalPlaylistLevelsVisible)(const AFortGameState* This) = nullptr;
     inline ptrdiff_t AFortGameState_AdditonalPlaylistLevelsOffset = -1;
     // 12.00 (CL-11556442): AreAllAdditionalPlaylistLevelsVisible is inlined away; Core asks each entry's level streaming.
@@ -323,10 +344,19 @@ namespace Natives
     // callback (0x1404970) with the lea that binds it (in the mutator's spawning update, 0x1406040), and its
     // OnAllBotsSpawned vtable slot (0x164, 0x13FDCC0). The names are 21.40's (UAthenaAIServicePlayerBots).
     inline ptrdiff_t AFortGameModeAthena_PauseWarmupOffset = -1;
+    // 13.00+: the director's view cones (Finder::ResolvePlayerLODViewConeSettings).
+    inline ptrdiff_t AFortAIDirector_PlayerLODViewConeSettings = -1;
+    // 13.30+: the view cones a pawn that already has their level is held to; -1 on a build without them.
+    inline ptrdiff_t AFortAIDirector_PlayerLODViewConeHysteresisSettings = -1;
+    inline ptrdiff_t AFortAIDirector_NotInViewConeLODLevel = -1;
     inline uint8_t AFortGameModeAthena_PauseWarmupMask = 0;
     inline ptrdiff_t AFortAthenaMutator_Bots_AllBotsSpawnedOffset = -1;
     inline void (*AFortAthenaMutator_Bots_UnpauseWarmupFailSafe)(AFortAthenaMutator_Bots* This) = nullptr;
     inline uint8_t* AFortAthenaMutator_Bots_UnpauseWarmupFailSafeBinding = nullptr;
+    // 13.40 (CL-14113327 0x20199B0): sets the flag and clears the fail safe's timer; the calls are the spawning update's
+    // (0x201B450), which has no bots to spawn there. Core's name; null on the builds that set the flag inline.
+    inline void (*AFortAthenaMutator_Bots_SpawningDone)(AFortAthenaMutator_Bots* This) = nullptr;
+    inline uint8_t* AFortAthenaMutator_Bots_SpawningDoneCalls[4] = {};
     inline int32_t AFortAthenaMutator_Bots_OnAllBotsSpawnedIndex = -1;
     // 11.00 (CL-9603448 0x13F5670, CL-9562734 0x13F4FB0; named by its own log), Finder::ResolvePhoebeInitializeMMRInfosLive:
     // builds the mutator's ELO spawning infos and bot count (the playlist's MaxPlayers less the reserved players).
@@ -346,6 +376,14 @@ namespace Natives
     // (12.10 0x19115C0: the mutator's OverridePOISpreadingSquadCount, else AlreadyUsedBotsSquadId.Num() *
     // UseAllBattleBusPOIsSquadRatio). A cached volume without places gets FindLocationsAroundPOIQuery run on it.
     inline void (*UFortServerBotManagerAthena_CacheBusDropPOILocations)(void* This) = nullptr;
+    // 12.00+ (12.00 0x1897EF0, 12.21 0x1952DD0, 12.50 0x1A110C0, 12.61 0x1A2E1F0, 13.00 CL-13649278 0x1E36E60, 13.20
+    // 0x1EB2EA0), Finder::ResolveRemainingSquadsToUseAllPOIsLive: the setup's last step alone, which sets
+    // RemainingSquadsToUseAllPOIs (13.00 +0x900; unreflected) from the squads the bots have by then.
+    inline void (*UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs)(void* This) = nullptr;
+    inline ptrdiff_t UFortServerBotManagerAthena_RemainingSquadsToUseAllPOIsOffset = -1;
+    // 13.00+ (CL-13649278 +0x838), Finder::ResolveCachePointsOnNavMeshTimerLive: the manager's unreflected handle of the
+    // timer UFortServerBotManagerAthena::CachePointsOnNavMesh (0x1E33910) tries again on each second with no navmesh yet.
+    inline ptrdiff_t UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset = -1;
     // 11.00 (CL-9603448), where UFortControllerComponent_Aircraft::ServerAttemptAircraftJump_Implementation is stripped:
     // what AFortGameModeAthena::FinishRestartPlayer (0x12DD630) reads for a player who jumped, the component's jump flag
     // (+0xF2; 10.40's AFortPlayerController +0x616) and the controller's jump rotation (+0x608, 12 bytes; the same
@@ -368,6 +406,7 @@ namespace Natives
     // MaxNumberOfBotsToSpawnAroundPlayer) restart a share of PlayerBotsRestartLeft (+0x50) around that player. What is
     // left after 10 s restarts at the mutator's own places (0x13CEE20). Nothing in 11.00 or 11.01 fills
     // PlayerBotsRestartLeft.
+    // On 14.30 PlayerBots counts from the manager's CachedAIPopulationTracker (UFortServerBotManagerAthena::GetPlayerBots).
     inline ptrdiff_t UFortServerBotManagerAthena_PlayerBotsOffset = -1;
     inline ptrdiff_t UFortServerBotManagerAthena_PlayerBotsRestartLeftOffset = -1;
     // The third UFortGameDeathPenalty call (the penalty, PlayerBotPawn) of the bot's restart both use (0x10A7200, call
@@ -383,6 +422,12 @@ namespace Natives
     // Finder::ResolveBotBrainActivationLive.
     inline bool (*AFortAthenaAIBotController_StartBehaviorTree)(AActor* This, UObject* InBehaviorTree) = nullptr;
     inline ptrdiff_t UFortServerBotManagerAthena_CanActivateBotsBrainOffset = -1;
+    // 13.00+ (CL-13649278 0x1A93CC0, 13.20 0x1AF5190; intact), Finder::ResolveBotOverrideSkillLive: stores the skill and
+    // digests the bot's skill sets again at it. Its own caller (0x1EB14B0, from the storm circles) gives the living bots
+    // the skills PhoebeMMRSpawning's bracket has for circles 3, 4 and 5.
+    inline void (*AFortAthenaAIBotController_OverrideSkill)(AActor* This, float NewSkill) = nullptr;
+    // 13.40 CL-14113327 0x1BC5770, 14.00 CL-14211474 0x1C1D120; intact. Finder::ResolveBotInitializeSkillsLive.
+    inline void (*AFortAthenaAIBotController_InitializeSkills)(AActor* This, const float* Skill, const void* SkillSets) = nullptr;
     // 11.00+: the bot manager's team and squad of the last bot it placed (AFortTeamInfoAthena*, uint8; Core's names; CL-9603448
     // and CL-9728272 +0xEB8, +0xEC0): the next bot joins them while the team has room. Finder::ResolveBotTeamLive.
     inline ptrdiff_t UFortServerBotManagerAthena_LastBotTeamOffset = -1;
@@ -407,6 +452,18 @@ namespace Natives
     // 0x1244C48): `or dword ptr [rbx+254h], 1; mov rax, [rbx+270h] (CachedServerManager); mov edx, [rbx+254h];
     // mov ecx, [rax+0D70h]; mov [rbx+258h], ecx`. Only the constructor writes it. Finder::ResolvePhoebeLootLive.
     inline ptrdiff_t UFortServerBotManagerAthena_LastNewPickupLootTimeOffset = -1;
+    // 13.40 (CL-14113327): the loot tracking moved to UAthenaAIServiceLoot (21.40's names), so both offsets above stay -1
+    // there. Finder::ResolveAthenaAIServiceLootLive: its octree (+0x200) and its register functions (0x1E27800, 0x1E27540
+    // and 0x1E27CB0), which LookForExistingLootActors (0x1E1E4F0) calls.
+    inline ptrdiff_t UAthenaAIServiceLoot_LootOctreeOffset = -1;
+    inline void (*UAthenaAIServiceLoot_RegisterPickupLoot)(UObject* Service, AActor* Pickup) = nullptr;
+    inline void (*UAthenaAIServiceLoot_RegisterChestLoot)(UObject* Service, AActor* Container, uint8_t State) = nullptr;
+    inline void (*UAthenaAIServiceLoot_RegisterSupplyDrop)(UObject* Service, AActor* SupplyDrop) = nullptr;
+    // 13.40+: UAthenaAIServiceManager makes its AIServices from a UAthenaAISettings' classes (14.20 CL-14384759 0x1F52170), then
+    // starts them (0x1F5B390: each one's own start looks for what is in the world already). Its handler of the loaded playlist
+    // (0x1F61130) calls both with the game mode's AISettings. Finder::ResolveAthenaAIServiceManagerLive.
+    inline void (*UAthenaAIServiceManager_CreateServices)(UObject* Manager, const TArray<UClass*>* Classes) = nullptr;
+    inline void (*UAthenaAIServiceManager_InitializeServices)(UObject* Manager) = nullptr;
     // 11.00: UFortAthenaBTService_PickUpLoot::OnBecomeRelevant's lea of the observer it binds to
     // AIEvaluator_Loot_InteractionExecutionStatus (CL-9562734 0x126C4D5, CL-9603448 0x126CB95): the shared
     // `mov al, 1; ret`. Finder::ResolvePhoebeLootLive.
@@ -429,8 +486,10 @@ namespace Natives
     // it tops up): 12.00 CL-11556442 0x1538590 (11.11 CL-10082788 0x10CC870). Its name isn't in the 21.40 PDB; Core's
     // best guess. The loot evaluator's EvaluateNearestLoots asks it for each pickup near the bot (on the bot's
     // CachedWorldItem made from the pickup's first entry) and blacklists what it refuses; the writer that used it on a
-    // pickup's arrival is compiled out. Finder::ResolvePhoebeLootLive.
-    inline bool (*AFortAthenaAIBotController_ShouldPickupItem)(void* Bot, UFortWorldItem* Item, int32_t* OutSlot) = nullptr;
+    // pickup's arrival is compiled out. Finder::ResolvePhoebeLootLive. 13.00 (CL-13649278 0x1AA4730) takes a fourth
+    // argument, a bool it always writes (the bot manager's check at the top; EvaluateNearestLoots 0x1C875DC blacklists a
+    // refused pickup for 4 s instead of 10 when it is set); unnamed here. Older builds ignore r9, so it is always passed.
+    inline bool (*AFortAthenaAIBotController_ShouldPickupItem)(void* Bot, UFortWorldItem* Item, int32_t* OutSlot, bool* OutFlag) = nullptr;
     // 11.00: UFortAthenaAIBotEvaluator_Loot's initialisation (own slot 0x48; CL-9562734 0x12405B0, CL-9603448 0x1240C70)
     // stores the server bot manager in CachedServerManager from a call to the shared `xor eax, eax; ret` (0x124076B,
     // CL-9603448 0x1240E2B; the behavior tree component in rcx). Finder::EvaluatorServerBotManagerCall.
@@ -447,6 +506,10 @@ namespace Natives
     inline FEvaluatorControllerDelegate UFortAthenaAIBotEvaluator_Loot_ControllerDelegates[4]{};
     inline int32_t UFortAthenaAIBotEvaluator_Loot_NumControllerDelegates = 0;
     inline bool (*TMulticastDelegate_RemoveDelegateInstance)(void* Delegate, uint64_t Handle) = nullptr;
+    // 13.00 0x1C72480: the controller's AIEvaluators entry of exactly this class, else a new one, initialized
+    // (UFortAthenaAIEvaluator::OnInit) with its behavior tree component (Finder::ResolveGetOrCreateAIEvaluatorLive).
+    // From 14.00 (0x1E28D50) its owner is the controller's UFortAthenaAIEvaluatorComponent.
+    inline UObject* (*AFortAthenaAIBotController_GetOrCreateAIEvaluator)(void* Owner, UClass* EvaluatorClass) = nullptr;
     // 11.00: UAthenaAISystem::StartPlay (CL-9603448 0x104E8B0) gets the server bot manager from a getter stripped to the
     // shared `xor eax, eax; ret` (call at 0x104E936), stores it in PlayerBotManager, binds the manager's two delegates (+0xE78,
     // broadcast by the manager's bot removal once no bot is left; +0xE90, broadcast with the bot's controller by its configure
@@ -474,15 +537,15 @@ namespace Natives
     inline AActor* (*AFortGameMode_PickPlayerSpawnActor)(AFortGameMode* This, AController* Player, UClass* PawnClass, TArray<AActor*>* Candidates, float DangerExclusionRadius, float ObjectiveExclusionRadius) = nullptr;
     inline int32_t AFortGameMode_GetFriendlyPlayerPawnsIndex = -1;
     inline void (*AFortGameMode_FinishWorldInitialization)(AFortGameMode* This, AFortWorldManager* WorldManager) = nullptr;
-    inline void (*AFortWorldManager_OnWorldRecordQueryComplete)(AFortWorldManager* This, bool bSuccess) = nullptr;
-    inline void (*AFortLobbyBeaconHost_SetWorldRecordLoaded)(AFortLobbyBeaconHost* This, bool bInWorldRecordLoaded) = nullptr;
     inline bool (*AFortPlayerController_InitializeMcpProfile)(AFortPlayerController* This, const void* OnComplete) = nullptr;
-    inline void (*AFortPlayerController_TrySetHeroImplementation)(AFortPlayerController* This, const UFortHero* NewHero, bool bSendToServer, bool bUnused) = nullptr;
+    inline bool (*AFortPlayerController_TrySetHeroImplementation)(AFortPlayerController* This, const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn) = nullptr;
     inline void (*AFortPlayerState_SetHeroType)(AFortPlayerState* This, UFortHero* Hero) = nullptr;
     // From 1.9 (1.9 0x87A800, 2.5 0xE4FAE0, 3.0 0xE75BB0); null on 1.1 to 1.8.2, which don't have it.
     inline void (*AFortPlayerState_ApplyCharacterCustomization)(AFortPlayerState* This, AFortPlayerPawn* Pawn) = nullptr;
     inline FFortSavedModeLoadout* (*UFortMcpProfileCampaign_GetModeLoadout)(const UFortMcpProfileCampaign* This, FFortSavedModeLoadout* Result, FString LoadoutName) = nullptr;
     inline IAbilitySystemInterface* (*UFortRegisteredPlayerInfo_GetAbilitySystemInterface)(const UFortRegisteredPlayerInfo* This) = nullptr;
+    // Without the ability system (and with that getter null) on 7.40, whose array is the third argument.
+    inline bool bGetSelectableGadgetItemsTakesAbilitySystem = true;
     inline void (*UFortHomebaseManager_GetSelectableGadgetItems)(const UFortHomebaseManager* This, const UFortMcpProfileCampaign* AccountProfile, IAbilitySystemInterface* AbilitySystem, FScriptArray& OutItems) = nullptr;
     // Null from 5.0, which inlines it into GetSelectableGadgetItems (Core then does it from GetOwnedNodes).
     inline void (*UFortHomebaseManager_GetOwnedNodeAbilityKits)(const UFortHomebaseManager* This, const UFortMcpProfileCampaign* AccountProfile, TArray<UFortAbilityKit*>& OutKits) = nullptr;
@@ -498,7 +561,7 @@ namespace Natives
     inline bool UFortGlobals_ApplyHeroEffectsAndAbilitiesTakesHeroLoadout = false;
     // 8.00 (CL-5203069) on: AFortGameState::ApplyHomebaseEffectsOnPlayerSetup (0x1053430) calls ApplyHeroEffectsAndAbilities
     // only in Save the World (its subgame test, ESubGame::Campaign, before the call at 0x10539E8); 7.30 (0xFF4B8D) called it in
-    // every mode. Battle Royale's players then get their generic ability set from UFortGlobals::InitializePlayerGameplayAbilities.
+    // every mode. Every player then gets the generic ability set from UFortGlobals::InitializePlayerGameplayAbilities.
     inline bool UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly = false;
     // 8.00 (CL-5203069) on: UFortHero::DetermineCommanderGadgetsAndItems (8.40 0x1351470): the hero loadout commander's
     // ability kit gadgets and items (OutItems is a TArray<FAbilityKitItem>). Null before the hero loadout system.
@@ -506,7 +569,8 @@ namespace Natives
     inline void* (*FScopedPredictionWindow_FScopedPredictionWindow)(void* This, UAbilitySystemComponent* AbilitySystemComponent, void* InPredictionKey, bool InSetReplicatedPredictionKey) = nullptr;
     inline void (*FScopedPredictionWindow_Destructor)(void* This) = nullptr;
     inline bool (*UAbilitySystemComponent_InternalTryActivateAbility)(UAbilitySystemComponent* This, FGameplayAbilitySpecHandle AbilityToActivate, const void* InPredictionKey, UGameplayAbility** OutInstancedAbility, void* OnGameplayAbilityEndedDelegate, const FGameplayEventData* TriggerEventData) = nullptr;
-    inline void (*UAbilitySystemComponent_MarkAbilitySpecDirty)(UAbilitySystemComponent* This, FGameplayAbilitySpec& Spec) = nullptr;
+    // Without WasAddOrChange a server-only ability's spec isn't sent (14.00 0x9E17B0). Builds that don't take it ignore it.
+    inline void (*UAbilitySystemComponent_MarkAbilitySpecDirty)(UAbilitySystemComponent* This, FGameplayAbilitySpec& Spec, bool WasAddOrChange) = nullptr;
     inline void (*UAbilitySystemComponent_IncrementAbilityListLock)(UAbilitySystemComponent* This) = nullptr;
     inline void (*UAbilitySystemComponent_DecrementAbilityListLock)(UAbilitySystemComponent* This) = nullptr;
     // AbilityScopeLockCount, for builds that inline every IncrementAbilityListLock (11.31); 0 when the native is found.
@@ -519,10 +583,18 @@ namespace Natives
     // vehicle, else its first EFortItemType::PersonalVehicle item (Finder::ResolvePersonalVehicleLive).
     inline UFortPersonalVehicleItem* (*AFortPlayerController_GetCurrentlySelectedPersonalVehicle)(const AFortPlayerController* This) = nullptr;
     inline void* SharedEmptyFunction = nullptr;
-    inline void (*FortMcpConfig_UpdateServicePermissions)(void* Environment, void* Context, FMcpServiceConfig* ServiceConfig, void* Extra) = nullptr;
+    // FortMcpServiceConfig::ConfigureServicePermissions (21.40 0x14A705470). 9.41 on: (const FString& EpicBackendEnvironment,
+    // const FString& FortniteAppBackend, const FName& InstanceName, FServiceConfigMcp& OutConfigMcp); 7.40 and before
+    // have no InstanceName, so the config is the third argument (..._TakesInstanceName false).
+    inline void (*FortMcpServiceConfig_ConfigureServicePermissions)(const FString& EpicBackendEnvironment, const FString& FortniteAppBackend, void* InstanceNameOrConfig, FMcpServiceConfig* OutConfigMcp) = nullptr;
+    inline bool FortMcpServiceConfig_ConfigureServicePermissions_TakesInstanceName = false;
     // FBaseServiceMcp::GetBasicAuth: a service's client credentials, from its config's ServicePermissions. Packed builds
     // only (Finder::ResolveMcpBasicAuth), where it tells Core which objects are MCP services.
     inline void* FBaseServiceMcp_GetBasicAuth = nullptr;
+    // Online::GetSubsystem(const UWorld* World, const FName& SubsystemName) (OnlineSubsystemUtils): IOnlineSubsystem::Get,
+    // the OnlineSubsystem module's subsystem of that name (World is read in editor builds only). Returns IOnlineSubsystem*,
+    // FOnlineSubsystemImpl's first base (Finder::ResolveOnlineGetSubsystem).
+    inline FOnlineSubsystemImpl* (*Online_GetSubsystem)(const UWorld* World, const FName& SubsystemName) = nullptr;
     inline void (*UMcpProfileGroup_SendRequestNow)(UMcpProfileGroup* This, FProfileHttpRequest& Request) = nullptr;
     // 7.40 (CL-5046157 0xA7D080): SendRequestNow takes the HTTP request and its context credentials instead of an
     // FProfileHttpRequest, its caller having prepared the request (0xA7C970 -> 0xA69280, the profile's PrepareRequest).
@@ -540,6 +612,12 @@ namespace Natives
     inline ptrdiff_t UGameEngine_GameViewportWindow = 0;
     inline void (*UFortAssetManager_SetGameFeatureState)(UFortAssetManager* This, uint8_t Feature, uint8_t State, bool bBroadcast) = nullptr;
     inline int32_t UFortAssetManager_StartInitialLoadingIndex = -1;
+    // 13.20 (Finder::ResolveFortAssetManagerItemMapsLive): 0x22D7F40 and 0x22D7AF0, and the unreflected maps each clears
+    // first (item to schematic +0x570, item to the item it is converted from +0x660; 0 when not found).
+    inline void (*UFortAssetManager_InitializeItemToSchematicMaps)(UFortAssetManager* This) = nullptr;
+    inline void (*UFortAssetManager_InitializeItemToParentItemMaps)(UFortAssetManager* This) = nullptr;
+    inline ptrdiff_t UFortAssetManager_ItemToSchematicMap = 0;
+    inline ptrdiff_t UFortAssetManager_ItemToConversionParentItemMap = 0;
     // 10.10 (CL-7955722, Finder::ResolveFortAssetManagerGameDataLive): UFortAssetManager::GetGameData (0x15586B0),
     // GetGameDataCosmetics (0x15587B0), GetGameDataBR (0x1558730) and GetGameDataSTW (0x1558AA0), which load their part
     // of the game data (GetGameDataOfClass 0x1558830) the first time they are asked.
@@ -574,6 +652,8 @@ namespace Natives
     inline UChannel* (*UNetConnection_CreateChannelByName)(UNetConnection* This, const FName& ChName, uint32_t CreateFlags, int32_t ChannelIndex) = nullptr;
     inline FNetViewer* (*FNetViewer_FNetViewer)(FNetViewer* This, UNetConnection* InConnection, float DeltaSeconds) = nullptr;
     inline void (*AActor_CallPreReplication)(AActor* This, UNetDriver* NetDriver) = nullptr;
+    // 14.00 0x9E92E0 (Finder::ResolveGameplayCueProxy).
+    inline void (*FMinimalGameplayCueReplicationProxy_PreReplication)(FMinimalGameplayCueReplicationProxy* This, const FActiveGameplayCueContainer& SourceContainer) = nullptr;
     inline void (*AActor_ReceiveTick)(AActor* This, float DeltaSeconds) = nullptr;
     inline UNetDriver* (*AActor_GetNetDriver)(const AActor* This) = nullptr;
     inline void (*AActor_FlushNetDormancy)(AActor* This) = nullptr;
@@ -679,6 +759,10 @@ namespace Natives
     // as 21.40's.
     inline ptrdiff_t UFortReplicationGraphNode_AlwaysRelevant_ForConnection_PastRelevantActorsOffset = -1;
     inline bool UFortReplicationGraphNode_AlwaysRelevant_ForConnection_bPastRelevantActorsInline = false;
+    // The size of one entry: 0x10 ({Connection, LastPawn}), 0x18 where LastTetherPawn follows (13.00, as 21.40).
+    inline int32_t UFortReplicationGraphNode_AlwaysRelevant_ForConnection_PastRelevantActorStride = 0x10;
+    // AFortSafeZoneIndicatorFuture's static TArray<FObjectKey> WhitelistedPlayers (Finder::ResolveSafeZoneWhitelistedPlayersLive).
+    inline void* AFortSafeZoneIndicatorFuture_WhitelistedPlayers = nullptr;
     inline int32_t UConsole_BuildRuntimeAutoCompleteListIndex = -1;
     // 8 up to UE 4.19 (2.4.2); UE 4.20 (2.5) drops five delegate instance virtuals and has GetHandle at 4.
     inline int32_t IDelegateInstance_GetHandleIndex = 8;
@@ -696,6 +780,9 @@ namespace Natives
     inline void (*AFortInventory_InitializeExistingItem)(AFortInventory* This, UFortWorldItem* Item) = nullptr;
     // 1.11+: the native bool InitializeExistingItem checks before it adds an item it doesn't have (-1 before 1.11).
     inline ptrdiff_t AFortInventory_bAllowMcpItemCreation = -1;
+    // 7.40: AFortPlayerController::AddDelayedQuickBarAction(EFortDelayedQuickBarAction, const UFortItem*, EFortQuickBars,
+    // int32), where AddItemToQuickBars calls it directly (Finder::ResolveAddDelayedQuickBarActionLive).
+    inline void (*AFortPlayerController_AddDelayedQuickBarAction)(AFortPlayerController* This, uint8_t Action, const UFortItem* Item, uint8_t QuickBar, int32_t Slot) = nullptr;
     inline int32_t (*AFortInventory_GetOverflowAmount)(AFortInventory* This, const FFortItemEntry& ItemEntry) = nullptr;
     inline int32_t (*AFortInventory_GetMaxStackSize)(AFortInventory* This, const UFortItemDefinition* ItemDefinition) = nullptr;
     inline bool (*AFortInventory_CanStackWith)(AFortInventory* This, UFortWorldItem* Item, const FFortItemEntry& ItemEntry, float MaxDurability) = nullptr;
@@ -718,23 +805,39 @@ namespace Natives
     // AFortPickup::OnPickupGivenTo(IFortInventoryOwnerInterface*), the slot after GivePickupTo. 9.00+ only (proven by
     // AFortGameModePickup_Wax's override); -1 elsewhere.
     inline int32_t AFortPickup_OnPickupGivenToIndex = -1;
+    // The B.R.U.T.E.'s own IFortVehicleInterface::AttemptSharePickupWithAllSeats and AttemptShareInventoryWithAllSeats, slots
+    // in the interface's vtable (10.40 0xDB and 0xDC), and the second's call of the stripped give of a building's resources.
+    inline int32_t IFortVehicleInterface_AttemptSharePickupWithAllSeatsIndex = -1;
+    inline int32_t IFortVehicleInterface_AttemptShareInventoryWithAllSeatsIndex = -1;
+    inline uint8_t* AFortCharacterVehicle_Ostrich_GiveResourcesCall = nullptr;
     inline int32_t AFortPlayerController_SpawnDropPickupIndex = -1;
     // AFortPlayerController::ShouldDropItemsBasedOnTags(EPawnDestructionReason, const FGameplayTagContainer*), the slot
     // after the stripped DropItemsOnPawnDestruction (21.40 887/886; 11.20 0x359, 0x1C41020). Only where the handler's
     // stripped drop is a virtual call (2.5+); -1 before, where the drop's slot isn't named by its call.
     inline int32_t AFortPlayerController_ShouldDropItemsBasedOnTagsIndex = -1;
+    // The stripped drop's own slot, from the pawn-death handler's call (4.1 0x2E4, 5.41 0x315); -1 where that is a direct call.
+    inline int32_t AFortPlayerController_DropItemsOnPawnDestructionIndex = -1;
     inline void (*AFortPickup_SetPickupTarget)(AFortPickup* Pickup, AFortPawn* PickupTarget, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound) = nullptr;
+    // AFortPickup::SetPickupTarget's slot from 10.00, where it is virtual (21.40 slot 219; 10.40 0xC0, 12.50 0xC8) and
+    // AFortPickupCreative overrides it; -1 on older builds, whose callers call it directly.
+    inline int32_t AFortPickup_SetPickupTargetIndex = -1;
     // The pickup's IFortInteractInterface::CanInteract(const FInteractionType&) slot, in the interface's own vtable.
     inline int32_t IFortInteractInterface_CanInteractIndex = -1;
     // bool AFortPickup::IsAllowedToAutoPickUpItemOnServer(const AFortPlayerController*), where the build has it whole (11.10+).
     inline int32_t AFortPickup_IsAllowedToAutoPickUpItemOnServerIndex = -1;
     // IFortInteractInterface::ServerOnAttemptInteract(const FInteractionType&)'s slot in the interface's own vtable.
     inline int32_t IFortInteractInterface_ServerOnAttemptInteractIndex = -1;
+    // 12.50 (Finder::ResolveServerNotifyLongUseLive): IFortInteractInterface::ServerNotifyStartLongUse(AFortPlayerPawn*)
+    // and ServerNotifyEndLongUse(AFortPlayerPawn*)'s slots in the interface's own vtable (21.40's names).
+    inline int32_t IFortInteractInterface_ServerNotifyStartLongUseIndex = -1;
+    inline int32_t IFortInteractInterface_ServerNotifyEndLongUseIndex = -1;
     // From 3.5 (Finder::ResolveItemCollectorGrantOutputLive): the vtable of the timer delegate instance that
     // ABuildingItemCollectorActor::CheckDepositGoalReached (3.5.1 0xA866C0) sets to grant a collector's output
     // (0x32CDEB8), and its Execute and ExecuteIfSafe slots (7 and 8).
     inline void** ABuildingItemCollectorActor_GrantOutputDelegateVTable = nullptr;
     inline int32_t ABuildingItemCollectorActor_GrantOutputDelegateExecuteIndex = -1;
+    // ABuildingItemCollectorActor::CheckDepositGoalReached, found by the timer it sets.
+    inline uintptr_t ABuildingItemCollectorActor_CheckDepositGoalReached = 0;
     // 9.00+: the output timer's delegate is a weak lambda (the collector its context), not a plain lambda.
     inline bool ABuildingItemCollectorActor_bGrantOutputDelegateIsWeakLambda = false;
     // 11.00+ (CL-9603448): the interface's interact calls the collector's virtual ConsumeItems (slot 0x146), whose
@@ -785,16 +888,26 @@ namespace Natives
     inline bool (*UFortSchematicItem_CanCraftSchematic)(UFortSchematicItem* This, AFortPlayerController* PlayerController, uint8_t* OutFailCause, bool bConsiderReservedItems, int32_t Count) = nullptr;
     inline UFortSchematicItem* (*AFortPlayerController_GetSchematicForItem)(AFortPlayerController* This, const UFortItemDefinition* ItemDefinition) = nullptr;
     inline int32_t UFortSchematicItem_ServerCraftSchematicIndex = -1;
+    // From 7.10. Null where it isn't found: a craft below the schematic's own tier is refused.
+    inline UFortSchematicItemDefinition* (*UFortSchematicItem_GetSchematicDefinitionAtTier)(const UFortSchematicItem* This, uint8_t RequestedTier) = nullptr;
     inline bool (*AFortPlayerController_DisassembleInventoryItem)(AFortPlayerController* This, const FGuid& ItemGuid) = nullptr;
     // 1.10's batch check, over { FGuid ItemGuid; int32_t Count; } pairs (20 bytes each).
     inline bool (*AFortPlayerController_DisassembleInventoryItems)(AFortPlayerController* This, const FScriptArray& GuidsAndCounts) = nullptr;
-    inline FScriptArray* (*UFortWorldItemDefinition_GetDisassemblyResults)(const UFortWorldItemDefinition* This, FScriptArray* OutResults, int32_t Unused, float NormalizedDurability) = nullptr;
+    // The last flag (from 8.51 at the latest, up to 9.41; the game's callers pass true) scales the amounts by the
+    // durability; older builds don't read it. By 10.40 the third and last arguments are gone and the durability is third.
+    inline FScriptArray* (*UFortWorldItemDefinition_GetDisassemblyResults)(const UFortWorldItemDefinition* This, FScriptArray* OutResults, int32_t Unused, float NormalizedDurability, bool bScaleByDurability) = nullptr;
+    inline bool bGetDisassemblyResultsTakesDurabilityThird = false;
     inline int32_t UFortWorldItem_SetLoadedAmmoIndex = -1;
+    // 13.20+ (0xA4), with the item entry's PhantomReserveAmmo.
+    inline int32_t UFortWorldItem_SetPhantomReserveAmmoIndex = -1;
     inline int32_t UFortWorldItem_SetNumInStackIndex = -1;
     inline int32_t UFortWorldItem_GetMaxStackRegenIndex = -1;
     // Up to 10.x GetMaxStackRegen isn't virtual (9.30 CL-7095426 0x1670EE0).
     inline int32_t (*UFortWorldItem_GetMaxStackRegen)(UFortWorldItem* This) = nullptr;
     inline int32_t UFortWorldItem_SetDurabilityIndex = -1;
+    // Finder::ResolveWorldItemCanBeDroppedLive: UFortWorldItem's virtual that says whether the item can be dropped now
+    // (12.00 slot 0x7E, 13.00 0x7F, 13.30 0x82). -1 where not looked for or not found.
+    inline int32_t UFortWorldItem_CanBeDroppedIndex = -1;
     inline int32_t UFortNeverPersistItemDefinition_OnItemCountAddedIndex = -1;
     inline int32_t UFortNeverPersistItemDefinition_OnItemCountRemovedIndex = -1;
     inline int32_t AFortMissionManager_OnZoneEndIndex = -1;
@@ -802,7 +915,11 @@ namespace Natives
     inline int32_t AFortGameSession_OnVerifyAuthCompleteIndex = -1;
     // Whether AFortGameSession::OnVerifyAuthComplete returns on a successful verify (to 2.3), or kicks either way (2.4).
     inline bool AFortGameSession_bOnVerifyAuthCompleteTestsSuccess = true;
+    // 13.40 (Finder::ResolveReservationAbandonmentLive): AFortGameSessionDedicated::ReservationAbandonedTimerHandle (21.40's
+    // name; +0x3E0, unreflected), the timer BeginPlay sets for ReservationAbandonmentTime. -1 where there is none.
+    inline int32_t AFortGameSessionDedicated_ReservationAbandonedTimerHandleOffset = -1;
     inline UObject* (*AFortAIGoalManager_FindAssignmentInList)(UObject* This, const void* Identifier, void* Assignments, int32_t Kind) = nullptr;
+    inline UObject* (*AFortAIGoalManager_FindOrCreateAssignment)(UObject* This, UObject* AI, const void* Identifier, UObject* EncounterInfo, UObject* AssignmentSettings, UClass* const* GoalProvider, uint8_t* CreationResult) = nullptr;
     inline uint64_t (*FEnvQueryInstance_AddItemData)(void* This, const FWeakObjectPtr& Item) = nullptr;
     inline ptrdiff_t FEnvQueryInstance_RawData = -1;
     inline ptrdiff_t FEnvQueryInstance_ValueSize = -1;
@@ -844,6 +961,8 @@ namespace Natives
     inline void (*AFortQuickBars_SwapQuickBarFocus)(UObject* This, int32_t InQuickBar, int32_t SlotOverride, bool bForceExecution) = nullptr;
     inline int32_t (*AFortQuickBars_FocusSlot)(UObject* This, int32_t InQuickBar, int32_t Slot, bool bUpdatePreviousFocusedSlot) = nullptr;
     inline int32_t IFortSpottableActorInterface_CanBeSpottedByIndex = -1;
+    // 12.50 [vtable+0x18], 21.40 +0x20: void (IFortMarkableActorInterface*, AFortPlayerController*, FFortWorldMarkerData*).
+    inline int32_t IFortMarkableActorInterface_SetupMarkerForIndex = -1;
     inline void* (*UObject_GetInterfaceAddress)(UObject* This, UClass* InterfaceClass) = nullptr;
     inline UFortPickupInstigatorRegistryComponent* (*UFortPickupInstigatorRegistryComponent_Get)(const AActor* ActorContext) = nullptr;
     // AFortAthenaMutator_Ashton's FortGameStateAthena_CanInteractWithGameObject (8.50 slot 0xFC):
@@ -853,20 +972,50 @@ namespace Natives
     // UAbilitySystemComponent::UpdateTagMap's parts (inline in the engine), from Finder::ResolveAshtonTeamTagLive (8.50
     // 0x8E5330, +0x1080, slot 0xFC): bool UpdateTagCount(FGameplayTagCountContainer*, const FGameplayTag&, int32 CountDelta),
     // true when the tag came or went; then the component's virtual OnTagUpdated(const FGameplayTag&, bool TagExists).
-    inline bool (*FGameplayTagCountContainer_UpdateTagCount)(void* This, const void* Tag, int32_t CountDelta) = nullptr;
+    // 12.61 (0x744960) has UpdateTagCount inlined, so this is UpdateTagCount_Internal: it reads bDeferParentTagsOnRemove from r9 (its
+    // callers pass false). 13.00 (0x9C9910) has no such parameter and clears r9 first, so passing it does nothing there.
+    inline bool (*FGameplayTagCountContainer_UpdateTagCount)(void* This, const void* Tag, int32_t CountDelta, bool bDeferParentTagsOnRemove) = nullptr;
     inline ptrdiff_t UAbilitySystemComponent_GameplayTagCountContainer = -1;
     inline int32_t UAbilitySystemComponent_OnTagUpdatedIndex = -1;
     // AFortAthenaMutator's FortGameModeAthena_CheckWinConditionOnPlayerRemoval (21.40's name; 8.50/8.51 slot 0xD2,
     // Endgame's 0x105CBE0 on 8.51): char (Mutator, AFortPlayerControllerAthena*, APlayerState* Killer, int32 PlayersLeft
     // before the removal, APawn* Finisher, const UFortWeaponItemDefinition*, uint8 DeathCause); 2 answers. -1 where not found.
     inline int32_t AFortAthenaMutator_CheckWinConditionOnPlayerRemovalIndex = -1;
+    // AFortAthenaMutator's FortGameModeAthena_ShouldRemoveFromAlivePlayers (21.40's name; asked by RemoveFromAlivePlayers
+    // itself from 12.50 on, 12.61 slot 0x107): char (Mutator, bool& bShouldRemove); 2 answers. From the same finder;
+    // -1 where RemoveFromAlivePlayers asks no such question (12.00 and older).
+    inline int32_t AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex = -1;
+    // From 12.50, where AFortGameStateAthena::OnServerPlaylistTimerLooped is stripped (Finder::ResolvePlaylistTimerLive):
+    // AFortGameStateAthena::StartPlaylistInducedLastSafeZone, AFortGameModeAthena::CheckWinConditionScoringBased and
+    // GrantVictoryToAllRemainingTeams, and AFortAthenaMutator's
+    // FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired (21.40's name): char (Mutator); 2 answers.
+    inline void (*AFortGameStateAthena_StartPlaylistInducedLastSafeZone)(void* This) = nullptr;
+    inline bool (*AFortGameModeAthena_CheckWinConditionScoringBased)(void* This, uint8_t WinCondition, bool bTimeExpired, int32_t GoalScore, bool bRankOnly) = nullptr;
+    inline void (*AFortGameModeAthena_GrantVictoryToAllRemainingTeams)(void* This) = nullptr;
+    inline int32_t AFortAthenaMutator_OnMutatorControlledWinConditionTimeExpiredIndex = -1;
     // AFortAthenaMutator's FortGameModeAthena_ShouldDeferPlayerTeamPlacementOnPawnDied (21.40's name; from 11.10, CL-9901083
     // slot 0xE1): char (Mutator, bool& bOutShouldDefer, AController*); 2 answers. -1 where not found.
     inline int32_t AFortAthenaMutator_ShouldDeferPlayerTeamPlacementOnPawnDiedIndex = -1;
+    // AFortAthenaMutator's FortGameStateAthena_OnMutatorAdded (21.40's name, slot 0x140 there; CL-5046157 slot 0xDB): char
+    // (Mutator, AFortGameStateAthena&). AFortAthenaMutator_GameDifficulty alone has a body (0xE00740). -1 where not found.
+    inline int32_t AFortAthenaMutator_OnMutatorAddedIndex = -1;
+    // AFortGameplayMutator's OnGameModeMutatorRegistered (21.40's name, slot 0xD8 there; 12.61 slot 0xC5): void (Mutator).
+    // -1 where not found.
+    inline int32_t AFortGameplayMutator_OnGameModeMutatorRegisteredIndex = -1;
+    // AFortAthenaMutator's FortGameStateAthena_IsBlockingXP (21.40's name, slot 0x155 there; 12.61 slot 0x119): bool
+    // (Mutator). AFortAthenaMutator_SpecialEvent alone has a body (12.61 0x1B0E670). -1 where not found.
+    inline int32_t AFortAthenaMutator_IsBlockingXPIndex = -1;
+    // AFortGameStateAthena::ShouldBlockBuilding (21.40's name; 15.00 slot 0xF4 0x20B2AF0): bool (const AActor* Context), the
+    // answer of the mutators around Context (its volume's and the match's). -1 where not found.
+    inline int32_t AFortGameStateAthena_ShouldBlockBuildingIndex = -1;
     // AFortAthenaMutator's FortGameModeAthena_InitializeSafeZoneLocations (21.40's name; CL-9901083 slot 0xDC, CL-9728272
     // 0xDC): char (Mutator); 2 answers. And its BeginPlay (slot 0x61). -1 where not found.
     inline int32_t AFortAthenaMutator_InitializeSafeZoneLocationsIndex = -1;
     inline int32_t AFortAthenaMutator_BeginPlayIndex = -1;
+    // UActorComponent's BeginPlay slot (13.00 0x64), as UQuestInteractableComponent::HookVTables finds it (11.40+).
+    inline int32_t UActorComponent_BeginPlayIndex = -1;
+    // AActor's BeginPlay slot (13.00 0x65), as AFortAthenaVehicleSpawner::HookVTables finds it (9.40+).
+    inline int32_t AActor_BeginPlayIndex = -1;
     // The game mode's safe zone locations made around a centre (CL-9901083 0x13042A0; the name is Core's): the map info's
     // own generation from the current SafeZonePhase on, with bAll every location at the centre itself; then
     // bSafeZoneLocationsInitialized. The storm mutators' calls pass true for the flag before bAll.
@@ -881,6 +1030,9 @@ namespace Natives
     // APawn*, float&), in 9.00 char (Mutator, float&); 2 answers. -1 where not found.
     inline int32_t AFortAthenaMutator_AdjustResourcesEarnedIndex = -1;
     inline bool AFortAthenaMutator_AdjustResourcesEarnedTakesPawn = false;
+    // AFortAthenaMutator's FortGameStateAthena_GetRespawnTimeOverride (21.40's name, slot 0x1DA; 12.40 0x169, 12.50 0x16C):
+    // char (Mutator, const AController&, float& OutRespawnTime); 2 answers. -1 where not found.
+    inline int32_t AFortAthenaMutator_GetRespawnTimeOverrideIndex = -1;
     inline int32_t IFortAIEncounterInfoOwnerInterface_GetEncounterInfoIndex = -1;
     inline void (*UFortQueryItemType_Goal_SetContextHelper)(void* ContextData, const FScriptArray& Goals) = nullptr;
     inline ptrdiff_t UNavigationSystem_NavBuildingLockFlags = -1;
@@ -888,6 +1040,8 @@ namespace Natives
     // (AFortGameState::ManagedCharMovementComponents, or the AI mutator's DeimosMoveComponents), off the clear in
     // AFortGameState::RemoveManagedCharacterMovementComponent (Finder::ResolveManagedCharacterMovementLive).
     inline ptrdiff_t UFortMovementComp_Character_ManagedTickIndex = -1;
+    // Where Build calls RebuildAll raw (6.00 0x2BC9AEE; 9.41 right after UpdateInvokers). Null where it is virtual
+    // (UNavigationSystemV1_RebuildAllIndex below).
     inline void (*UNavigationSystem_RebuildAll)(UNavigationSystem* This, bool bIsLoadTime) = nullptr;
     inline void (*UNavigationSystem_ConditionalPopulateNavOctree)(UNavigationSystem* This) = nullptr;
     inline ptrdiff_t UNavigationSystem_bNavOctreeLock = -1;
@@ -898,6 +1052,19 @@ namespace Natives
     inline int32_t UNavigationSystem_SpawnMissingNavigationDataIndex = -1;
     inline int32_t UNavigationSystem_ProcessRegistrationCandidatesIndex = -1;
     inline void (*UNavigationSystem_ProcessRegistrationCandidates)(UNavigationSystem* This) = nullptr;
+    // Where Build calls UpdateInvokers directly and RebuildAll virtually (13.00 0x4E6969A "call 0x4E8CF80", 0x4E696A7 "call
+    // [rax+3C0h]"; 10.40 to 12.61 too), UNavigationSystemV1::RebuildAll's slot, void (This, bool bIsLoadTime), from Build's
+    // shape or the name it logs. Before 9169b357 and this, Core's RebuildAll called UpdateInvokers there. -1 where not found.
+    inline int32_t UNavigationSystemV1_RebuildAllIndex = -1;
+    // The navigation data slots those two call: ANavigationData::RebuildAll (13.00 0xD3), ARecastNavMesh::UpdateActiveTiles
+    // (0xF4), and the one UpdateActiveTiles hands the tiles that left the invokers to (0xF5). -1 where not found.
+    inline int32_t ANavigationData_RebuildAllIndex = -1;
+    // ANavigationData::CancelBuild, two slots on (RebuildAll, EnsureBuildCompletion, CancelBuild): it hands the call to its
+    // generator, whose own virtuals keep that order (13.00 0x4E6B020: `mov rcx, [rcx+2E0h]; test rcx, rcx; jz; mov rax, [rcx];
+    // jmp [rax+18h]`). The generator forgets its pending tiles and discards the running ones (13.00 0x4E99F40).
+    inline int32_t ANavigationData_CancelBuildIndex = -1;
+    inline int32_t ARecastNavMesh_UpdateActiveTilesIndex = -1;
+    inline int32_t ARecastNavMesh_RemoveTilesIndex = -1;
     // static UNavigationSystem::InitializeForWorld(UWorld*, FNavigationSystemRunMode): makes the world's navigation system
     // (CreateNavigationSystem) when it has none and its settings enable navigation, then runs its OnWorldInitDone.
     inline void (*UNavigationSystem_InitializeForWorld)(UWorld* World, uint8_t Mode) = nullptr;
@@ -919,6 +1086,12 @@ namespace Natives
     inline ptrdiff_t FRecastNavMeshGenerator_DestNavMesh = -1;
     inline ptrdiff_t FRecastNavMeshGenerator_ActiveTiles = -1;
     inline ptrdiff_t FRecastNavMeshGenerator_NumActiveTiles = -1;
+    // The size of a PendingDirtyTiles element; -1 where it isn't read.
+    inline int32_t FRecastNavMeshGenerator_PendingTileSize = -1;
+    // The three above and these two also from Finder::ResolveRecastNavMeshTilesLive: ANavigationData's generator, and
+    // dtMeshTile::next (13.00's struct is 8 bytes shorter: +96).
+    inline ptrdiff_t ANavigationData_NavDataGenerator = -1;
+    inline ptrdiff_t dtMeshTile_next = 104;
     // MinCellZ is 5.0+'s seventh argument (the grid's bottom Z in cells); the six-argument 1.1-4.5 function never reads it.
     inline void (*UBuildingStructuralSupportSystem_InitializeGrid)(UBuildingStructuralSupportSystem* This, const FVector* GridCenter, int32_t TileCells, int32_t TilesX, int32_t TilesY, int32_t CellsZ, int32_t MinCellZ) = nullptr;
     inline ptrdiff_t UBuildingStructuralSupportSystem_GridSize = -1;
@@ -959,6 +1132,13 @@ namespace Natives
     // empty function in place of the typed wrapper (Finder::StrippedQuestStatEventCalls). Core sends the events itself.
     inline void (*UFortQuestManager_SendCustomStatEvent)(UFortQuestManager* This, const void* ObjectiveStat, int32_t Count, bool bForceFlush) = nullptr;
     inline bool UFortQuestManager_bStatEventsStripped = false;
+    // 15.00: whether the controller's visits count now (0x214C340: not a spectator, and its pawn not in the bus or on the way
+    // down from it), as ProcessTagDeltaForController asks before it sends Visit (Finder::StrippedPoiVisitCall). Core's name.
+    inline bool (*AFortPoiManager_CanControllerVisitPOI)(AFortPlayerController* Controller) = nullptr;
+    // 12.00 on: the quest managers' shared copy of the XP event table and the function that makes it for a world
+    // (Finder::ResolveQuestXPEventTable). Core's names: unnamed in the builds.
+    inline bool (*UFortQuestManager_InitializeXPEventTable)(UWorld* World) = nullptr;
+    inline UDataTable** UFortQuestManager_XPEventTable = nullptr;
     // 6.00 to 10.20: sends a Damage event for each entry of the controller's pawn's recorded damage and empties it
     // (9.00 0x17B45E0; Finder::ResolveFlushDamageDoneLive).
     inline void (*AFortPlayerController_FlushDamageDone)(AFortPlayerController* This) = nullptr;
@@ -976,6 +1156,8 @@ namespace Natives
     // 11.10 (CL-9901083 0x1708880) also takes what each score category is multiplied by (stats 29, 31 and 30, by the leecher
     // multipliers of AFortMission that go with them); SendEarnScore (0x1712B30) passes 1 for each. Older builds read only two.
     inline void (*AFortGameMode_GetPlayersAndScores)(AFortGameMode* This, FScriptArray* OutPlayersAndScores, float CombatScoreMultiplier, float BuildingScoreMultiplier, float UtilityScoreMultiplier) = nullptr;
+    // 13.20 (0x2368930) takes them in a struct by reference (r8) instead: FPlayerScoreSettings in FortGameMode.cpp.
+    inline bool AFortGameMode_bGetPlayersAndScoresTakesSettings = false;
     inline int32_t AFortGameMode_GrantScoreRewardIndex = -1;
     inline void* (*AFortGameMode_MakeEarnScoreContext)(void* Result, void* Players) = nullptr;
     inline void (*TArray_FAccountIdAndScore_ResizeGrow)(FScriptArray* Array, int32_t OldNum) = nullptr;
@@ -992,11 +1174,21 @@ namespace Natives
     inline bool FBaseUrlContext_bHeapDelegate = false;
     inline void* (*FDateTime_UtcNow)(int64_t* Result) = nullptr;
     inline bool (*AFortPlayerControllerOutpost_GetFabricatorProgress)(AFortPlayerController* This, int64_t* DisintegrationStartTime, int32_t* QuantumGooCompleted, int32_t* QuantumGooIncoming) = nullptr;
-    inline void (*UFortRegisteredPlayerInfo_OnAccountInventoryChanged)(UFortRegisteredPlayerInfo* This, const void* ChangedItemTypes) = nullptr;
+    // Intact game code (12.61 0xFFFF80099AF839E0, 12.00 0xFFFF8008908BACF0, 21.40 0x14A024C00: expeditions, then the hero
+    // reload for some item types; 21.40 adds the profile revision). Called only through the delegate below.
+    inline void (*UFortRegisteredPlayerInfo_OnAccountInventoryChanged)(UFortRegisteredPlayerInfo* This, const void* ItemChangeFlags, int64_t ProfileRevision) = nullptr;
+    // The account profile's native multicast delegate the player info binds OnAccountInventoryChanged to as it creates the
+    // profile (Finder::ResolveAccountInventoryChangedLive): 12.61 +0xE8 (binder 0xFFFF80099AF892E0), 12.00 +0xF8 (binder
+    // 0xFFFF8008908C07C0), UMcpProfile's changed items' delegate there. -1 where the binding wasn't decoded.
+    inline ptrdiff_t UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate = -1;
+    // The player info's member that binding loads the profile from (12.61 and 12.00 +0xE8, AccountProfile).
+    inline ptrdiff_t UFortRegisteredPlayerInfo_AccountInventoryChangedProfile = -1;
     inline int32_t AFortPlayerPawn_ResetGameplayAttributesIndex = -1;
     inline int32_t AFortGameMode_RedirectLootTierGroupIndex = -1;
     // From 1.11 (Finder::ResolvePlaylistDataTablesLive).
     inline void (*AFortGameModeAthena_ApplyPlaylistDataTables)(AFortGameModeAthena* This) = nullptr;
+    // Found with it. Returns Result, which it constructs.
+    inline TArray<FString>* (*UCurveTable_CreateTableFromOtherTable)(UCurveTable* This, TArray<FString>* Result, const UCurveTable* InTable) = nullptr;
     // From 3.0 (Finder::ResolvePoiVolumeLive): the two calls that make a POI volume's body in
     // AFortPoiVolume::PostInitializeComponents (3.0 0x9FDF20): FInitBodySpawnParams' constructor (0x21F5570) and
     // FBodyInstance::InitBody (0x2206250).
@@ -1007,7 +1199,9 @@ namespace Natives
     // also takes the heights its ground trace runs between (3.6 0xA08A90, 4.2 0xA28200: TraceStartZ, TraceEndZ, passed on
     // to AFortAthenaSupplyDrop::FindGroundLocationAt); before, FindGroundLocationAt read them from the map info. The two
     // extra arguments are ignored by the older four-argument function.
-    inline FVector* (*AFortAthenaMapInfo_PickSupplyDropLocation)(AFortAthenaMapInfo* This, FVector* Result, const FVector& Center, float Radius) = nullptr;
+    // Chapter 2's PickSupplyDropLocation (11.21 0x1349650, 12.00 0x1773AA0, 13.00 0x1CE80D0; not 10.40's 0x1177CE0) also takes whether to
+    // pick again over a water body and the heights of its trace for one, on the stack. The older one ignores them.
+    inline FVector* (*AFortAthenaMapInfo_PickSupplyDropLocation)(AFortAthenaMapInfo* This, FVector* Result, const FVector& Center, float Radius, bool bAvoidWater, float TraceStartZ, float TraceEndZ) = nullptr;
     inline AFortAthenaSupplyDrop* (*AFortAthenaMapInfo_SpawnSupplyDropAtLocation)(AFortAthenaMapInfo* This, const FVector& Location, const FRotator& Rotation, UClass* SupplyDropClass, float TraceStartZ, float TraceEndZ) = nullptr;
     inline bool AFortAthenaMapInfo_SpawnSupplyDropAtLocationTakesHeights = false;
     // 4.2 (Finder::ResolveFlightPathLive): AFortAthenaMapInfo::IsMapInfoValidForAircraft (4.2 0xA19370) and
@@ -1015,7 +1209,7 @@ namespace Natives
     // AFortGameModeAthena::OnPlaylistDataLoaded (0xA1BE40). Null on 3.5 to 4.1, whose StartAircraftPhase builds them too.
     inline bool (*AFortAthenaMapInfo_IsMapInfoValidForAircraft)(AFortAthenaMapInfo* This) = nullptr;
     inline void (*AFortAthenaMapInfo_InitializeFlightPath)(AFortAthenaMapInfo* This, AFortGameStateAthena* GameState) = nullptr;
-    // The same from 11.00 (Finder::ResolveFlightPathWithCenterLive; CL-9901083 0x12AAD60, CL-9728272 0x12A6000) with the
+    // The same from 9.41 (Finder::ResolveFlightPathWithCenterLive; 9.41 0x110DF00, CL-9901083 0x12AAD60) with the
     // parameters OnPlaylistDataLoaded and the mutators that redo the paths pass: false, 0, 0 and 360 (names are Core's).
     inline void (*AFortAthenaMapInfo_InitializeFlightPathWithCenter)(AFortAthenaMapInfo* This, AFortGameStateAthena* GameState, bool bUseFirstCircle, float AngleMin, float Deviation, float AngleMax) = nullptr;
     // 3.5 to 4.5 (Finder::ResolveSetCurrentPlaylistIdLive): AFortGameStateAthena::SetCurrentPlaylistId (4.1 0xA6DD20,
@@ -1070,10 +1264,14 @@ namespace Natives
     inline ptrdiff_t AFortTeamInfoAthena_CurrentTeamScore = -1;
     // AFortTeamInfoAthena::bTeamIsDead (21.40's name; unreflected, 12.00 CL-11556442 +0x37C): Finder::ResolveTeamIsDeadLive.
     inline ptrdiff_t AFortTeamInfoAthena_bTeamIsDead = -1;
-    // From 6.01 (Finder::ResolveIsRespawningAllowedLive): the slot of AFortGameModeAthena's own IsRespawningAllowed
+    // From 5.41 (Finder::ResolveIsRespawningAllowedLive): the slot of AFortGameModeAthena's own IsRespawningAllowed
     // (6.01 0xBCF370, 6.02 0xBD08A0, both slot 0x135), which the pawn's death asks before it has the player respawn.
-    // -1 where it isn't found: the builds before 6.01, whose game state doesn't reflect bAllowRespawning.
+    // 6.00 (0xFFFF80091AE35CC0) and 5.41 (0xBF1BF0) have it in the same slot, found by its storm rule's reads. -1 where
+    // it isn't found: the builds before 5.41, and 6.30 on (the game state's own UFunction).
     inline int32_t AFortGameModeAthena_IsRespawningAllowedIndex = -1;
+    // AFortAthenaAIBotController::RespawnAfterDeathTimerHandle (21.40's name; unreflected, 11.31 +0x778, 12.00 +0x818,
+    // 12.61 +0x860): Finder::ResolveBotRespawnAfterDeathTimerLive. Set while the build brings the dead bot back.
+    inline ptrdiff_t AFortAthenaAIBotController_RespawnAfterDeathTimerHandle = -1;
     // Where Finder::ResolveDBNOEnabledLive finds it (6.31 0xC9B300): the game mode's DBNO check for a player, which the
     // player pawn's knock asks (AFortPlayerPawnAthena 0xD1C4A0) before it downs one. The game mode's mutators first, then
     // the playlist's DBNOType: no knock for NotWhenRespawning while the player would respawn (the game mode's
@@ -1217,6 +1415,8 @@ namespace Natives
     inline uintptr_t ABuildingSMActor_PrepareForMove = 0;
     // The static TMulticastDelegate<void(AActor*)> a building's move start and end broadcast (relevancy).
     inline void* BuildingActorRelevancyChanged = nullptr;
+    // From 12.00 (0x19CD2C0) it takes a bool: with it a timer runs the function again while a player it can't move is still
+    // inside (14.50 0x22F5C2F). The phone's own calls pass true (14.50 0x2E6A22E, 0x2E7AD52); older builds don't read it.
     inline int32_t ABuildingActor_ResolveCollisionTouchesIndex = -1;
     inline int32_t AActor_GetComponentsBoundingBoxIndex = -1;
     inline int32_t AActor_CalculateComponentsBoundingBoxInLocalSpaceIndex = -1;
@@ -1249,6 +1449,8 @@ namespace Natives
     inline ptrdiff_t AFortPlayerPawn_DBNOTimerHandle = -1;
     // 11.10+: the DBNO bit's setter as a virtual (-1 before).
     inline int32_t AFortPawn_SetIsDBNOIndex = -1;
+    // 7.40 to before 11.10: the same setter as a plain function (10.40 0x1945CF0), null elsewhere.
+    inline void (*AFortPawn_SetIsDBNO)(AFortPawn* This, bool bInIsDBNO) = nullptr;
     inline void (*AFortPawn_ForgetPawnForAllAI)(AFortPawn* This) = nullptr;
     inline int32_t AFortPlayerControllerZone_OnPawnRevivedIndex = -1;
     inline int32_t AFortPlayerControllerZone_ApplyResurrectDurabilityPenaltyIndex = -1;
@@ -1336,11 +1538,12 @@ namespace Natives
     // From 3.5 it is 21.40's static AFortPlayerStateAthena::ToDeathCause (3.5.1 0xA754E0, 3.6 0xA835B0, 4.0 0xAA41A0,
     // 4.1 0xAB04B0): the damage tags and whether the pawn was DBNO, no pawn. Only one of the two is set.
     inline uint8_t (*AFortPlayerStateAthena_ToDeathCause)(const FGameplayTagContainer& InTags, bool bWasDBNO) = nullptr;
-    // From 6.01 (Finder::ResolveSetDeathInfoLive): the player state's own store of a death (6.02 CL-4461277 0xC4A090,
-    // 6.01 CL-4424678 0xC478B0; the 21.40 exports don't name it, the name is Core's). It copies the FDeathInfo it is
-    // given over the player state's DeathInfo, sets bInitialized, writes the kill feed line of a recorded replay and of
-    // the spectator broadcast when one is on, and nothing else. The pawn's DBNO handling is its one caller left (6.02
-    // 0xC5BF7C); the controller's pawn-death handler, which was the other, is stripped. Null where it isn't found.
+    // From 5.41 (Finder::ResolveSetDeathInfoLive): the player state's own store of a death (6.02 CL-4461277 0xC4A090,
+    // 6.01 CL-4424678 0xC478B0, 6.00 0xFFFF80091AE9A900, 5.41 0xC57200; the 21.40 exports don't name it, the name is Core's). It copies
+    // the FDeathInfo it is given over the player state's DeathInfo, sets bInitialized, writes the kill feed line of a
+    // recorded replay and of the spectator broadcast when one is on, and nothing else. The pawn's DBNO handling is its
+    // one caller left (6.02 0xC5BF7C); the controller's pawn-death handler, which was the other, is stripped. Null where
+    // it isn't found.
     inline void (*AFortPlayerStateAthena_SetDeathInfo)(AFortPlayerStateAthena* This, const FDeathInfo& InDeathInfo) = nullptr;
     // 10.00 (CL-7704164) inlines the store into the DBNO handling (0x12614D0): set where Finder::ResolveSetDeathInfoLive
     // found that copy instead (its bInitialized store at 0x1261D60, then ForceNetUpdate's slot), with the two calls it
@@ -1381,6 +1584,10 @@ namespace Natives
     // the winner alone, they were whatever r8, r9 and the stack held, and the RPC's FinisherPawn faulted (AV reading 0xD).
     // Earlier builds ignore them.
     inline void (*AFortGameModeAthena_StartEndGamePhase)(AFortGameModeAthena* This, AFortPlayerControllerAthena* Winner, APawn* FinisherPawn, const UFortWeaponItemDefinition* FinishingWeapon, uint8_t DeathCause) = nullptr;
+    // AFortGameModeAthena::StartEndGamePhaseTeam (read alike on 12.50 to 14.20; 14.20 0x201E6C0): gives a team its place, and each of
+    // its players still here the place, their time alive and the won or lost notice. It doesn't end the match: the build's
+    // modes call it for each winner, then for the teams left (GrantLossToAllRemainingTeams). Always returns true.
+    inline bool (*AFortGameModeAthena_StartEndGamePhaseTeam)(AFortGameModeAthena* This, int32_t TeamNum, APlayerState* WinningPS, int32_t Placement, APawn* FinisherPawn, const UFortWeaponItemDefinition* FinishingWeapon, uint8_t DeathCause) = nullptr;
     // AFortGameModeAthena::StartAircraftPhase (3.0 0x9C4A60): Finder::AircraftPhasePlayerCleanupCall's function. Only
     // the bots-only test match (-CoreBotMatch) calls it, the warmup's countdown having nobody to start the bus for.
     // 7.20's (CL-4727874, 0xD1BEC0) takes a bool: set, the phase starts without spawning the aircraft (its warmup-skip
@@ -1416,6 +1623,10 @@ namespace Natives
     // hearing settings from a UAthenaAISettings, which UAthenaAISystem::StartPlay (0xAABEA0) hands it:
     // Finder::ResolveAthenaAIPerceptionLive.
     inline void (*UAthenaAIPerceptionManager_OnAISettingsUpdated)(UAthenaAIPerceptionManager* This, const UObject* Settings) = nullptr;
+    // 13.00 (CL-13649278 0x1A2FFD0), where OnAISettingsUpdated is inlined: the piece of UAthenaAISystem::StartPlay it
+    // tail-jumps to with its PerceptionManager, which takes the world's AFortGameModeAthena's AISettings and clamps them
+    // into the manager. Set only when UAthenaAIPerceptionManager_OnAISettingsUpdated isn't found.
+    inline void (*UAthenaAISystem_StartPlayPerceptionSettings)(UAthenaAIPerceptionManager* PerceptionManager) = nullptr;
     // From 6.x: UAthenaAISystem::UnregisterManagedController (21.40's name), as AAthenaAIController's UnPossess calls it
     // (6.21 CL-4526925 0xAA6D80, 6.20 CL-4497486 0xAADC60, 6.22 0xAA8920): the controller only, whose world's AI system
     // it takes the controller (and its behavior tree and path following components) out of, each where its index isn't
@@ -1430,10 +1641,25 @@ namespace Natives
     // 0x18EB920; 7.20 CL-4727874 0x55FCCF0 from 0x1AE9CD0 at 0x1A73F5A; 7.30 CL-4834550 0x565A430; 7.40 CL-5046157
     // 0x56D0320): Finder::ResolvePreGarbageCollectLive.
     inline void* FCoreUObjectDelegates_PreGarbageCollect = nullptr;
+    // FCoreUObjectDelegates::PreLoadMap (TMulticastDelegate<void(const FString&)>) and PostLoadMapWithWorld
+    // (TMulticastDelegate<void(UWorld*)>), the statics UEngine::LoadMap broadcasts (14.10 CL-14312695 0x89B8580, 0x89B8598;
+    // 12.61 CL-13498980 0x7C3F5B0, 0x7C3F5C8): Finder::ResolveLoadMapDelegatesLive.
+    inline void* FCoreUObjectDelegates_PreLoadMap = nullptr;
+    inline void* FCoreUObjectDelegates_PostLoadMapWithWorld = nullptr;
     // FCoreDelegates::OnFEngineLoopInitComplete, the static FSimpleMulticastDelegate FEngineLoop::Init broadcasts last
     // (8.30 CL-5793395 0x54B2FD8, broadcast at 0x30ECE5; 8.40 CL-6005771 0x54F6058 at 0x311630):
     // Finder::ResolveEngineLoopInitComplete.
     inline void* FCoreDelegates_OnFEngineLoopInitComplete = nullptr;
+    // FCoreDelegates::ConfigReadyForUse, the static FSimpleMulticastDelegate FConfigCacheIni::InitializeConfigSystem broadcasts
+    // last, and FConfigCacheIni::bIsReadyForUse, which it sets just before (14.20 CL-14354056 0x8A68940 and +0x59):
+    // Finder::ResolveConfigReadyForUse.
+    inline void* FCoreDelegates_ConfigReadyForUse = nullptr;
+    inline ptrdiff_t FConfigCacheIni_bIsReadyForUse = -1;
+    // Finder::ResolvePakSigningKeysDelegate: FCoreDelegates::GetPakSigningKeysDelegate (14.40 0x34F10B0).
+    inline void* (*FCoreDelegates_GetPakSigningKeysDelegate)() = nullptr;
+    // FCoreDelegates::OnExit, the static FSimpleMulticastDelegate FEngineLoop::AppPreExit broadcasts after OnPreExit
+    // (12.61 CL-13498980 0x7C231F8, 13.00 CL-13649278 0x836E668): Finder::ResolveCoreDelegatesOnExit.
+    inline void* FCoreDelegates_OnExit = nullptr;
     // AFortGameMode::AttemptChangeTeamInfoForController(uint8 Team, AFortPlayerController* Controller)'s slot (3.2 0xA88,
     // 0xB526C0; 21.40's name and signature): PlacePlayerOnTeam's change of a joining player's team, which puts the
     // controller in the team's AFortTeamInfo and its player state on the team. It takes any controller whose player
@@ -1493,7 +1719,16 @@ namespace Natives
     // AFortAthenaMutator_HealthAndShield up to 8.00, its AFortAthenaMutator_TeamSettings in 8.20), set on the pawn when one
     // answers; true then. Finder::ResolveRestartHealthAndShieldLive.
     inline bool (*AFortGameStateAthena_ApplyMutatorHealthAndShield)(AFortGameStateAthena* This, AController* Controller) = nullptr;
+    // The game state's gravity for a pawn (no 21.40 name; 10.40 0x1200A40, 12.00 0x17EE600, 12.61 0x1978990, 13.00 0x1D7EA60):
+    // the mutators around the pawn (its island's, then the game state's) asked in turn for FGravityMovementData's five
+    // values; true when one answers. Finder::ResolveGravityDataForPawnLive.
+    inline bool (*AFortGameStateAthena_GetGravityDataForPawn)(const AFortGameStateAthena* This, const APawn* Pawn, float* GravityZScale, float* VehicleGravityZScale,
+        float* JumpZVelocityOverride, float* JumpHorizontalAccelerationOverride, float* JumpHorizontalVelocityOverride) = nullptr;
+    // The virtual the weapon binds as its equip montage's end (UAnimMontage*, bool bInterrupted; no 21.40 name; 13.20 slot
+    // 0x13B, 0x2B7FC90, 13.30 0x13C, 0x2BF8430): the pawn's ChangeEquipment action ends there. Finder::ResolveWeaponEquipEndLive.
+    inline int32_t AFortWeapon_EquipMontageEndedIndex = -1;
     inline int32_t AFortWeapon_ModAmmoIndex = -1;
+    inline int32_t AFortWeapon_TryReloadAmmoIndex = -1;
     inline int32_t AFortWeapon_DestroyedDueToDurabilityIndex = -1;
     // 7.40 (CL-5046157, 0x15A3FF0; no 21.40 name): what takes a weapon whose item has left the inventory out of its pawn's
     // hands. On the server, for a weapon marked bPendingDestroyDueToDurabilityOrStackCount, it queues a Replace of the
@@ -1519,6 +1754,17 @@ namespace Natives
     inline int32_t AFortAthenaMutator_Wax_OnClientPawnLoadedIndex = -1;
     // AFortAthenaVehicle::ForceSeatSinglePawn (9.30 CL-7095426 slot 0x10B, 0x10CF850). Finder::VehicleForceSeatSinglePawnSlot.
     inline int32_t AFortAthenaVehicle_ForceSeatSinglePawnIndex = -1;
+    // 13.00+ (CL-13649278, 13.20), found by Finder::ResolveVehicleDamageableParts:
+    // AFortAthenaVehicle::OnRep_DamageableParts(const TArray<FVehicleDamageablePart>& Prev) (0x1D0F1A0, 0x1D895A0). It reads
+    // Prev at every index of DamageableParts.
+    inline void (*AFortAthenaVehicle_OnRep_DamageableParts)(AFortAthenaVehicle* This, const FScriptArray& Prev) = nullptr;
+    // AFortAthenaVehicle::SetupToggleableShapeCollision (slot 0x17C, 0x1D138E0), from BeginPlay.
+    inline int32_t AFortAthenaVehicle_SetupToggleableShapeCollisionIndex = -1;
+    // The bool(const FHitResult&) HandleDamaged asks before it starts a fuel leak (slot 0x1C9, returns false).
+    inline int32_t AFortAthenaVehicle_FuelLeakCheckIndex = -1;
+    // IFortVehicleInterface::GetVehicleConfigs's slot (3), and the interface's offset in the vehicle (+0x3B0).
+    inline int32_t IFortVehicleInterface_GetVehicleConfigsIndex = -1;
+    inline int32_t AFortAthenaVehicle_VehicleInterfaceOffset = 0;
     inline int32_t UObject_NeedsLoadForServerIndex = -1;
     inline int32_t UNetDriver_IsLevelInitializedForActorIndex = -1;
     inline int32_t UNetConnection_TickIndex = -1;
@@ -1549,9 +1795,29 @@ namespace Natives
     // APlayerController::AddCheats itself (the engine's, from PlayerController's own vtable), for the Super::AddCheats call
     // of AFortPlayerController::AddCheats, which 4.2 compiles out (Finder::ResolvePlayerControllerCheats).
     inline void (*APlayerController_AddCheats)(APlayerController* This, bool bForce) = nullptr;
+    // UCheatManager::InitCheatManager's slot: the virtual APlayerController::AddCheats calls on the cheat manager it made
+    // (10.40 0x79, 12.00 and 12.61 0x7E, 21.40 0x88; Finder::ResolveInitCheatManager).
+    inline int32_t UCheatManager_InitCheatManagerIndex = -1;
     inline int32_t UAssetManager_GetPrimaryAssetDataListIndex = -1;
     inline int32_t AFortPlayerController_PushToTalkPressedIndex = -1;
     inline int32_t AFortPlayerController_PushToTalkReleasedIndex = -1;
+    // Client, the building edit's input (Finder::ResolveEditActions). A method pointer of a class without virtual bases:
+    // the function and the adjustment of this. UInputComponent::BindAction<AFortPlayerController> takes it by reference.
+    struct FInputActionMethod
+    {
+        void* Function = nullptr;
+        int64_t ThisAdjustment = 0;
+    };
+    inline void* (*UInputComponent_BindAction)(void* This, FName ActionName, int32_t KeyEvent, void* Object, const FInputActionMethod* Method) = nullptr;
+    inline void (*AFortPlayerController_SetupInputComponent)(void* This) = nullptr;
+    inline int32_t AFortPlayerController_SetupInputComponentIndex = -1;
+    inline void* AFortPlayerController_OnExitEditModeKeyPressed = nullptr;
+    // AFortPlayerController::EditModeInputComponent (unreflected).
+    inline ptrdiff_t AFortPlayerController_EditModeInputComponentOffset = -1;
+    // The edit mode component's select action: "EditSelect", "Fire" on the oldest builds.
+    inline const wchar_t* AFortPlayerController_EditSelectAction = nullptr;
+    // LocalOnEditActionEnd has the game's own Confirm Edit on Release: it may have left edit mode already.
+    inline bool AFortPlayerController_bEditActionEndConfirms = false;
     inline int32_t APlayerController_ConsoleCommandIndex = -1;
     inline int32_t IConsoleManager_ForEachConsoleObjectThatStartsWithIndex = -1;
     inline int32_t IConsoleManager_FindConsoleVariableIndex = -1;
@@ -1570,6 +1836,8 @@ namespace Natives
     inline ptrdiff_t FWorldContext_ThisCurrentWorld = -1;
     inline ptrdiff_t UGameInstance_WorldContext = -1;
     inline ptrdiff_t FMcpServiceConfig_ServicePermissions = -1;
+    // The size of one of them; -1 where it isn't read.
+    inline int32_t FMcpServiceConfig_ServicePermissionSize = -1;
     inline ptrdiff_t FGameServiceMcp_ServiceConfig = -1;
     inline ptrdiff_t FOnlineSubsystemMcp_McpGameService = -1;
     inline ptrdiff_t UMcpProfileGroup_McpSubsystem = -1;
@@ -1650,6 +1918,9 @@ namespace Natives
     // (AllowsContainerItemCacheLootDrops comes between).
     inline int32_t ABuildingContainer_ModifyLootDropsIndex = -1;
     inline int32_t ABuildingContainer_HideContainerIndex = -1;
+    // ABuildingContainer::OnCeaseRelevant, the stub SetContainerSearched ends on (HideContainer's index + 5); -1 where
+    // the build has no such call.
+    inline int32_t ABuildingContainer_OnCeaseRelevantIndex = -1;
     inline int32_t ABuildingContainer_InitializeTierGroupDataIndex = -1;
     // From 11.00: rolls PotentialRandomUpgrades and puts the one that hits in SearchLootTierGroup (bRoll false: marks the
     // container rolled without one).
@@ -1674,6 +1945,8 @@ namespace Natives
     // FFrame::Locals, right after Code (Epic's FFrame: Node, Object, Code, Locals): the frame ProcessEvent copied a native's
     // parameters into.
     inline ptrdiff_t FFrame_Locals = -1;
+    // FFrame::MostRecentPropertyAddress, after Locals and MostRecentProperty (+0x38 in 11.31 and 13.20).
+    inline ptrdiff_t FFrame_MostRecentPropertyAddress = -1;
     inline ptrdiff_t FFrame_PropertyChainForCompiledIn = -1;
     inline ptrdiff_t UChannel_NumOutRec = -1;
     inline ptrdiff_t UActorChannel_RelevantTime = -1;
@@ -1738,6 +2011,8 @@ namespace Natives
     // UWorld::AddOnActorSpawnedHandler: the world's unreflected OnActorSpawned, which UWorld::SpawnActor broadcasts last
     // (1.8.1 +0x390, 3.2, 4.4 and 5.0-5.40 +0x3E0).
     inline ptrdiff_t UWorld_OnActorSpawned = -1;
+    // AFortGameplayEffectDeliveryActor::OnExplodedDelegate (21.40's name), unreflected (4.10 +0x4F0, 5.41 and 6.00 +0x4A8, 7.40 +0x4D0, 8.51 and 9.41 +0x3F0, 10.40 +0x3C8).
+    inline ptrdiff_t AFortGameplayEffectDeliveryActor_OnExplodedDelegate = -1;
 
     // From 5.40 (The Getaway), Finder::ResolveSpecialActorReplicationLive: the game state's special actor list, which
     // every client's map and compass draw (AFortSpecialActorReplicationInfo::AddActorToReplicationList and
@@ -1805,16 +2080,19 @@ namespace Natives
     // component's (mov r13d, edx). 7.40 (CL-5046157, 0x10BE800) to 9.00 take the record already written out:
     // bool (UObject* This, TArray<uint8>* Data, ESaveOperation Operation) (mov r12d, r8d; 8.20 0x11EEC30, 8.50 0x135B850,
     // 9.00 0x13FD4A0), the buffer from ULevelSaveBaseComponent_SaveLevelRecordToBuffer (8.20 0x133EC80: false without a
-    // valid record), as the periodic save (8.20 0x11EDB60) and EndPlay (0x11D4F40) call them.
+    // valid record), as the periodic save (8.20 0x11EDB60) and EndPlay (0x11D4F40) call them. 12.21 (0x1DD15D0) to 13.20
+    // (0x23E8C10) take the same, from another prologue.
     namespace ESaveOperation
     {
         inline constexpr uint32_t Save = 0;
         inline constexpr uint32_t SaveAndCheckIn = 1;
-        // EndPlay's for a volume in a game (ReadOnly): the file checked in unsaved ("Unlocking level record").
+        // EndPlay's for a volume in a game (ReadOnly): the file checked in unsaved ("Unlocking level record"). Gone by 11.21,
+        // where the save only asks whether it is 1 and EndPlay (0x1834B80; 13.00 0x2347C30) passes 1 in a game too.
         inline constexpr uint32_t CheckIn = 2;
     }
     inline bool UFortLevelSaveComponent_CloudSaveTakesOperation = false;
     inline bool UFortLevelSaveComponent_CloudSaveTakesData = false;
+    inline bool UFortLevelSaveComponent_CloudSaveKnowsCheckIn = false;
     inline bool (*ULevelSaveBaseComponent_SaveLevelRecordToBuffer)(UObject* This, TArray<uint8_t>& Data) = nullptr;
     inline void (*USidecarSys_SetMeta)(UObject* This, const FString& AppName, const FString& FilePath, const FString& Key, const FString& Value) = nullptr;
     // From 7.00: AFortPlayerControllerAthena::ServerLoadPlotForPortal_Implementation (0xC65E80, slot 0x3E6), the game's
@@ -1891,6 +2169,9 @@ namespace Natives
     // "last-reset" meta): the base's reset (0x108BBA0: the volume's playset's own record, else a new one; bValidRecord)
     // and the file's reset time. The reset's step of the same name calls it.
     inline void (*UFortLevelSaveComponent_ResetLevelRecord)(UObject* This) = nullptr;
+    // ULevelSaveRecord::AddActorToSave(AActor*, const FVector&) (21.40 PDB; 13.00 0x24B9070): the actor's template and
+    // instance into the record, a settings machine into its VolumeInfoActorRecords.
+    inline bool (*ULevelSaveRecord_AddActorToSave)(UObject* This, AActor* Actor, const FVector& Offset) = nullptr;
     // ULevelSaveRecord's end of a read (0x1073950; 7.10 0x10A37A0; Core's name, after the reflected NotifyFinishedSpawning):
     // the records tidied after the read, the read flag cleared and OnFinishedRead broadcast (bSucceeded, else
     // "read_failed"). The other function that logs "read_failed" is ReadFromDisk.
@@ -1930,6 +2211,9 @@ namespace Natives
     inline ptrdiff_t UFortLevelSaveComponent_BeginPlayMnemonicFromResult = 0;
     inline void* (*UFortLevelSaveComponent_ClearLevelRecordAsync)(UObject* This) = nullptr;
     inline void* (*AFortVolume_SetVolumeStateAsync)(UObject* This, uint8_t NewState) = nullptr;
+    // AFortVolume::AddActor (10.40 0x1410BC0, 12.00 0x1A73DC0, 13.00 0x2063900), from AFortVolume::FindAddActor. Null on
+    // 9.41, whose AFortVolumeManager::HandleActorEnteredVolume (0x1377390) calls it.
+    inline void (*AFortVolume_AddActor)(UObject* This, UObject* Actor) = nullptr;
     inline bool (*UAsyncTaskQueue_IsEmpty)(const UObject* This) = nullptr;
     // From 7.30 (CL-4834550), UFortLevelSaveComponent::HookPermissions: the end of an island's permissions change, the
     // game's own (21.40's UPlayspaceComponent_CreativeToolsPermission::OnModifyCreativePlotPermissionsComplete; 7.30

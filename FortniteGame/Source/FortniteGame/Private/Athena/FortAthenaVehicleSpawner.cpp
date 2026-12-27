@@ -5,6 +5,7 @@
 #include "Finder.h"
 #include "Hooks.h"
 #include "Log.h"
+#include "Natives.h"
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
@@ -54,7 +55,11 @@ void AFortAthenaVehicleSpawner::BeginPlay()
 
 void AFortAthenaVehicleSpawner::SpawnVehicle()
 {
-    ProcessEvent(FindStaticFunction_SpawnVehicle(), nullptr);
+    // As Epic's (21.40 0x147DBFCD0, FindFunctionChecked by name): the native UFunction would run the empty _Implementation.
+    if (UFunction* const Function = FindFunction(FindStaticFunction_SpawnVehicle()->GetFName()))
+    {
+        ProcessEvent(Function, nullptr);
+    }
 }
 
 UClass* AFortAthenaVehicleSpawner::GetVehicleClass() const
@@ -92,6 +97,7 @@ void AFortAthenaVehicleSpawner::HookVTables()
         UE_LOG(LogFortVehicle, Error, TEXT("Finder: AFortAthenaVehicleSpawner::BeginPlay not found (SpawnVehicle_Implementation slot 0x%X), the placed vehicles don't spawn"), SpawnVehicleIndex);
         return;
     }
+    Natives::AActor_BeginPlayIndex = BeginPlayIndex;
     Hooks::SwapVTable(L"AFortAthenaVehicleSpawner::BeginPlay", VTable, BeginPlayIndex, reinterpret_cast<void*>(&BeginPlayHK), reinterpret_cast<void**>(&BeginPlayOG));
     UE_LOG(LogFortVehicle, Log, TEXT("Finder: AFortAthenaVehicleSpawner::BeginPlay slot 0x%X (stripped to its Super call), restored; SpawnVehicle_Implementation slot 0x%X"), BeginPlayIndex, SpawnVehicleIndex);
 }

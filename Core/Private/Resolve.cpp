@@ -9,10 +9,12 @@
 #include "Engine/EngineBaseTypes.h"
 #include "AI/Navigation/NavigationSystem.h"
 #include "Engine/World.h"
+#include "Weapons/FortGameplayEffectDeliveryActor.h"
 #include "GameFramework/WorldSettings.h"
 #include "Net/DataBunch.h"
 #include "TimerManager.h"
 #include "UObject/Class.h"
+#include "UObject/ObjectKey.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectArray.h"
 #include "UObject/UObjectGlobals.h"
@@ -97,6 +99,11 @@ static uint8_t Byte(uintptr_t Address)
 static uintptr_t FindInstruction(uintptr_t Begin, uintptr_t End, std::initializer_list<int32_t> Pattern)
 {
     const size_t Length = Pattern.size();
+    // The whole code; a function's few hundred bytes are read as they are.
+    if (Begin && End > Begin && End - Begin > 0x10000)
+    {
+        return Finder::FindBytes(Begin, End, Pattern.begin(), Length);
+    }
     for (uintptr_t Address = Begin; Begin && Address + Length <= End; ++Address)
     {
         size_t Index = 0;
@@ -1441,6 +1448,9 @@ static bool FindInlinedNetMode(uintptr_t Call, uintptr_t GetNetMode, Sites::FInl
     return true;
 }
 
+// UNetDriver's vtable, by the slot PlayReplay calls InitConnect through.
+static void** NetDriverVTableOf();
+
 static void ResolveEngineNet()
 {
     Require(L"UGameInstance::StartGameInstance", Natives::UGameInstance_StartGameInstance, FunctionOf(L"Failed to enter %s: %s. Please check the log for errors."));
@@ -1529,6 +1539,7 @@ static void ResolveEngineNet()
     Require(L"UEngine::CreateNamedNetDriver", Natives::UEngine_CreateNamedNetDriver, CreateCall ? Finder::RelativeTarget(CreateCall, 1, 5) : 0);
 
     uintptr_t FindNamed = 0;
+    uintptr_t FindNamedCall = 0;
     uintptr_t SetWorld = 0;
     uintptr_t FindCollection = 0;
     if (CreateCall)
@@ -1564,6 +1575,7 @@ static void ResolveEngineNet()
                 }
             }
             FindNamed = FindCall ? Finder::RelativeTarget(FindCall, 1, 5) : 0;
+            FindNamedCall = FindCall;
 
             // CurrentWorld->DemoNetDriver = Cast(FindNamedNetDriver(...)), then CurrentWorld->DemoNetDriver->SetWorld:
             // mov [world+0xB8], reg up to 2.1; 2.2 is known by the load that follows, mov rcx, [world+0x108].
@@ -1601,9 +1613,29 @@ static void ResolveEngineNet()
                     }
                 }
             }
+            // 13.20 (CL-13777676) hands the driver the caller's analytics provider first (UNetDriver::SetAnalyticsProvider,
+            // call [rax+260h]), then loads it from the world again: mov [rdi+0F0h], rbx (0x48B97E4); ...; mov rcx,
+            // [rdi+0F0h]; mov rdx, rdi; call SetWorld (0x48B982A).
+            uintptr_t SetCall = 0;
+            for (uintptr_t Store = FindNamed && !DemoStore ? FindInstruction(FindCall, FindCall + 0x60, { 0x48, 0x89 }) : 0; Store && !DemoStore; Store = FindInstruction(Store + 1, FindCall + 0x60, { 0x48, 0x89 }))
+            {
+                const int32_t Offset = *reinterpret_cast<const int32_t*>(Store + 3);
+                const uint8_t World = Byte(Store + 2) & 0x07;
+                if ((Byte(Store + 2) & 0xC0) != 0x80 || World == 0x04 || Offset <= WorldNetDriver || Offset >= 0x200)
+                {
+                    continue;
+                }
+                const uintptr_t Reload = FindInstruction(Store + 7, Store + 0x60, { 0x48, 0x8B, 0x88 | World, Offset & 0xFF, (Offset >> 8) & 0xFF, 0x00, 0x00, 0x48, 0x8B, 0xD0 | World, 0xE8 });
+                if (Reload)
+                {
+                    DemoStore = Store;
+                    WorldDemoNetDriver = Offset;
+                    SetCall = Reload + 10;
+                }
+            }
             if (DemoStore)
             {
-                const uintptr_t SetCall = FindRawCall(DemoStore + 7, DemoStore + 0x20);
+                SetCall = SetCall ? SetCall : FindRawCall(DemoStore + 7, DemoStore + 0x20);
                 SetWorld = SetCall ? Finder::RelativeTarget(SetCall, 1, 5) : 0;
 
                 for (uintptr_t Call = SetCall ? FindRawCall(SetCall + 5, SetCall + 0x30) : 0; Call; Call = FindRawCall(Call + 1, SetCall + 0x30))
@@ -1615,6 +1647,32 @@ static void ResolveEngineNet()
                     }
                 }
             }
+        }
+    }
+    // 13.40 (CL-14113327) has a virtual SetWorld (UDemoNetDriver's, 0x4957E70, calls UNetDriver's): mov [rdi+0F0h], rbx
+    // (0x4CB6697); ...; mov rdx, rdi; mov rcx, rbx; call [rax+380h] (0x4CB66DA); xor edx, edx; mov rcx, rdi; call
+    // FindCollectionByType. The function is UNetDriver's own slot; no other driver but the demo one has its own.
+    for (uintptr_t Find = FindNamedCall && !SetWorld && !FindCollection ? FindInstruction(FindNamedCall, FindNamedCall + 0xA0, { 0x33, 0xD2, 0x48, 0x8B, -1, 0xE8 }) : 0; Find && !SetWorld; Find = FindInstruction(Find + 1, FindNamedCall + 0xA0, { 0x33, 0xD2, 0x48, 0x8B, -1, 0xE8 }))
+    {
+        const uint8_t World = Byte(Find + 4) & 0x07;
+        const uintptr_t Call = Find - 6;
+        const int32_t Displacement = *reinterpret_cast<const int32_t*>(Call + 2);
+        const uintptr_t Store = FindInstruction(FindNamedCall, Call, { 0x48, 0x89, -1, -1, -1, 0x00, 0x00 });
+        const int32_t Offset = Store ? *reinterpret_cast<const int32_t*>(Store + 3) : 0;
+        if ((Byte(Find + 4) & 0xF8) != 0xC8 || Byte(Call) != 0xFF || Byte(Call + 1) != 0x90 || Displacement <= 0 || Displacement % 8 != 0 || Displacement >= 0x2000
+            || !Store || (Byte(Store + 2) & 0xC7) != (0x80 | World) || Offset <= WorldNetDriver || Offset >= 0x200
+            || !FindInstruction(Call - 0x0A, Call, { 0x48, 0x8B, 0xD0 | World }))
+        {
+            continue;
+        }
+        void** const NetDriver = NetDriverVTableOf();
+        const uintptr_t Body = NetDriver ? reinterpret_cast<uintptr_t>(NetDriver[Displacement / 8]) : 0;
+        if (Body && IsInText(Body))
+        {
+            WorldDemoNetDriver = Offset;
+            SetWorld = Body;
+            FindCollection = Finder::RelativeTarget(Find + 5, 1, 5);
+            Log::Info(L"Finder: UNetDriver::SetWorld is slot 0x{:X} (0x{:X})", Displacement / 8, SetWorld - Finder::ImageBase());
         }
     }
     Require(L"UEngine::FindNamedNetDriver", Natives::UEngine_FindNamedNetDriver, FindNamed);
@@ -1635,6 +1693,23 @@ static void ResolveEngineNet()
     // 7.40 (CL-5046157) keeps the world in rsi and the driver in rdi: lea rax, [rsi+28h], then mov [rdi+248h], rax
     // (SetWorld 0x29FBCE0). So any base register: lea rax, [reg+disp8] (48 8D 4x), then mov [reg+disp32], rax.
     for (uintptr_t Lea = !Notify && SetWorld && SetWorldEnd ? FindInstruction(SetWorld, SetWorldEnd, { 0x48, 0x8D }) : 0; Lea && !Notify; Lea = FindInstruction(Lea + 1, SetWorldEnd, { 0x48, 0x8D }))
+    {
+        if ((Byte(Lea + 2) & 0xF8) != 0x40 || Byte(Lea + 2) == 0x44)
+        {
+            continue;
+        }
+        for (uintptr_t Store = FindInstruction(Lea + 4, Lea + 0x20, { 0x48, 0x89 }); Store; Store = FindInstruction(Store + 1, Lea + 0x20, { 0x48, 0x89 }))
+        {
+            if ((Byte(Store + 2) & 0xF8) == 0x80 && Byte(Store + 2) != 0x84 && Byte(Store + 5) == 0x00 && Byte(Store + 6) == 0x00)
+            {
+                Notify = Byte(Lea + 3);
+                break;
+            }
+        }
+    }
+    // 13.00 (CL-13649278, UE 4.26) keeps the world in r14: lea rax, [r14+28h] (49 8D 46 28), then mov [rsi+208h], rax
+    // (SetWorld, 0x49481B9). Tried when no lea through rax..rdi is found.
+    for (uintptr_t Lea = !Notify && SetWorld && SetWorldEnd ? FindInstruction(SetWorld, SetWorldEnd, { 0x49, 0x8D }) : 0; Lea && !Notify; Lea = FindInstruction(Lea + 1, SetWorldEnd, { 0x49, 0x8D }))
     {
         if ((Byte(Lea + 2) & 0xF8) != 0x40 || Byte(Lea + 2) == 0x44)
         {
@@ -2348,6 +2423,23 @@ static void ResolveCoreUtilities()
             if (Finder::RelativeTarget(Site, 2, 10) == Finder::RelativeTarget(Site + 15, 2, 6) && (Start == Site || (!Start && !Finder::CallsTo(Site, false).empty())))
             {
                 SRand = Site;
+                ++Matches;
+            }
+        }
+    }
+    if (!Matches)
+    {
+        // 13.00 (UE 4.26, CL-13649278) gives it a frame, as Fractional now calls truncf, and saves xmm6 between the
+        // multiply and the add: sub rsp, 38h; imul eax, [GSRandSeed], 0BB38435h; movaps [rsp+20h], xmm6; add eax,
+        // 3619636Bh; mov [GSRandSeed], eax (0x3040170, GSRandSeed 0x896228C, 31 callers). The function starts just
+        // before the multiply; the inlined copies don't.
+        for (uintptr_t Site = FindInstruction(Finder::TextBegin(), Finder::TextEnd(), { 0x69, 0x05, -1, -1, -1, -1, 0x35, 0x84, 0xB3, 0x0B }); Site; Site = FindInstruction(Site + 1, Finder::TextEnd(), { 0x69, 0x05, -1, -1, -1, -1, 0x35, 0x84, 0xB3, 0x0B }))
+        {
+            const uintptr_t Start = Finder::FunctionStart(Site);
+            const uintptr_t Store = Start && Start < Site && Site - Start <= 8 ? FindInstruction(Site + 10, Site + 0x20, { 0x05, 0x6B, 0x63, 0x19, 0x36, 0x89, 0x05 }) : 0;
+            if (Store && Finder::RelativeTarget(Site, 2, 10) == Finder::RelativeTarget(Store + 5, 2, 6))
+            {
+                SRand = Start;
                 ++Matches;
             }
         }
@@ -3258,6 +3350,8 @@ static int32_t VirtualSlot(uintptr_t Site)
     return Displacement > 0 && Displacement % 8 == 0 ? Displacement / 8 : -1;
 }
 
+// 0 where the slot holds none of the game's code: the table's end, or a function of Core's. A walk that runs after a swap in
+// its table steps over the latter (IsCoreFunction).
 static uintptr_t VTableEntry(void** VTable, int32_t Index)
 {
     // 7.40's controllers have more than 0x400 slots (CL-5046157: AFortPlayerControllerOutpost's
@@ -3353,6 +3447,27 @@ static FCalledSlot CalledSlot(uintptr_t Begin, uintptr_t End, uintptr_t Function
         }
     }
     return Result;
+}
+
+static void** NetDriverVTableOf()
+{
+    const uintptr_t PlayReplay = FunctionOf(L"PlayReplay: failed to create demo net driver!");
+    const uintptr_t PlayReplayEnd = Finder::FunctionEnd(PlayReplay);
+    return PlayReplayEnd ? CalledSlot(PlayReplay, PlayReplayEnd, FunctionOf(L"UNetDriver::InitConnect")).VTable : nullptr;
+}
+
+// UNetConnection's vtable, by the slot Describe calls LowLevelGetRemoteAddress through.
+static void** NetConnectionVTableOf()
+{
+    // 1.7.2's Describe adds ", UniqueId: %s"; each spelling exists in one build family only.
+    uintptr_t Describe = 0;
+    for (const wchar_t* Anchor : { L"[UNetConnection] RemoteAddr: %s, Name: %s, Driver: %s, IsServer: %s, PC: %s, Owner: %s",
+                                   L"[UNetConnection] RemoteAddr: %s, Name: %s, Driver: %s, IsServer: %s, PC: %s, Owner: %s, UniqueId: %s" })
+    {
+        Describe = Describe ? Describe : FunctionOf(Anchor);
+    }
+    const uintptr_t DescribeEnd = Finder::FunctionEnd(Describe);
+    return DescribeEnd ? CalledSlot(Describe, DescribeEnd, FunctionOf(L"UNetConnection::LowLevelGetRemoteAddress")).VTable : nullptr;
 }
 
 static std::vector<std::pair<uintptr_t, uintptr_t>> NativeThunks(const char* Name)
@@ -3621,6 +3736,26 @@ static void ResolveReplication()
         PreReplication = Target;
         ++PreReplicationSites;
     }
+    // 13.40 (CL-14113327) has UE 4.26's FReplayHelper::ReplicateActor (0x4C8A320, the same log), which makes the call
+    // itself before it reads the actor's channel, with the connection's Driver: mov rdx, [rsi+58h]; mov rcx, rbx; ...;
+    // call CallPreReplication (0x4C8A36F). The first call after such a load.
+    const uintptr_t DemoReplicateTop = PreReplicationSites < 2 && DemoReplicate ? std::min(Finder::FunctionEnd(DemoReplicate), DemoReplicate + 0x80) : 0;
+    for (uintptr_t Load = DemoReplicateTop ? FindInstruction(DemoReplicate, DemoReplicateTop, { 0x48, 0x8B, -1, -1, 0x48, 0x8B, -1 }) : 0; Load && PreReplicationSites < 2; Load = FindInstruction(Load + 1, DemoReplicateTop, { 0x48, 0x8B, -1, -1, 0x48, 0x8B, -1 }))
+    {
+        // mov rdx, [reg+disp8] (not off rsp); mov rcx, reg.
+        if ((Byte(Load + 2) & 0xF8) != 0x50 || (Byte(Load + 2) & 0x07) == 0x04 || (Byte(Load + 6) & 0xF8) != 0xC8)
+        {
+            continue;
+        }
+        const uintptr_t Call = FindRawCall(Load + 7, Load + 0x28);
+        const uintptr_t Target = Call ? Finder::RelativeTarget(Call, 1, 5) : 0;
+        if (Target && Finder::CallsTo(Target, false).size() >= 2)
+        {
+            PreReplication = Target;
+            PreReplicationSites = 2;
+            Log::Info(L"Finder: AActor::CallPreReplication 0x{:X}, from FReplayHelper::ReplicateActor", Target - Finder::ImageBase());
+        }
+    }
     Require(L"AActor::CallPreReplication", Natives::AActor_CallPreReplication, PreReplicationSites >= 2 ? PreReplication : 0);
 
     // What ReplicateActor returns, as the engine's own caller reads it. UDemoNetDriver::DemoReplicateActor calls it
@@ -3687,7 +3822,12 @@ static void ResolveReplication()
     const uintptr_t FindOrAddEnd = FindOrAdd ? Finder::FunctionEnd(FindOrAdd) : 0;
     const uintptr_t Allocate = FindOrAddEnd ? FindInstruction(FindOrAdd, FindOrAddEnd, { 0xB9, -1, 0x00, 0x00, 0x00, 0xE8 }) : 0;
     const int32_t InfoSize = Allocate ? *reinterpret_cast<const int32_t*>(Allocate + 1) : 0;
-    if (InfoSize == 0xD0)
+    // 13.00 (CL-13649278, UE 4.26) is 0xD8: a double LastNetUpdateTimestamp at +0x28 after 0xD0's members up to
+    // LastNetUpdateTime (+0x24), so the sets move to +0x30 and +0x80, the bits to +0xD0, and ForceRelevantFrame
+    // follows at +0xD4 (FindOrAdd's constructor 0x4930B5F: mov dword ptr [rbx+60h], -1; [rbx+0B0h], -1; and byte ptr
+    // [rbx+0D0h], 0F0h). Those three are read from the constructor below, as for 0xD0's later layout.
+    const bool bTimestampInfo = InfoSize == 0xD8;
+    if (InfoSize == 0xD0 || bTimestampInfo)
     {
         for (ptrdiff_t* Offset : { &Natives::FNetworkObjectInfo_NextUpdateTime, &Natives::FNetworkObjectInfo_LastNetReplicateTime, &Natives::FNetworkObjectInfo_OptimalNetUpdateDelta,
                                    &Natives::FNetworkObjectInfo_LastNetUpdateTime, &Natives::FNetworkObjectInfo_Flags, &Natives::FNetworkObjectInfo_DormantConnections,
@@ -3712,7 +3852,7 @@ static void ResolveReplication()
     // and (6.31 0x27FD931: mov dword ptr [rbx+58h], -1; 0x27FD95B: mov dword ptr [rbx+0A8h], -1; 0x27FD978: and
     // byte ptr [rbx+0C8h], 0F8h). Only a constructor that clears the bits after both sets moves the offsets, so
     // builds with the bits first (and those whose constructor isn't inlined, as 1.8's) keep the size's layout.
-    if (InfoSize == 0xD0)
+    if (InfoSize == 0xD0 || bTimestampInfo)
     {
         constexpr ptrdiff_t FirstFreeIndexInSet = 0x30;
         ptrdiff_t FirstFreeStores[2] = { 0, 0 };
@@ -3750,6 +3890,11 @@ static void ResolveReplication()
             Natives::FNetworkObjectInfo_DormantConnections = Dormant;
             Natives::FNetworkObjectInfo_RecentlyDormantConnections = RecentlyDormant;
             Natives::FNetworkObjectInfo_Flags = BitsCleared;
+        }
+        else if (bTimestampInfo)
+        {
+            Log::Error(L"Finder: FNetworkObjectInfo is 0xD8 bytes but its constructor's sets and bits were not found");
+            ++MissingCount;
         }
     }
     Log::Info(L"Finder: FNetworkObjectInfo is 0x{:X} bytes, DormantConnections +0x{:X}, RecentlyDormantConnections +0x{:X}, bPendingNetUpdate +0x{:X}", InfoSize,
@@ -3828,6 +3973,39 @@ static void ResolveReplication()
             {
                 ConnectionDestroyedActors = *reinterpret_cast<const int32_t*>(Lea + 10);
                 DestructionInfoNetGUID = Byte(Lea + 3);
+                ++DestroyedActorAdds;
+            }
+        }
+        // 13.00 (CL-13649278, UE 4.26) moves the connection's Add into UNetConnection::AddDestructionInfo (0x4929220,
+        // called at 0x493BC62), still with CreateDestructionInfo inlined twice: mov rbx, rdx; mov rcx, [rcx+13D8h]
+        // (ReplicationConnectionDriver); test rcx, rcx; jz; ...; lea rdi, [rax+13E0h] (the set); ...; mov eax,
+        // [rbx+1Ch] (the info's NetGUID). Tried when no Add is in NotifyActorDestroyed itself.
+        std::vector<uintptr_t> AddTargets;
+        for (const auto& [Site, Target] : DestroyedActorAdds == 0 ? NotifyCalls : std::vector<std::pair<uintptr_t, uintptr_t>>())
+        {
+            const uintptr_t TargetEnd = Finder::FunctionEnd(Target);
+            if (!TargetEnd || TargetEnd - Target > 0x100 || std::find(AddTargets.begin(), AddTargets.end(), Target) != AddTargets.end())
+            {
+                continue;
+            }
+            const uintptr_t Info = FindInstruction(Target, Target + 0x10, { 0x48, 0x8B, 0xDA });
+            const uintptr_t Driver = Info ? FindInstruction(Info + 3, Target + 0x18, { 0x48, 0x8B, 0x89, -1, -1, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74 }) : 0;
+            const ptrdiff_t DriverOffset = Driver ? *reinterpret_cast<const int32_t*>(Driver + 3) : 0;
+            uintptr_t SetLea = 0;
+            for (uintptr_t Lea = Driver ? FindInstruction(Driver + 11, TargetEnd, { 0x48, 0x8D }) : 0; Lea && !SetLea; Lea = FindInstruction(Lea + 1, TargetEnd, { 0x48, 0x8D }))
+            {
+                SetLea = (Byte(Lea + 2) & 0xC0) == 0x80 && (Byte(Lea + 2) & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(Lea + 3) > DriverOffset ? Lea : 0;
+            }
+            uintptr_t GuidLoad = 0;
+            for (uintptr_t Load = SetLea ? FindInstruction(SetLea + 7, TargetEnd, { 0x8B, -1, -1 }) : 0; Load && !GuidLoad; Load = FindInstruction(Load + 1, TargetEnd, { 0x8B, -1, -1 }))
+            {
+                GuidLoad = (Byte(Load + 1) & 0xC7) == 0x43 ? Load : 0;
+            }
+            if (GuidLoad)
+            {
+                AddTargets.push_back(Target);
+                ConnectionDestroyedActors = *reinterpret_cast<const int32_t*>(SetLea + 3);
+                DestructionInfoNetGUID = Byte(GuidLoad + 2);
                 ++DestroyedActorAdds;
             }
         }
@@ -3923,6 +4101,23 @@ static void ResolveReplication()
         {
             const uintptr_t TargetEnd = Finder::FunctionEnd(Target);
             for (uintptr_t Lea = Target; TargetEnd && TargetEnd - Target < 0x200 && Lea + 7 <= TargetEnd; ++Lea)
+            {
+                const ptrdiff_t Offset = *reinterpret_cast<const int32_t*>(Lea + 3);
+                if (Byte(Lea) == 0x48 && Byte(Lea + 1) == 0x8D && (Byte(Lea + 2) & 0xC0) == 0x80 && (Byte(Lea + 2) & 0x07) != 0x04 && Offset > ActorChannels && Offset != ConnectionDestroyedActors && Offset < ConnectionDestroyedActors + 0x100
+                    && std::find(Found.begin(), Found.end(), Offset) == Found.end())
+                {
+                    Found.push_back(Offset);
+                }
+            }
+        }
+        // 13.40 (CL-14113327) has UE 4.26's virtual UNetConnection::NotifyActorDestroyed(Actor, bSeamlessTravel) for it:
+        // xor r8d, r8d; mov rdx, r13; mov rcx, rsi; call [rax+368h] (0x4B1CD3C), whose body (0x4AF6EB0) is the old helper.
+        void** const ConnectionTable = Found.empty() && NotifyDestroyedEnd ? NetConnectionVTableOf() : nullptr;
+        for (uintptr_t Call = ConnectionTable ? FindVirtualCall(NotifyDestroyed, NotifyDestroyedEnd) : 0; Call; Call = FindVirtualCall(Call + 1, NotifyDestroyedEnd))
+        {
+            const uintptr_t Body = FindInstruction(Call - 0x0C, Call, { 0x45, 0x33, 0xC0 }) ? VTableEntry(ConnectionTable, VirtualSlot(Call)) : 0;
+            const uintptr_t BodyEnd = Body ? Finder::FunctionEnd(Body) : 0;
+            for (uintptr_t Lea = Body; BodyEnd && BodyEnd - Body < 0x200 && Lea + 7 <= BodyEnd; ++Lea)
             {
                 const ptrdiff_t Offset = *reinterpret_cast<const int32_t*>(Lea + 3);
                 if (Byte(Lea) == 0x48 && Byte(Lea + 1) == 0x8D && (Byte(Lea + 2) & 0xC0) == 0x80 && (Byte(Lea + 2) & 0x07) != 0x04 && Offset > ActorChannels && Offset != ConnectionDestroyedActors && Offset < ConnectionDestroyedActors + 0x100
@@ -4315,6 +4510,24 @@ static void ResolveReplication()
             ++LastUpdateStores;
         }
     }
+    // 13.00 (CL-13649278, UE 4.26) stores Connection->Driver->GetElapsedTime(), a double, so nothing is converted:
+    // mov rax, [rdi+28h]; mov rcx, [rax+58h]; mov rax, [rcx+218h]; mov [rdi+88h], rax (0x473EAD7). The channel is the
+    // base of the first load and of the store. Only when no store above was found.
+    for (uintptr_t Load = LastUpdateStores == 0 && LastUpdateTimesStores == 0 && ReplicateActorEnd ? FindInstruction(ReplicateActor, ReplicateActorEnd, { -1, 0x8B, -1, -1, 0x48, 0x8B, -1, -1, 0x48, 0x8B, -1, -1, -1, 0x00, 0x00, -1, 0x89, -1, -1, -1, 0x00, 0x00 }) : 0; Load;
+         Load = FindInstruction(Load + 1, ReplicateActorEnd, { -1, 0x8B, -1, -1, 0x48, 0x8B, -1, -1, 0x48, 0x8B, -1, -1, -1, 0x00, 0x00, -1, 0x89, -1, -1, -1, 0x00, 0x00 }))
+    {
+        const uint8_t ChannelModRm = Byte(Load + 2);
+        const uint8_t StoreModRm = Byte(Load + 17);
+        const bool bChannelLoad = (Byte(Load) & 0xFE) == 0x48 && (ChannelModRm & 0xC0) == 0x40 && (ChannelModRm & 0x07) != 0x04;
+        const bool bDriverLoads = (Byte(Load + 6) & 0xC0) == 0x40 && (Byte(Load + 6) & 0x07) == ((ChannelModRm >> 3) & 0x07) && (Byte(Load + 10) & 0xC0) == 0x80 && (Byte(Load + 10) & 0x07) == ((Byte(Load + 6) >> 3) & 0x07);
+        const bool bStore = (Byte(Load + 15) & 0xFE) == 0x48 && (Byte(Load + 15) & 0x01) == (Byte(Load) & 0x01) && (StoreModRm & 0xC0) == 0x80 && (StoreModRm & 0x07) == (ChannelModRm & 0x07)
+            && ((StoreModRm >> 3) & 0x07) == ((Byte(Load + 10) >> 3) & 0x07);
+        if (bChannelLoad && bDriverLoads && bStore)
+        {
+            LastUpdateTime = *reinterpret_cast<const int32_t*>(Load + 18);
+            ++LastUpdateStores;
+        }
+    }
     if (LastUpdateStores == 0 && LastUpdateTimesStores == 1)
     {
         RequireOffset(L"UNetConnection::LastUpdateTimes", Natives::UNetConnection_LastUpdateTimes, LastUpdateTimes);
@@ -4569,15 +4782,7 @@ static void ResolveReplication()
     }
     RequireOffset(L"UNetConnection::ClientWorldPackageName", Natives::UNetConnection_ClientWorldPackageName, ClientWorldPackageName);
 
-    // 1.7.2's Describe adds ", UniqueId: %s"; each spelling exists in one build family only.
-    uintptr_t Describe = 0;
-    for (const wchar_t* Anchor : { L"[UNetConnection] RemoteAddr: %s, Name: %s, Driver: %s, IsServer: %s, PC: %s, Owner: %s",
-                                   L"[UNetConnection] RemoteAddr: %s, Name: %s, Driver: %s, IsServer: %s, PC: %s, Owner: %s, UniqueId: %s" })
-    {
-        Describe = Describe ? Describe : FunctionOf(Anchor);
-    }
-    const uintptr_t DescribeEnd = Finder::FunctionEnd(Describe);
-    void** ConnectionVTable = DescribeEnd ? CalledSlot(Describe, DescribeEnd, FunctionOf(L"UNetConnection::LowLevelGetRemoteAddress")).VTable : nullptr;
+    void** ConnectionVTable = NetConnectionVTableOf();
 
     // IsNetReady is the slot six before InitRemoteConnection and Tick the one before it; UNetDriver::TickFlush ticks
     // the server connection and each client connection through Tick. 1.7.2's TickFlush also calls IsNetReady(false)
@@ -4606,7 +4811,14 @@ static void ResolveReplication()
     {
         IsNetReady = InitRemoteConnection - 8;
     }
-    const int32_t ConnectionTick = IsNetReady - 1;
+    int32_t ConnectionTick = IsNetReady - 1;
+    // 13.40 (CL-14113327) has UE 4.26's Tick(float DeltaSeconds) before the old Tick(), which only calls it: mov rax, [rcx];
+    // xorps xmm1, xmm1; jmp [rax+2B8h] (slot 0x58, 0xBCE6C0). Core calls neither; the slot leads to the body below.
+    const uintptr_t OldTick = IsNetReady > 0 ? VTableEntry(ConnectionVTable, ConnectionTick) : 0;
+    if (OldTick && FindInstruction(OldTick, OldTick + 13, { 0x48, 0x8B, 0x01, 0x0F, 0x57, 0xC9, 0x48, 0xFF, 0xA0, -1, -1, 0x00, 0x00 }) == OldTick)
+    {
+        ConnectionTick = VirtualSlot(OldTick + 7);
+    }
     int32_t ConnectionTicks = 0;
     for (uintptr_t Call = TickFlushEnd && ConnectionTick >= 0 ? FindInstruction(TickFlush, TickFlushEnd, { 0x48, 0x8B, 0x01, 0xFF, 0x90 }) : 0; Call; Call = FindInstruction(Call + 1, TickFlushEnd, { 0x48, 0x8B, 0x01, 0xFF, 0x90 }))
     {
@@ -5187,6 +5399,40 @@ static void ResolveReplication()
             }
         }
     }
+    // 13.00 (CL-13649278, UE 4.26) has the iterator take a visible level only when it isn't being removed, so a third
+    // bit sits between the two and the associating test reads the byte: test byte ptr [rbx+1F4h], 20h (bIsVisible);
+    // jz; test byte ptr [rbx+1F6h], 8; jz; movzx eax, byte ptr [rbx+1F5h]; test al, 40h (bIsAssociatingLevel); jnz
+    // (0x5482701, 231 copies). The same vote as above picks the test nearly all copies make. The older pattern still
+    // matches a few unrelated pairs there ([reg+3F5h], 20h then [reg+3F6h], 40h), so this runs whenever no vote won.
+    if (AssociatingLevelTests < 1)
+    {
+        const std::initializer_list<int32_t> VisibleThenAssociating = { 0xF6, -1, -1, -1, 0x00, 0x00, -1, 0x74, -1, 0xF6, -1, -1, -1, 0x00, 0x00, -1, 0x74, -1, 0x0F, 0xB6, -1, -1, -1, 0x00, 0x00, 0xA8, -1, 0x75 };
+        AssociatingLevelVotes.clear();
+        int32_t Total = 0;
+        for (uintptr_t Test = FindInstruction(Finder::TextBegin(), TextEnd, VisibleThenAssociating); Test; Test = FindInstruction(Test + 1, TextEnd, VisibleThenAssociating))
+        {
+            const uint8_t Base = Byte(Test + 1) & 0x07;
+            const uint8_t Mask = Byte(Test + 26);
+            const bool bSameLevel = (Byte(Test + 1) & 0xF8) == 0x80 && Base != 0x04 && (Byte(Test + 10) & 0xF8) == 0x80 && (Byte(Test + 10) & 0x07) == Base && (Byte(Test + 20) & 0xC7) == (0x80 | Base);
+            const ptrdiff_t Visible = *reinterpret_cast<const int32_t*>(Test + 2);
+            const ptrdiff_t Offset = *reinterpret_cast<const int32_t*>(Test + 21);
+            if (bSameLevel && Offset == Visible + 1 && Mask && !(Mask & (Mask - 1)))
+            {
+                ++AssociatingLevelVotes[{ Offset, Mask }];
+                ++Total;
+            }
+        }
+        for (const auto& [Key, Votes] : AssociatingLevelVotes)
+        {
+            if (Votes >= 10 && Votes * 10 >= Total * 9)
+            {
+                AssociatingLevel = Key.first;
+                AssociatingLevelMask = Key.second;
+                AssociatingLevelTests = Votes;
+                Log::Info(L"Finder: ULevel::bIsAssociatingLevel +0x{:X} & 0x{:X} from {} of {} actor iterator tests (bIsVisible, then a third bit, then the byte)", AssociatingLevel, AssociatingLevelMask, Votes, Total);
+            }
+        }
+    }
     RequireOffset(L"ULevel::bIsAssociatingLevel", Natives::ULevel_bIsAssociatingLevel, AssociatingLevelTests >= 1 ? AssociatingLevel : 0);
     Natives::ULevel_bIsAssociatingLevelMask = Natives::ULevel_bIsAssociatingLevel > 0 ? AssociatingLevelMask : 0;
 
@@ -5689,8 +5935,13 @@ static void ResolveZone()
     const uintptr_t WorldIsReady = UniqueFunction({ 0x83, 0x8F, -1, -1, 0x00, 0x00, 0x01, 0xFF, 0x90, -1, -1, 0x00, 0x00, 0x48, 0x8B, 0xC8 });
     Require(L"AFortGameMode::FinishWorldInitialization", Natives::AFortGameMode_FinishWorldInitialization, WorldIsReady ? Finder::FunctionStart(WorldIsReady) : 0);
 
-    Require(L"AFortWorldManager::OnWorldRecordQueryComplete", Natives::AFortWorldManager_OnWorldRecordQueryComplete, FunctionOf(L"Invalid world record when transition to world query complete state!"));
-    Require(L"AFortWorldManager::ServerTickLoadingOrCreatingWorld", Natives::AFortWorldManager_ServerTickLoadingOrCreatingWorld, FunctionOf(L"Skipping loading of level %s, LevelStreaming does not exist"));
+    uintptr_t ServerTickLoading = FunctionOf(L"Skipping loading of level %s, LevelStreaming does not exist");
+    if (!ServerTickLoading)
+    {
+        // 13.20 (CL-13777676, 0x2487730) has a longer line.
+        ServerTickLoading = FunctionOf(L"Skipping loading of level %s, LevelStreaming does not exist or failed to load");
+    }
+    Require(L"AFortWorldManager::ServerTickLoadingOrCreatingWorld", Natives::AFortWorldManager_ServerTickLoadingOrCreatingWorld, ServerTickLoading);
 
     Sites::AIDirectorGetCurrentCalls.clear();
     size_t ExpectedDirectorCalls = 0;
@@ -5754,7 +6005,8 @@ static void ResolveZone()
 
     Require(L"AFortPlayerState::SetHeroType", Natives::AFortPlayerState_SetHeroType, FunctionOf(L"Hero gender does not match gender of HeroType %s!  Hero Gender is %d instead."));
     // Dresses the player state from its controller's hero, and from 2.4.2 the athena profile's favorite back bling
-    // (1.9 0x87A800 to 3.0 0xE75BB0). It logs this string when the parts chooser fails; 1.1 to 1.8.2 don't have it.
+    // (1.9 0x87A800 to 3.0 0xE75BB0). It logs this string when the parts chooser fails. 1.1 to 1.8.2 log no strings
+    // there (1.7.2 has the function, +0x844F60, unnamed), so they keep Core's own fill (AFortPlayerState::Hook).
     Natives::AFortPlayerState_ApplyCharacterCustomization = reinterpret_cast<decltype(Natives::AFortPlayerState_ApplyCharacterCustomization)>(
         FunctionOf(L"AFortPlayerState::ApplyCharacterCustomization - Failed initialization, using default parts. Player Controller: %s PlayerState: %s, HeroId: %s"));
     if (Natives::AFortPlayerState_ApplyCharacterCustomization)
@@ -5763,7 +6015,7 @@ static void ResolveZone()
     }
     else
     {
-        Log::Info(L"Finder: AFortPlayerState::ApplyCharacterCustomization isn't in this build (before 1.9); Core dresses the player state itself");
+        Log::Info(L"Finder: AFortPlayerState::ApplyCharacterCustomization not found (before 1.9 it logs no string); Core dresses the player state itself");
     }
     Require(L"UFortGlobals::ApplyHeroEffectsAndAbilities", Natives::UFortGlobals_ApplyHeroEffectsAndAbilities, FunctionOf(L"ApplyHeroEffectsAndAbilities succeeded"));
     // Which argument is the ability system: the function first tests it for null and calls its GetAbilitySystemComponent.
@@ -5845,17 +6097,18 @@ static void ResolveZone()
         TrySetHero = OnlyCaller(SetHero);
     }
     // 8.00 (CL-5203069) replaced setting a hero with the campaign hero loadout system (UFortCampaignHeroLoadoutItem,
-    // UFortHeroGameplayDefinition): the exe has no TrySetHeroImplementation to detour (its hero setter's only direct
-    // caller is the Battle Royale player state's virtual override) and its UFortHeroType has no AbilityKits, so Core's
-    // hero hook and the hero kit path are off there. The game's own loadout code applies the hero: its
+    // UFortHeroGameplayDefinition): its UFortHeroType has no AbilityKits and the hero setter's only direct caller is the
+    // Battle Royale player state's virtual override, so the search above can't reach TrySetHeroImplementation (which
+    // calls the setter through the vtable; still intact on 12.00 +0x21435A0 and 12.61 +0x23ACE00) and Core's hero hook
+    // and the hero kit path are off there. The game's own loadout code applies the hero: its
     // UFortGlobals::ApplyHeroEffectsAndAbilities (still the 7.00 shape, loadout first) is called from three functions.
     const bool HeroLoadoutBuild = Packed::Changelist() >= 5203069;
     if (HeroLoadoutBuild)
     {
         Natives::AFortPlayerController_TrySetHeroImplementation = nullptr;
-        Log::Info(L"Finder: AFortPlayerController::TrySetHeroImplementation isn't in this build (8.00's hero loadout system sets heroes); Core's hero hook is off");
+        Log::Info(L"Finder: AFortPlayerController::TrySetHeroImplementation is left unhooked from 8.00 (its hero loadout system sets heroes); Core's hero hook is off");
         Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly = true;
-        Log::Info(L"Finder: AFortGameState::ApplyHomebaseEffectsOnPlayerSetup applies the hero's effects and abilities in Save the World only; Battle Royale's players get the generic ability set on possession");
+        Log::Info(L"Finder: AFortGameState::ApplyHomebaseEffectsOnPlayerSetup applies the hero's effects and abilities in Save the World only; every player gets the generic ability set on possession (InitializePlayerGameplayAbilities)");
     }
     else
     {
@@ -5951,42 +6204,6 @@ static void ResolveZone()
         ++MissingCount;
     }
 
-    uintptr_t RecordLoaded = UniqueFunction({ 0x83, 0xA1, 0xE0, 0x03, 0x00, 0x00, 0xFD, 0x0F, 0xB6, 0xC2, 0x83, 0xE0, 0x01, 0x03, 0xC0, 0x09, 0x81, 0xE0, 0x03, 0x00, 0x00 });
-    if (!RecordLoaded)
-    {
-        // 1.10's beacon host keeps the bitfield at +0x3C8 (0x75C160). Other setters of bit 1 share the shape, but only
-        // this one goes on to test the same bitfield.
-        int32_t Matches = 0;
-        const std::initializer_list<int32_t> SetBit = { 0x83, 0xA1, -1, -1, 0x00, 0x00, 0xFD, 0x0F, 0xB6, 0xC2, 0x83, 0xE0, 0x01, 0x03, 0xC0, 0x09, 0x81, -1, -1, 0x00, 0x00, 0xF6, 0x81 };
-        for (uintptr_t Site = FindInstruction(Finder::TextBegin(), Finder::TextEnd(), SetBit); Site; Site = FindInstruction(Site + 1, Finder::TextEnd(), SetBit))
-        {
-            const int32_t Bitfield = *reinterpret_cast<const int32_t*>(Site + 2);
-            if (*reinterpret_cast<const int32_t*>(Site + 17) == Bitfield && *reinterpret_cast<const int32_t*>(Site + 23) == Bitfield)
-            {
-                RecordLoaded = Site;
-                ++Matches;
-            }
-        }
-        RecordLoaded = Matches == 1 ? RecordLoaded : 0;
-    }
-    if (!RecordLoaded)
-    {
-        // 5.0 (UE 4.21) works on a copy in r8d (CL-4214610 0xFE02E0, no .pdata entry): mov eax, [rcx+388h]; and eax,
-        // 0FFFFFFFDh; movzx r8d, dl; add r8d, r8d; or r8d, eax; mov [rcx+388h], r8d; test r8b, 2.
-        int32_t Matches = 0;
-        const std::initializer_list<int32_t> SetBit = { 0x8B, 0x81, -1, -1, 0x00, 0x00, 0x83, 0xE0, 0xFD, 0x44, 0x0F, 0xB6, 0xC2, 0x45, 0x03, 0xC0, 0x44, 0x0B, 0xC0, 0x44, 0x89, 0x81, -1, -1, 0x00, 0x00, 0x41, 0xF6, 0xC0, 0x02 };
-        for (uintptr_t Site = FindInstruction(Finder::TextBegin(), Finder::TextEnd(), SetBit); Site; Site = FindInstruction(Site + 1, Finder::TextEnd(), SetBit))
-        {
-            if (*reinterpret_cast<const int32_t*>(Site + 2) == *reinterpret_cast<const int32_t*>(Site + 22))
-            {
-                RecordLoaded = Site;
-                ++Matches;
-            }
-        }
-        RecordLoaded = Matches == 1 ? RecordLoaded : 0;
-    }
-    Require(L"AFortLobbyBeaconHost::SetWorldRecordLoaded", Natives::AFortLobbyBeaconHost_SetWorldRecordLoaded, IsFunctionEntry(RecordLoaded) ? RecordLoaded : 0);
-
     const uintptr_t FlushDormancy = reinterpret_cast<uintptr_t>(Natives::AActor_FlushNetDormancy);
     uintptr_t SharedEmpty = 0;
     for (uintptr_t Call = FlushDormancy ? FindRawCall(FlushDormancy, Finder::FunctionEnd(FlushDormancy)) : 0; Call && !SharedEmpty; Call = FindRawCall(Call + 5, Finder::FunctionEnd(FlushDormancy)))
@@ -6002,10 +6219,11 @@ static void ResolveZone()
     }
     Require(L"Shared empty function", Natives::SharedEmptyFunction, SharedEmpty);
 
-    const uintptr_t Permissions = FunctionOf(L"e1f31c211f28413186262d37a13fc84d");
+    uintptr_t Permissions = FunctionOf(L"e1f31c211f28413186262d37a13fc84d");
     const uintptr_t PermissionsEnd = Finder::FunctionEnd(Permissions);
     ptrdiff_t PermissionsArray = 0;
     int32_t PermissionAdds = 0;
+    uintptr_t PermissionAdd = 0;
     for (uintptr_t Lea = PermissionsEnd ? FindInstruction(Permissions, PermissionsEnd, { 0x49, 0x8D, 0x8D }) : 0; Lea; Lea = FindInstruction(Lea + 1, PermissionsEnd, { 0x49, 0x8D, 0x8D }))
     {
         const uintptr_t AddCall = FindRawCall(Lea + 7, Lea + 0x10);
@@ -6013,6 +6231,7 @@ static void ResolveZone()
         if (AddCall && (!PermissionAdds || Offset == PermissionsArray))
         {
             PermissionsArray = Offset;
+            PermissionAdd = AddCall;
             ++PermissionAdds;
         }
     }
@@ -6024,6 +6243,7 @@ static void ResolveZone()
         if (AddCall && (!PermissionAdds || Offset == PermissionsArray))
         {
             PermissionsArray = Offset;
+            PermissionAdd = AddCall;
             ++PermissionAdds;
         }
     }
@@ -6041,11 +6261,42 @@ static void ResolveZone()
         if (AddCall && (!PermissionAdds || Offset == PermissionsArray))
         {
             PermissionsArray = Offset;
+            PermissionAdd = AddCall;
             ++PermissionAdds;
         }
     }
-    Require(L"FortMcpConfig service permissions", Natives::FortMcpConfig_UpdateServicePermissions, PermissionAdds >= 2 ? Permissions : 0);
+    // The InstanceName argument (third; the config moves to fourth) exists only for its "MCP:EMBEDDED" check, so the
+    // string's reference inside the function tells the two forms apart (7.40 0xFFFF8009E1765F40: no such string, config
+    // third; 9.41, 10.40, 11.31, 12.00, 12.61, 21.40: referenced there, config fourth).
+    for (const uintptr_t Ref : PermissionAdds >= 2 ? Finder::StringRefs(L"MCP:EMBEDDED") : std::vector<uintptr_t>())
+    {
+        Natives::FortMcpServiceConfig_ConfigureServicePermissions_TakesInstanceName |= Ref >= Permissions && Ref < PermissionsEnd;
+    }
+    // 14.10 (CL-14312695) has ConfigurePlatformServicePermissions (0x1BA30C0, the config fifth) out of line, as 21.40 does:
+    // the credentials are in it alone, and the function wanted is the one with the check, which calls it (0x287A1C0).
+    for (const uintptr_t Ref : PermissionAdds >= 2 && !Natives::FortMcpServiceConfig_ConfigureServicePermissions_TakesInstanceName ? Finder::StringRefs(L"MCP:EMBEDDED") : std::vector<uintptr_t>())
+    {
+        const uintptr_t Owner = Finder::FunctionStart(Ref);
+        for (const auto& [Call, Target] : Owner ? Finder::DecodedDirectCalls(Owner) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+        {
+            if (Target == Permissions)
+            {
+                Permissions = Owner;
+                Natives::FortMcpServiceConfig_ConfigureServicePermissions_TakesInstanceName = true;
+                break;
+            }
+        }
+    }
+    Require(L"FortMcpServiceConfig::ConfigureServicePermissions", Natives::FortMcpServiceConfig_ConfigureServicePermissions, PermissionAdds >= 2 ? Permissions : 0);
+    if (PermissionAdds >= 2)
+    {
+        Log::Info(L"Finder: FortMcpServiceConfig::ConfigureServicePermissions takes the config as its {} argument", Natives::FortMcpServiceConfig_ConfigureServicePermissions_TakesInstanceName ? L"fourth" : L"third");
+    }
     RequireOffset(L"FMcpServiceConfig::ServicePermissions", Natives::FMcpServiceConfig_ServicePermissions, PermissionAdds >= 2 ? PermissionsArray : 0);
+    // The array's Add (5.41 0x10F3910, 11.31 0x1D39D10, 14.20 0x1BF8FB0): lea rdx, [rsi+rsi*2]; shl rdx, 4.
+    const uintptr_t PermissionAddBody = PermissionAdds >= 2 ? Finder::RelativeTarget(PermissionAdd, 1, 5) : 0;
+    const uintptr_t PermissionStep = IsInText(PermissionAddBody) ? FindInstruction(PermissionAddBody, PermissionAddBody + 0x60, { 0x48, 0x8D, 0x14, 0x76, 0x48, 0xC1, 0xE2, -1 }) : 0;
+    Natives::FMcpServiceConfig_ServicePermissionSize = PermissionStep && Byte(PermissionStep + 7) < 16 ? 3 << Byte(PermissionStep + 7) : -1;
 }
 
 // 6.30 (CL-4573096) adds FOnlineError overloads of FOnlineSubsystemMcp's QueueRequest: the bodies that log "Queuing
@@ -6300,6 +6551,46 @@ static void ResolveMcpProfile()
             uintptr_t Read = Getter ? FindInstruction(Getter, Getter + 0x10, { 0x48, 0x8B, 0x81 }) : 0;
             // 12.10 (CL-11883027, 0x94C2F0) reads the service into rdx after zeroing r8d: mov rdx, [rcx+2F8h] (+0x1A).
             for (uintptr_t Load = Getter && !Read ? FindInstruction(Getter, Getter + 0x20, { 0x48, 0x8B }) : 0; Load && !Read; Load = FindInstruction(Load + 1, Getter + 0x20, { 0x48, 0x8B }))
+            {
+                Read = (Byte(Load + 2) & 0xC7) == 0x81 ? Load : 0;
+            }
+            const int32_t Object = Read ? *reinterpret_cast<const int32_t*>(Read + 3) : 0;
+            for (uintptr_t Candidate = Read ? FindInstruction(Read + 7, Read + 0x40, { 0x48, 0x8B }) : 0; Candidate && !bService; Candidate = FindInstruction(Candidate + 1, Read + 0x40, { 0x48, 0x8B }))
+            {
+                if ((Byte(Candidate + 2) & 0xC7) == 0x81 && *reinterpret_cast<const int32_t*>(Candidate + 3) == Object + 8)
+                {
+                    ServiceObject = Object;
+                    McpAccess = *reinterpret_cast<const int32_t*>(AccessLoad + 3);
+                    bService = true;
+                }
+            }
+        }
+    }
+    if (!bService)
+    {
+        // 13.20 (CL-13777676 0x1490CEC) asks the subsystem for the service again, now through a lea: mov rdi, [rdi+0D0h]
+        // (Mcp); ...; mov rcx, [rdi] (OnlineSubMcp); lea rdx, [rbp+x]; call 0x10A3E30 (12.10's getter: mov rdx,
+        // [rcx+308h] ... mov rax, [rcx+310h]).
+        const std::vector<std::pair<uintptr_t, uintptr_t>> Calls = SendRequestNowEnd ? Finder::DecodedDirectCalls(SendRequestNow) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+        for (const auto& [Call, Getter] : Calls)
+        {
+            if (bService || Call < SendRequestNow + 0x20 || Byte(Call - 7) != 0x48 || Byte(Call - 6) != 0x8B || Byte(Call - 4) != 0x48 || Byte(Call - 3) != 0x8D || Byte(Call - 2) != 0x55)
+            {
+                continue;
+            }
+            const uint8_t AccessRegister = Byte(Call - 5) & 0x07;
+            if ((Byte(Call - 5) & 0xF8) != 0x08 || AccessRegister == 0x04 || AccessRegister == 0x05)
+            {
+                continue;
+            }
+            const int32_t AccessModRm = 0x80 | (AccessRegister << 3) | AccessRegister;
+            uintptr_t AccessLoad = 0;
+            for (uintptr_t Load = FindInstruction(Call - 0x20, Call - 7, { 0x48, 0x8B, AccessModRm }); Load; Load = FindInstruction(Load + 1, Call - 7, { 0x48, 0x8B, AccessModRm }))
+            {
+                AccessLoad = Load;
+            }
+            uintptr_t Read = 0;
+            for (uintptr_t Load = AccessLoad ? FindInstruction(Getter, Getter + 0x20, { 0x48, 0x8B }) : 0; Load && !Read; Load = FindInstruction(Load + 1, Getter + 0x20, { 0x48, 0x8B }))
             {
                 Read = (Byte(Load + 2) & 0xC7) == 0x81 ? Load : 0;
             }
@@ -6613,11 +6904,33 @@ static void ResolveSpawnContext()
     }
 }
 
+// UAbilitySystemComponent::GiveAbilityAndActivateOnce, the function that logs this. UE 4.26 adds
+// UAbilitySystemComponent::DecrementAbilityListLock, which gives the abilities added during the lock and inlines a copy
+// of it for the ones to activate once (13.00 CL-13649278 0x986310, ahead of the real one 0x9932C0 in .text). Right after
+// its frame it counts the lock down (sub dword ptr [rcx+AbilityScopeLockCount], 1 at 0x986334; or dec dword ptr
+// [rcx+...]), which GiveAbilityAndActivateOnce never does: with more than one function logging it, that one is passed over.
+static uintptr_t GiveAbilityAndActivateOnceFunction()
+{
+    uintptr_t First = 0;
+    for (const uintptr_t Reference : Finder::StringRefs(L"GiveAbilityAndActivateOnce called on ability %s on the client, not allowed!"))
+    {
+        const uintptr_t Function = Finder::FunctionStart(Reference);
+        First = First ? First : Function;
+        const bool bDecrementsLock = Function && (FindInstruction(Function, Function + 0x40, { 0x83, 0xA9, -1, -1, -1, -1, 0x01 })
+            || FindInstruction(Function, Function + 0x40, { 0xFF, 0x89, -1, -1, -1, -1 }));
+        if (Function && !bDecrementsLock)
+        {
+            return Function;
+        }
+    }
+    return First;
+}
+
 static void ResolveAbilitySystem()
 {
     Require(L"UAbilitySystemComponent::InternalTryActivateAbility", Natives::UAbilitySystemComponent_InternalTryActivateAbility, FunctionOf(L"InternalTryActivateAbility called with invalid Handle! ASC: %s. AvatarActor: %s"));
 
-    const uintptr_t ActivateOnce = FunctionOf(L"GiveAbilityAndActivateOnce called on ability %s on the client, not allowed!");
+    const uintptr_t ActivateOnce = GiveAbilityAndActivateOnceFunction();
     const uintptr_t ActivateOnceEnd = ActivateOnce ? Finder::FunctionEnd(ActivateOnce) : 0;
     uintptr_t GiveAbility = 0;
     int32_t LockCount = 0;
@@ -6628,6 +6941,18 @@ static void ResolveAbilitySystem()
         {
             GiveAbility = Target;
             LockCount = *reinterpret_cast<const int32_t*>(Compare + 2);
+        }
+    }
+    // 14.30 (CL-14456520 0xA38860) takes the list lock itself while it adds the ability, so it loads the count first:
+    // mov eax, [rcx+AbilityScopeLockCount]; ...; test eax, eax; jle.
+    for (uintptr_t Call = !GiveAbility && ActivateOnceEnd ? FindRawCall(ActivateOnce, ActivateOnceEnd) : 0; Call && !GiveAbility; Call = FindRawCall(Call + 1, ActivateOnceEnd))
+    {
+        const uintptr_t Target = Finder::RelativeTarget(Call, 1, 5);
+        const uintptr_t Load = FindInstruction(Target, Target + 0x20, { 0x8B, 0x81, -1, -1, -1, -1 });
+        if (Load && FindInstruction(Load + 6, Load + 0x14, { 0x85, 0xC0, 0x7E }))
+        {
+            GiveAbility = Target;
+            LockCount = *reinterpret_cast<const int32_t*>(Load + 2);
         }
     }
 
@@ -6759,14 +7084,18 @@ static void ResolveEngineLoopTicks()
                 {
                     continue;
                 }
-                // cmp dword ptr [rax], reg (39 30 / 44 39 30 ...), then jz short.
+                // cmp dword ptr [rax], reg (39 30 / 44 39 30 ...), then jz short. 13.00 (CL-13649278, UE 4.26)
+                // compares with zero: mov rax, [CVar]; xor r13b, r13b; cmp dword ptr [rax], 0 (83 38 00); jz short
+                // (FEngineLoop::Tick 0x903C67, the static stored at 0x9049DE).
                 for (uintptr_t Compare = Load + 7; Compare < Load + 0x18; ++Compare)
                 {
-                    if (Byte(Compare) != 0x39 || (Byte(Compare + 1) & 0xC7) != 0x00 || Byte(Compare + 2) != 0x74)
+                    const bool bRegisterCompare = Byte(Compare) == 0x39 && (Byte(Compare + 1) & 0xC7) == 0x00 && Byte(Compare + 2) == 0x74;
+                    const bool bZeroCompare = !bRegisterCompare && Byte(Compare) == 0x83 && Byte(Compare + 1) == 0x38 && Byte(Compare + 2) == 0x00 && Byte(Compare + 3) == 0x74;
+                    if (!bRegisterCompare && !bZeroCompare)
                     {
                         continue;
                     }
-                    const uintptr_t Branch = Compare + 2;
+                    const uintptr_t Branch = Compare + (bZeroCompare ? 3 : 2);
                     const uintptr_t NotIdle = Branch + 2 + static_cast<int8_t>(Byte(Branch + 1));
                     const uintptr_t FocusTest = Branch + 2;
                     const bool bFocus = Byte(FocusTest) == 0xE8 && Byte(FocusTest + 5) == 0x84 && Byte(FocusTest + 6) == 0xC0 && Byte(FocusTest + 7) == 0x75 && FocusTest + 9 + static_cast<int8_t>(Byte(FocusTest + 8)) == NotIdle;
@@ -6873,8 +7202,10 @@ static void ResolveSession()
             InitGameCandidates.push_back(Function);
         }
     }
-    for (const uintptr_t FortInitGame : InitGameCandidates)
+    const size_t NumReaders = InitGameCandidates.size();
+    for (size_t Index = 0; Index < InitGameCandidates.size(); ++Index)
     {
+        const uintptr_t FortInitGame = InitGameCandidates[Index];
         SessionClass = 0;
         SessionClassEntries = 0;
         for (void** Entry : VTablesWithEntry(FortInitGame))
@@ -6893,6 +7224,19 @@ static void ResolveSession()
         if (SessionClassEntries)
         {
             break;
+        }
+        // 13.30 (CL-13884634) reads the option in a function of its own (0x23EE3F0), which InitGame (0x23DEF80) calls:
+        // once no reader is a virtual with the getter after it, the functions calling the readers are tried.
+        for (size_t Reader = 0; Index + 1 == NumReaders && Reader < NumReaders; ++Reader)
+        {
+            for (const uintptr_t Site : Finder::CallsTo(InitGameCandidates[Reader], false))
+            {
+                const uintptr_t Function = Finder::FunctionStart(Site);
+                if (Function && std::find(InitGameCandidates.begin(), InitGameCandidates.end(), Function) == InitGameCandidates.end())
+                {
+                    InitGameCandidates.push_back(Function);
+                }
+            }
         }
     }
     Require(L"AFortGameMode::GetGameSessionClass", Natives::AFortGameMode_GetGameSessionClass, SessionClassEntries ? SessionClass : 0);
@@ -7657,6 +8001,7 @@ bool Finder::ResolveScriptFrame()
     Natives::FFrame_Object = Object;
     // Epic's FFrame declares Node, Object, Code, Locals in a row (5.40: +0x10, +0x18, +0x20, +0x28).
     Natives::FFrame_Locals = Code + static_cast<ptrdiff_t>(sizeof(void*));
+    Natives::FFrame_MostRecentPropertyAddress = Natives::FFrame_Locals + static_cast<ptrdiff_t>(2 * sizeof(void*));
     Natives::FFrame_PropertyChainForCompiledIn = PropertyChain;
     Natives::FFrame_Step = reinterpret_cast<decltype(Natives::FFrame_Step)>(Step);
     Natives::FFrame_StepExplicitProperty = reinterpret_cast<decltype(Natives::FFrame_StepExplicitProperty)>(StepExplicitProperty);
@@ -7945,6 +8290,34 @@ bool Finder::ResolvePlayerControllerCheats()
     Natives::APlayerController_AddCheats = IsInText(AddCheats) ? reinterpret_cast<decltype(Natives::APlayerController_AddCheats)>(AddCheats) : nullptr;
     Log::Info(L"Finder: APlayerController::EnableCheats is slot 0x{:X}, AddCheats slot 0x{:X} (0x{:X})", EnableCheats, Natives::APlayerController_AddCheatsIndex,
         AddCheats ? AddCheats - Finder::ImageBase() : 0);
+    return true;
+}
+
+bool Finder::ResolveInitCheatManager()
+{
+    if (Natives::UCheatManager_InitCheatManagerIndex >= 0)
+    {
+        return true;
+    }
+    if (!ResolvePlayerControllerCheats() || !Natives::APlayerController_AddCheats)
+    {
+        return false;
+    }
+    // APlayerController::AddCheats ends with CheatManager->InitCheatManager() on the object it made, after the world's and
+    // the game mode's AllowCheats virtuals: 10.40 0xFFFF800895C9B240 call [rdx+3C8h], 12.00 0xFFFF800892C07507 and 12.61
+    // 0xFFFF80099D4930D7 call [rdx+3F0h], 21.40 0x151CFBA52 call [rax+440h]. UCheatManager's own entry there is its
+    // InitCheatManager (12.61 0xFFFF80099D0A06D0, a jump to the ReceiveInitCheatManager thunk), never a stub.
+    const std::vector<int32_t> Displacements = Finder::DecodedVirtualCallDisplacements(reinterpret_cast<uintptr_t>(Natives::APlayerController_AddCheats));
+    const int32_t Index = Displacements.size() >= 3 && Displacements.back() > 0 && Displacements.back() % static_cast<int32_t>(sizeof(void*)) == 0
+        ? Displacements.back() / static_cast<int32_t>(sizeof(void*)) : -1;
+    const uintptr_t Own = Index >= 0 ? VTableEntry(CdoVTable(L"/Script/Engine.CheatManager"), Index) : 0;
+    if (!IsInText(Own) || Finder::IsStubFunction(Own))
+    {
+        Log::Error(L"Finder: UCheatManager::InitCheatManager not found (slot {}, {} virtual calls in AddCheats)", Index, Displacements.size());
+        return false;
+    }
+    Natives::UCheatManager_InitCheatManagerIndex = Index;
+    Log::Info(L"Finder: UCheatManager::InitCheatManager is slot 0x{:X} (0x{:X})", Index, Own - Finder::ImageBase());
     return true;
 }
 
@@ -8484,6 +8857,7 @@ bool Finder::ResolvePickupGiveLive()
     void** PickupVTable = CdoVTable(L"/Script/FortniteGame.FortPickup");
     uintptr_t SetPickupTarget = SpawnMissionItemPickup ? LastCall(SpawnMissionItemPickup) : 0;
     uintptr_t VirtualSetPickupTarget = 0;
+    int32_t VirtualSetPickupTargetIndex = -1;
     // 10.00 makes SetPickupTarget virtual (21.40 has it in AFortPickup's vtable): CL-7704164's SpawnMissionItemPickup
     // (0x17ABAD0) ends with call [rax+600h] on the new pickup, after its last direct call (FortPlayerPawn::StaticClass
     // for the IsA). Slot 0xC0 is 0x17496C0, 9.41's direct target 0x16B5F00 in shape.
@@ -8504,6 +8878,7 @@ bool Finder::ResolvePickupGiveLive()
             if (const uintptr_t Virtual = VTableEntry(PickupVTable, VirtualSlot(LastVirtualCall)); Virtual && IsInText(Virtual))
             {
                 VirtualSetPickupTarget = Virtual;
+                VirtualSetPickupTargetIndex = VirtualSlot(LastVirtualCall);
             }
         }
     }
@@ -8589,8 +8964,12 @@ bool Finder::ResolvePickupGiveLive()
     }
     Natives::AFortPickup_GivePickupToIndex = GiveIndex;
     Natives::AFortPickup_SetPickupTarget = reinterpret_cast<decltype(Natives::AFortPickup_SetPickupTarget)>(SetPickupTarget);
-    Log::Info(L"Finder: AFortPickup::GivePickupTo is slot 0x{:X}{}, SetPickupTarget +0x{:X}", GiveIndex,
-        Natives::AFortPickup_GivePickupToTakesDestroyPickup ? L" (takes bDestroyPickup)" : L"", SetPickupTarget - Finder::ImageBase());
+    // Only where the virtual call named the function the give was found through; a build whose SpawnMissionItemPickup
+    // calls SetPickupTarget directly (before 10.00) has no slot.
+    Natives::AFortPickup_SetPickupTargetIndex = VirtualSetPickupTarget && SetPickupTarget == VirtualSetPickupTarget ? VirtualSetPickupTargetIndex : -1;
+    Log::Info(L"Finder: AFortPickup::GivePickupTo is slot 0x{:X}{}, SetPickupTarget +0x{:X}{}", GiveIndex,
+        Natives::AFortPickup_GivePickupToTakesDestroyPickup ? L" (takes bDestroyPickup)" : L"", SetPickupTarget - Finder::ImageBase(),
+        Natives::AFortPickup_SetPickupTargetIndex >= 0 ? std::format(L" (virtual, slot 0x{:X})", Natives::AFortPickup_SetPickupTargetIndex) : std::wstring());
 
     // AFortPickup::OnPickupGivenTo(InventoryOwner), the slot after GivePickupTo (21.40's order), is empty in AFortPickup and
     // the stripped give no longer calls it. Wick's Bounty's coin overrides it (AFortGameModePickup_Wax, 9.01 CL-6428087
@@ -9109,6 +9488,177 @@ uint8_t* Finder::ImplementationCall(UFunction* Function)
     return reinterpret_cast<uint8_t*>(Implementation);
 }
 
+void* Finder::GrantTransientQuest()
+{
+    // 15.00 (CL-14835335): UFortTransientQuestGameplayAbility::CompleteQuest (0x1CB2800) ends in a jump to the component's
+    // CompleteQuest (0x1FB69C0). UFortPlayerBountyGameplayAbility::BountyPoached (0x1CB07C0) calls its
+    // GrantAndCompleteTransientQuest (0x1FC0230), which binds the function to run once the quest is loaded (0x1FC1A40), and that
+    // calls GrantTransientQuest (0x1FC0390) and then CompleteQuest.
+    UFunction* const CompleteQuest = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortTransientQuestGameplayAbility:CompleteQuest");
+    UFunction* const BountyPoached = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerBountyGameplayAbility:BountyPoached");
+    const uintptr_t AbilityComplete = CompleteQuest ? ParameterlessExecTarget(reinterpret_cast<uintptr_t>(CompleteQuest->GetNativeFunc())) : 0;
+    const uintptr_t AbilityPoached = BountyPoached ? ParameterlessExecTarget(reinterpret_cast<uintptr_t>(BountyPoached->GetNativeFunc())) : 0;
+    const auto CompleteBranches = AbilityComplete ? DecodedDirectBranches(AbilityComplete) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+    const uintptr_t ComponentComplete = CompleteBranches.empty() ? 0 : CompleteBranches.back().second;
+    for (const std::pair<uintptr_t, uintptr_t>& Branch : ComponentComplete && AbilityPoached ? DecodedDirectBranches(AbilityPoached) : std::vector<std::pair<uintptr_t, uintptr_t>>{})
+    {
+        if (!IsInText(Branch.second) || FunctionStart(Branch.second) != Branch.second)
+        {
+            continue;
+        }
+        for (const std::pair<uintptr_t, uintptr_t>& Bound : DecodedAddressesTaken(Branch.second))
+        {
+            const auto Calls = IsInText(Bound.second) && FunctionStart(Bound.second) == Bound.second ? DecodedDirectCalls(Bound.second) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+            for (size_t Index = 1; Index < Calls.size(); ++Index)
+            {
+                if (Calls[Index].second == ComponentComplete)
+                {
+                    Log::Info(L"Finder: UFortControllerComponent_TransientQuests::GrantTransientQuest at +0x{:X}", Calls[Index - 1].second - ImageBase());
+                    return reinterpret_cast<void*>(Calls[Index - 1].second);
+                }
+            }
+        }
+    }
+    if (BountyPoached)
+    {
+        Log::Error(L"Finder: UFortControllerComponent_TransientQuests::GrantTransientQuest not found, so no quest can be given in a match");
+    }
+    return nullptr;
+}
+
+void* Finder::EquipTransientQuestAbility()
+{
+    // 15.00 (CL-14835335): GrantTransientQuest (0x1FC0390) ends on it (0x1FB9D40), with the same two parameters.
+    const uintptr_t Grant = reinterpret_cast<uintptr_t>(GrantTransientQuest());
+    const auto Branches = Grant ? DecodedDirectBranches(Grant) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+    const uintptr_t Equip = Branches.empty() ? 0 : Branches.back().second;
+    if (!Equip || !IsInText(Equip) || FunctionStart(Equip) != Equip)
+    {
+        if (Grant)
+        {
+            Log::Error(L"Finder: UFortControllerComponent_TransientQuests::EquipQuestAbility not found, so a new pawn doesn't get the match quests' abilities");
+        }
+        return nullptr;
+    }
+    Log::Info(L"Finder: UFortControllerComponent_TransientQuests::EquipQuestAbility at +0x{:X}", Equip - ImageBase());
+    return reinterpret_cast<void*>(Equip);
+}
+
+void* Finder::FailTransientQuest()
+{
+    // 15.00 (CL-14835335): UFortTransientQuestGameplayAbility::FailQuest (0x1CB5CB0) ends on the component's (0x1FC3BB0).
+    UFunction* const FailQuest = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortTransientQuestGameplayAbility:FailQuest");
+    const uintptr_t AbilityFail = FailQuest ? ParameterlessExecTarget(reinterpret_cast<uintptr_t>(FailQuest->GetNativeFunc())) : 0;
+    const auto Branches = AbilityFail ? DecodedDirectBranches(AbilityFail) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+    const uintptr_t Fail = Branches.empty() ? 0 : Branches.back().second;
+    if (!Fail || !IsInText(Fail) || FunctionStart(Fail) != Fail)
+    {
+        if (FailQuest)
+        {
+            Log::Error(L"Finder: UFortControllerComponent_TransientQuests::FailQuest not found, so a bounty that ended with its player's pawn stays in their list");
+        }
+        return nullptr;
+    }
+    Log::Info(L"Finder: UFortControllerComponent_TransientQuests::FailQuest at +0x{:X}", Fail - ImageBase());
+    return reinterpret_cast<void*>(Fail);
+}
+
+static void* SingleFunctionNaming(const wchar_t* Text)
+{
+    uintptr_t Found = 0;
+    for (const uintptr_t Ref : Finder::StringRefs(Text))
+    {
+        const uintptr_t Function = Finder::FunctionStart(Ref);
+        if (!Function || (Found && Function != Found))
+        {
+            return nullptr;
+        }
+        Found = Function;
+    }
+    return reinterpret_cast<void*>(Found);
+}
+
+void* Finder::FindServicePrice()
+{
+    // 15.00 (CL-14835335) 0x24661C0 (service, TOptional<int32>& result, row, level): its first use keeps this name for the curve
+    // table's warnings.
+    void* const Function = SingleFunctionNaming(L"UFortConversationTaskNode_Service::FindServicePrice");
+    Function ? Log::Info(L"Finder: UFortConversationTaskNode_Service::FindServicePrice at +0x{:X}", reinterpret_cast<uintptr_t>(Function) - ImageBase())
+             : Log::Error(L"Finder: UFortConversationTaskNode_Service::FindServicePrice not found, so characters sell nothing");
+    return Function;
+}
+
+void* Finder::InternalConvertPawn()
+{
+    // 15.00 (CL-14835335) 0x246D380 (component, pawn, the pawn's component): the only one that binds OnConvertedPawnDied.
+    void* const Function = SingleFunctionNaming(L"&UFortPawnComponent_Convert::OnConvertedPawnDied");
+    Function ? Log::Info(L"Finder: UFortPawnComponent_Convert::InternalConvertPawn at +0x{:X}", reinterpret_cast<uintptr_t>(Function) - ImageBase())
+             : Log::Error(L"Finder: UFortPawnComponent_Convert::InternalConvertPawn not found, so characters can't be hired");
+    return Function;
+}
+
+uint8_t* Finder::InternalConvertPawnUnregisterSpecialActorCall()
+{
+    // 15.00 (CL-14835335) 0x246D641: test rax, rax; jz +8; mov rcx, rax; call (an empty function), after the pawn's
+    // FindComponentByClass(UAthenaSpecialActorComponent). Its other empty call has another object in rcx.
+    const uintptr_t Function = reinterpret_cast<uintptr_t>(InternalConvertPawn());
+    const uintptr_t End = Function ? FunctionEnd(Function) : 0;
+    uintptr_t Call = 0;
+    for (uintptr_t Site = End ? FindInstruction(Function, End, { 0x48, 0x85, 0xC0, 0x74, 0x08, 0x48, 0x8B, 0xC8, 0xE8 }) : 0; Site;
+        Site = FindInstruction(Site + 1, End, { 0x48, 0x85, 0xC0, 0x74, 0x08, 0x48, 0x8B, 0xC8, 0xE8 }))
+    {
+        if (IsStubFunction(RelativeTarget(Site + 8, 1, 5)))
+        {
+            if (Call)
+            {
+                return nullptr;
+            }
+            Call = Site + 8;
+        }
+    }
+    return reinterpret_cast<uint8_t*>(Call);
+}
+
+uint8_t* Finder::InternalConvertPawnForceReviveCall()
+{
+    // 15.00 (CL-14835335) 0x246D73C, behind `if (Pawn->bIsDBNO)`: mov rcx, rdi; call (an empty function); mov rax, [rdi];
+    // mov rcx, rdi (GetMaxHealth, then SetHealth and UnCrouch).
+    const uintptr_t Function = reinterpret_cast<uintptr_t>(InternalConvertPawn());
+    const uintptr_t End = Function ? FunctionEnd(Function) : 0;
+    uintptr_t Call = 0;
+    for (uintptr_t Site = End ? FindInstruction(Function, End, { 0x48, 0x8B, 0xCF, 0xE8 }) : 0; Site; Site = FindInstruction(Site + 1, End, { 0x48, 0x8B, 0xCF, 0xE8 }))
+    {
+        static constexpr uint8_t Next[] = { 0x48, 0x8B, 0x07, 0x48, 0x8B, 0xCF };
+        if (Site + 8 + sizeof(Next) <= End && memcmp(reinterpret_cast<const void*>(Site + 8), Next, sizeof(Next)) == 0 && IsStubFunction(RelativeTarget(Site + 3, 1, 5)))
+        {
+            if (Call)
+            {
+                return nullptr;
+            }
+            Call = Site + 3;
+        }
+    }
+    return reinterpret_cast<uint8_t*>(Call);
+}
+
+void* Finder::FindActorByClassGetFoundActors(uintptr_t IsRequirementSatisfied, uintptr_t GatherStaticExtraData)
+{
+    // 15.00 (CL-14835335): both (0x246DC90, 0x2466D20) make an FFindActorByClassData (0x2453550) and call GetFoundActors
+    // (0x24693E0: node, TArray<AActor*>& result, context, the data) right after.
+    const auto Calls = DecodedDirectCalls(IsRequirementSatisfied);
+    const auto Others = DecodedDirectCalls(GatherStaticExtraData);
+    for (size_t Index = 1; Calls.size() > 1 && Index < Others.size(); ++Index)
+    {
+        if (Others[Index - 1].second == Calls[0].second && Others[Index].second == Calls[1].second)
+        {
+            Log::Info(L"Finder: UFortConversationTaskNode_FindActorByClass::GetFoundActors at +0x{:X}", Calls[1].second - ImageBase());
+            return reinterpret_cast<void*>(Calls[1].second);
+        }
+    }
+    Log::Error(L"Finder: UFortConversationTaskNode_FindActorByClass::GetFoundActors not found, so characters sell no intel");
+    return nullptr;
+}
+
 uint8_t* Finder::StrippedComplexCustomStatEvent(UFunction* SendComplexCustomStatEvent)
 {
     // 7.20's exec (0x1795C60; 7.40 0x17F6950) steps over the parameters, copies the two tag containers and calls the
@@ -9142,6 +9692,28 @@ uint8_t* Finder::StrippedComplexCustomStatEvent(UFunction* SendComplexCustomStat
         }
     }
     return Matches == 1 ? Found : nullptr;
+}
+
+void Finder::ResolveQuestXPEventTable()
+{
+    // The XP check the builds keep for the bots' stat events (12.00 0x21CDBE0's log line, 12.21 0x22FE310, 12.50 0x240BAD0,
+    // 13.00 0x2884E60, 13.20 0x2919C90) first makes the table for the bot's world, and returns if it can't:
+    //   call InitializeXPEventTable; test al, al; jz (12.x +0x67, 13.x +0x63)
+    // which starts by looking whether there is one (13.00 0x2883760: cmp qword ptr [XPEventTable], 0).
+    const uintptr_t BotCheck = FunctionOf(L"XP Stat Event '%s' is once only and cleared by a bot");
+    const uintptr_t Call = BotCheck ? FindInstruction(BotCheck, BotCheck + 0xC0, { 0xE8, -1, -1, -1, -1, 0x84, 0xC0, 0x0F, 0x84 }) : 0;
+    const uintptr_t Initialize = Call ? Finder::RelativeTarget(Call, 1, 5) : 0;
+    const uintptr_t Compare = IsInText(Initialize) && Finder::FunctionStart(Initialize) == Initialize
+        ? FindInstruction(Initialize, Initialize + 0x40, { 0x48, 0x83, 0x3D, -1, -1, -1, -1, 0x00 }) : 0;
+    if (!Compare)
+    {
+        Log::Info(L"Finder: UFortQuestManager's shared XP event table: {}", BotCheck ? L"not found" : L"none in this build");
+        return;
+    }
+    Natives::UFortQuestManager_InitializeXPEventTable = reinterpret_cast<bool (*)(UWorld*)>(Initialize);
+    Natives::UFortQuestManager_XPEventTable = reinterpret_cast<UDataTable**>(Finder::RelativeTarget(Compare, 3, 8));
+    Log::Info(L"Finder: UFortQuestManager's shared XP event table at +0x{:X}, made by +0x{:X}",
+        Finder::RelativeTarget(Compare, 3, 8) - Finder::ImageBase(), Initialize - Finder::ImageBase());
 }
 
 bool Finder::ResolveQuestStatEventListenersLive(int32_t NumLists)
@@ -9254,6 +9826,39 @@ bool Finder::ResolveGoalManagerLive()
     Natives::AFortAIGoalManager_FindAssignmentInList = reinterpret_cast<decltype(Natives::AFortAIGoalManager_FindAssignmentInList)>(FindInList);
     Natives::UFortAIAssignment_Goals = GoalsOffset;
     Log::Info(L"Finder: UFortAIAssignment goals +0x{:X}", GoalsOffset);
+
+    // CreateWorldAssignment (13.00 0x1A7E7D0) calls AFortAIGoalManager::FindOrCreateAssignment (0x1A82210): the one
+    // function below its exec whose first call is the list lookup and which reads the identifier's type from its third
+    // argument before it. The exec copies the identifier first, so CreateWorldAssignment isn't its first call.
+    UFunction* const CreateWorldAssignment = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortAIGoalManager:CreateWorldAssignment");
+    const uintptr_t Exec = CreateWorldAssignment ? reinterpret_cast<uintptr_t>(CreateWorldAssignment->GetNativeFunc()) : 0;
+    const uintptr_t ExecEnd = IsInText(Exec) ? Finder::FunctionEnd(Exec) : 0;
+    for (uintptr_t ExecCall = ExecEnd ? FindRawCall(Exec, ExecEnd) : 0; ExecCall; ExecCall = FindRawCall(ExecCall + 1, ExecEnd))
+    {
+        const uintptr_t Implementation = Finder::RelativeTarget(ExecCall, 1, 5);
+        const uintptr_t ImplementationEnd = Finder::FunctionStart(Implementation) == Implementation ? Finder::FunctionEnd(Implementation) : 0;
+        for (uintptr_t Call = ImplementationEnd ? FindRawCall(Implementation, ImplementationEnd) : 0; Call; Call = FindRawCall(Call + 1, ImplementationEnd))
+        {
+            const uintptr_t Callee = Finder::RelativeTarget(Call, 1, 5);
+            const uintptr_t CalleeEnd = Finder::FunctionStart(Callee) == Callee ? Finder::FunctionEnd(Callee) : 0;
+            const uintptr_t First = CalleeEnd ? FindRawCall(Callee, CalleeEnd) : 0;
+            if (!First || Finder::RelativeTarget(First, 1, 5) != FindInList)
+            {
+                continue;
+            }
+            for (uintptr_t Site = Callee; Site < First; ++Site)
+            {
+                // movzx r32, byte ptr [r8]
+                if (Byte(Site) == 0x41 && Byte(Site + 1) == 0x0F && Byte(Site + 2) == 0xB6 && (Byte(Site + 3) & 0xC7) == 0x00)
+                {
+                    Natives::AFortAIGoalManager_FindOrCreateAssignment = reinterpret_cast<decltype(Natives::AFortAIGoalManager_FindOrCreateAssignment)>(Callee);
+                    Log::Info(L"Finder: AFortAIGoalManager::FindOrCreateAssignment 0x{:X}", Callee - Finder::ImageBase());
+                    return true;
+                }
+            }
+        }
+    }
+    Log::Info(L"Finder: AFortAIGoalManager::FindOrCreateAssignment not found; the goal queries only use assignments that exist");
     return true;
 }
 
@@ -9775,6 +10380,14 @@ bool Finder::ResolveQueryContextsLive(void** EncounterPrimaryAssignmentGoalsVTab
         Log::Error(L"Finder: EQS goal contexts not found (slot {}, interface {}, encounter info slot {}, context helper {})", ProvideContextIndex, GetInterfaceAddress != 0, GetEncounterInfoIndex, SetContextHelper != 0);
         return false;
     }
+    // The helper reads Core's goals with the build's own item size: cmp eax, 20h; jge, as it sizes the context's data (5.41
+    // 0xAAA390 to 14.20 0x1D5D1D0). FFortAIAssignmentGoalInfo in FortAIGoalManager.h is 0x20; a build after 14.20 must show it.
+    const uintptr_t GoalSize = FindInstruction(SetContextHelper, SetContextHelper + 0x40, { 0x83, 0xF8, -1, 0x7D });
+    if (Packed::Changelist() > 14354056 && (!GoalSize || Byte(GoalSize + 2) != 0x20))
+    {
+        Log::Error(L"Finder: EQS goal contexts take items of {} bytes (-1: not read), not Core's 32", GoalSize ? static_cast<int32_t>(Byte(GoalSize + 2)) : -1);
+        return false;
+    }
     Natives::UEnvQueryContext_ProvideContextIndex = ProvideContextIndex;
     Natives::UObject_GetInterfaceAddress = reinterpret_cast<decltype(Natives::UObject_GetInterfaceAddress)>(GetInterfaceAddress);
     Natives::IFortAIEncounterInfoOwnerInterface_GetEncounterInfoIndex = GetEncounterInfoIndex;
@@ -10119,6 +10732,41 @@ bool Finder::ResolveContextOverrideLive(void** ContextOverrideVTable)
     return true;
 }
 
+bool Finder::ResolveReservationAbandonmentLive(void** SessionVTable, ptrdiff_t TimeOffset)
+{
+    // 13.40 (CL-14113327) AFortGameSessionDedicated::BeginPlay (slot 0x65, 0x2735830), for an AFortGameModePvE:
+    // movss xmm6, [rdi+ReservationAbandonmentTime]; ...; lea rdx, [rdi+3E0h]; ...; call FTimerManager::SetTimer, on Restart.
+    constexpr int32_t MaxInstructions = 192;
+    constexpr int32_t MaxHandleDistance = 0x10;
+    const int32_t Time = static_cast<int32_t>(TimeOffset);
+    for (int32_t Index = 0; Index < 0x100; ++Index)
+    {
+        const uintptr_t Entry = VTableEntry(SessionVTable, Index);
+        if (!Entry)
+        {
+            break;
+        }
+        bool bReadsTime = false;
+        const uintptr_t Handle = Finder::TraceFind(Entry, MaxInstructions, [&](uintptr_t Instruction)
+        {
+            const bool bLoad = Byte(Instruction) == 0xF3 && Byte(Instruction + 1) == 0x0F && Byte(Instruction + 2) == 0x10 && (Byte(Instruction + 3) & 0xC0) == 0x80;
+            bReadsTime |= bLoad && *reinterpret_cast<const int32_t*>(Instruction + 4) == Time;
+            const bool bLeaRdx = (Byte(Instruction) & 0xFE) == 0x48 && Byte(Instruction + 1) == 0x8D && (Byte(Instruction + 2) & 0xF8) == 0x90;
+            const int32_t Offset = bLeaRdx ? *reinterpret_cast<const int32_t*>(Instruction + 3) : 0;
+            return bReadsTime && Offset > Time && Offset <= Time + MaxHandleDistance;
+        });
+        if (Handle)
+        {
+            Natives::AFortGameSessionDedicated_ReservationAbandonedTimerHandleOffset = *reinterpret_cast<const int32_t*>(Handle + 3);
+            Log::Info(L"Finder: AFortGameSessionDedicated::BeginPlay (slot 0x{:X}, 0x{:X}) sets a timer on Restart, its handle at +0x{:X}", Index, Entry - Finder::ImageBase(),
+                Natives::AFortGameSessionDedicated_ReservationAbandonedTimerHandleOffset);
+            return true;
+        }
+    }
+    Log::Warning(L"Finder: AFortGameSessionDedicated has ReservationAbandonmentTime (+0x{:X}), but the timer it is for wasn't found: a Save the World zone may restart with players in it", TimeOffset);
+    return false;
+}
+
 bool Finder::ResolveGameSessionVerifyAuthLive(void** SessionVTable)
 {
     // AFortGameSession::OnVerifyAuthComplete (2.4 0x70A130, 2.3 0x70D630) logs this before it kicks the player whose
@@ -10289,9 +10937,10 @@ bool Finder::ResolveMcpProfileWorldLive(void** ProfileVTable)
     return true;
 }
 
-bool Finder::ResolveWorldItemLive(void** InventoryOwnerVTable)
+bool Finder::ResolveWorldItemLive(void** InventoryOwnerVTable, bool bHasPhantomReserveAmmo)
 {
     int32_t LoadedAmmoIndex = -1;
+    int32_t OwnerSetLoadedAmmoIndex = -1;
     for (int32_t Index = 0; InventoryOwnerVTable && Index < 0x40 && LoadedAmmoIndex < 0; ++Index)
     {
         const uintptr_t Function = VTableEntry(InventoryOwnerVTable, Index);
@@ -10306,6 +10955,7 @@ bool Finder::ResolveWorldItemLive(void** InventoryOwnerVTable)
             if ((Byte(Site + 1) & 0x38) == 0x20)
             {
                 LoadedAmmoIndex = VirtualSlot(Site);
+                OwnerSetLoadedAmmoIndex = Index;
                 break;
             }
         }
@@ -10318,6 +10968,25 @@ bool Finder::ResolveWorldItemLive(void** InventoryOwnerVTable)
     }
     Natives::UFortWorldItem_SetLoadedAmmoIndex = LoadedAmmoIndex;
     Log::Info(L"Finder: UFortWorldItem::SetLoadedAmmo is slot 0x{:X}", LoadedAmmoIndex);
+
+    if (bHasPhantomReserveAmmo)
+    {
+        // The interface's next function is AFortPlayerController::SetPhantomReserveAmmo: the same role check and look-up,
+        // then a call of the item's (13.20 CL-13777676 0x27C1040: call qword ptr [r8+520h] at 0x27C1099).
+        const uintptr_t Function = VTableEntry(InventoryOwnerVTable, OwnerSetLoadedAmmoIndex + 1);
+        const uintptr_t FunctionEnd = Function ? Finder::FunctionEnd(Function) : 0;
+        const bool bChecksRole = FunctionEnd && FindInstruction(Function, FunctionEnd, { 0x80, 0xB9, -1, -1, -1, -1, 0x03 });
+        const int32_t PhantomIndex = bChecksRole ? VirtualSlot(FindVirtualCall(Function, FunctionEnd)) : -1;
+        if (PhantomIndex > LoadedAmmoIndex && PhantomIndex < LoadedAmmoIndex + 4)
+        {
+            Natives::UFortWorldItem_SetPhantomReserveAmmoIndex = PhantomIndex;
+            Log::Info(L"Finder: UFortWorldItem::SetPhantomReserveAmmo is slot 0x{:X}", PhantomIndex);
+        }
+        else
+        {
+            Log::Error(L"Finder: UFortWorldItem::SetPhantomReserveAmmo slot not found (0x{:X}): a weapon with its own reserve keeps it when it is put away or dropped", PhantomIndex);
+        }
+    }
     return true;
 }
 
@@ -10375,9 +11044,23 @@ bool Finder::ResolveCraftingLive()
     const uintptr_t QuantityProduced = LastCall(ExecOf(L"/Script/FortniteGame.FortSchematicItem:GetSchematicQuantityProduced"));
 
     const uintptr_t CanCraftEnd = CanCraft && QuantityProduced ? Finder::FunctionEnd(CanCraft) : 0;
+    uintptr_t Recursion = 0;
+    for (const auto& [Site, Target] : CanCraftEnd ? Finder::DirectCalls(CanCraft, CanCraftEnd) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (Target == CanCraft)
+        {
+            Recursion = Site;
+            break;
+        }
+    }
+
+    // Only ahead of the recursion: 12.21 to 14.00 call GetSchematicQuantityProduced once more after it, for the schematic
+    // itself, and the call before that one is UFortItem::GetActiveAlterations (12.21 0x1ED6C20, 14.00 0x2681980), whose
+    // result array would be written over the item definition.
+    const uintptr_t MissingIngredientEnd = Recursion ? Recursion : CanCraftEnd;
     uintptr_t Previous = 0;
     uintptr_t GetSchematicForItem = 0;
-    for (uintptr_t Call = CanCraftEnd ? FindRawCall(CanCraft, CanCraftEnd) : 0; Call && !GetSchematicForItem; Call = FindRawCall(Call + 1, CanCraftEnd))
+    for (uintptr_t Call = MissingIngredientEnd ? FindRawCall(CanCraft, MissingIngredientEnd) : 0; Call && !GetSchematicForItem; Call = FindRawCall(Call + 1, MissingIngredientEnd))
     {
         const uintptr_t Target = Finder::RelativeTarget(Call, 1, 5);
         if (Target == QuantityProduced)
@@ -10402,16 +11085,6 @@ bool Finder::ResolveCraftingLive()
     {
         const uintptr_t QuantityProducedEnd = Finder::FunctionEnd(QuantityProduced);
         const int32_t GetItemDefinitionIndex = QuantityProducedEnd ? VirtualSlot(FindVirtualCall(QuantityProduced, QuantityProducedEnd)) : -1;
-
-        uintptr_t Recursion = 0;
-        for (const auto& [Site, Target] : Finder::DirectCalls(CanCraft, CanCraftEnd))
-        {
-            if (Target == CanCraft)
-            {
-                Recursion = Site;
-                break;
-            }
-        }
 
         uintptr_t IngredientSchematicDefinition = 0;
         for (uintptr_t Site = Recursion && GetItemDefinitionIndex >= 0 ? FindVirtualCall(CanCraft, Recursion) : 0; Site; Site = FindVirtualCall(Site + 1, Recursion))
@@ -10438,6 +11111,37 @@ bool Finder::ResolveCraftingLive()
     Natives::UFortSchematicItem_ServerCraftSchematicIndex = CraftIndex;
     Natives::UFortSchematicItem_CanCraftSchematic = reinterpret_cast<decltype(Natives::UFortSchematicItem_CanCraftSchematic)>(CanCraft);
     Natives::AFortPlayerController_GetSchematicForItem = reinterpret_cast<decltype(Natives::AFortPlayerController_GetSchematicForItem)>(GetSchematicForItem);
+
+    // GetSchematicDefinitionAtTier (7.10+): the only function both CanCraftSchematic (for the recipe) and
+    // ServerCraftSchematic_Implementation (for the ItemCrafted event) call that makes virtual calls of its own, the
+    // schematic's definition first (7.40 0x11DC0E0, 8.51 0x14914A0, 10.40 0x1B10750, 11.31 0x1FA5280, 12.00 0x2291D30,
+    // 12.61 0x2538220, 13.00 0x29873E0, 13.20 0x2A1B050).
+    UFunction* const ServerCraftRpc = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerController:ServerCraftSchematic");
+    if (ServerCraftRpc && ServerCraftRpc->FindPropertyByName(FName(L"RequestedTier", FNAME_Find)))
+    {
+        uintptr_t AtTier = 0;
+        bool bOnlyOne = true;
+        const std::vector<std::pair<uintptr_t, uintptr_t>> CanCraftCalls = Finder::DirectCalls(CanCraft, CanCraftEnd);
+        for (const auto& [Site, Target] : Finder::DirectCalls(ServerCraft, ServerCraftEnd))
+        {
+            const uintptr_t Called = Target;
+            const uintptr_t CalledEnd = Called != AtTier && std::any_of(CanCraftCalls.begin(), CanCraftCalls.end(), [Called](const auto& Call) { return Call.second == Called; }) ? Finder::FunctionEnd(Called) : 0;
+            if (CalledEnd && VirtualSlot(FindVirtualCall(Called, CalledEnd)) >= 0)
+            {
+                bOnlyOne = bOnlyOne && !AtTier;
+                AtTier = Called;
+            }
+        }
+        if (AtTier && bOnlyOne)
+        {
+            Natives::UFortSchematicItem_GetSchematicDefinitionAtTier = reinterpret_cast<decltype(Natives::UFortSchematicItem_GetSchematicDefinitionAtTier)>(AtTier);
+            Log::Info(L"Finder: UFortSchematicItem::GetSchematicDefinitionAtTier at +0x{:X}", AtTier - Finder::ImageBase());
+        }
+        else
+        {
+            Log::Warning(L"Finder: UFortSchematicItem::GetSchematicDefinitionAtTier not found, no crafting below a schematic's own tier");
+        }
+    }
     Log::Info(L"Finder: UFortSchematicItem::ServerCraftSchematic is slot 0x{:X} (CanCraftSchematic 0x{:X}, AFortPlayerController::GetSchematicForItem 0x{:X})",
         CraftIndex, CanCraft - Finder::ImageBase(), GetSchematicForItem - Finder::ImageBase());
     return true;
@@ -10745,7 +11449,7 @@ bool Finder::ResolveMissionBadgeLive(ptrdiff_t EarnedBadgesArrayOffset)
 
     void** MissionVTable = CdoVTable(L"/Script/FortniteGame.FortMission");
     void** ActorVTable = CdoVTable(L"/Script/Engine.Actor");
-    const auto CollectPassing = [&](bool bChunks)
+    const auto CollectPassing = [&](bool bChunks, bool bFirstSlotOnly)
     {
         std::vector<std::pair<int32_t, uintptr_t>> Passing;
         // The scan runs on past AFortMission's own slots into the next vtable in .rdata (10.00: a subclass's, whose slot
@@ -10762,7 +11466,7 @@ bool Finder::ResolveMissionBadgeLive(ptrdiff_t EarnedBadgesArrayOffset)
             {
                 continue;
             }
-            if (bChunks)
+            if (bFirstSlotOnly)
             {
                 if (std::find(Visited.begin(), Visited.end(), Entry) != Visited.end())
                 {
@@ -10800,13 +11504,20 @@ bool Finder::ResolveMissionBadgeLive(ptrdiff_t EarnedBadgesArrayOffset)
     };
 
     int32_t BadgeIndex = -1;
-    int32_t Matches = CountMatches(CollectPassing(false), BadgeIndex);
+    int32_t Matches = CountMatches(CollectPassing(false, false), BadgeIndex);
     bool bChunks = false;
+    if (Matches == 0)
+    {
+        // 13.20 (CL-13777676): a subclass's vtable holds the same 0x25BF660 0x1D0 slots after AFortMission's slot 0xDB, inside
+        // the scan. Tried before the pieces, whose search of every callee takes 40 seconds there.
+        BadgeIndex = -1;
+        Matches = CountMatches(CollectPassing(false, true), BadgeIndex);
+    }
     if (Matches == 0)
     {
         BadgeIndex = -1;
         bChunks = true;
-        Matches = CountMatches(CollectPassing(true), BadgeIndex);
+        Matches = CountMatches(CollectPassing(true, true), BadgeIndex);
     }
 
     if (Matches != 1)
@@ -10837,9 +11548,16 @@ bool Finder::ResolveTheaterMapDataLive()
     return true;
 }
 
+// Whether a call's arguments, set between Begin and the call, have a local's address in r8 (lea r8, [rsp+disp8] or
+// [rbp+disp8/disp32]).
+static bool PassesAddressThird(uintptr_t Begin, uintptr_t Call)
+{
+    return FindInstruction(Begin, Call, { 0x4C, 0x8D, 0x44, 0x24 }) || FindInstruction(Begin, Call, { 0x4C, 0x8D, 0x45 }) || FindInstruction(Begin, Call, { 0x4C, 0x8D, 0x85 });
+}
+
 bool Finder::ResolveHomebaseGadgetsLive()
 {
-    if (Natives::UFortMcpProfileCampaign_GetModeLoadout && Natives::UFortRegisteredPlayerInfo_GetAbilitySystemInterface && Natives::UFortHomebaseManager_GetSelectableGadgetItems
+    if (Natives::UFortMcpProfileCampaign_GetModeLoadout && Natives::UFortHomebaseManager_GetSelectableGadgetItems
         && (Natives::UFortHomebaseManager_GetOwnedNodes || Natives::UFortHomebaseNodeItem_GetAbilityKits))
     {
         return true;
@@ -10876,8 +11594,12 @@ bool Finder::ResolveHomebaseGadgetsLive()
     uintptr_t NodeItemsByType = 0;
     uintptr_t NodeItemAbilityKits = 0;
     uintptr_t Previous = 0;
+    uintptr_t PreviousCall = 0;
+    uintptr_t GadgetItemsCall = 0;
     for (uintptr_t Call = SelectableGadgetsEnd ? FindRawCall(SelectableGadgets, SelectableGadgetsEnd) : 0; Call && !GadgetItems; Call = FindRawCall(Call + 1, SelectableGadgetsEnd))
     {
+        PreviousCall = GadgetItemsCall;
+        GadgetItemsCall = Call;
         const uintptr_t Target = Finder::RelativeTarget(Call, 1, 5);
         const uintptr_t First = FindRawCall(Target, Target + 0x80);
         const uintptr_t FirstTarget = First ? Finder::RelativeTarget(First, 1, 5) : 0;
@@ -10935,7 +11657,16 @@ bool Finder::ResolveHomebaseGadgetsLive()
         ModeLoadout = 0;
     }
 
-    if (!AbilitySystemInterface || !GadgetItems || !ModeLoadout || (!OwnedNodes && !NodeItemAbilityKits))
+    // 7.40's (0x10831F0, call 0x3135E01) no longer takes the ability system: its caller passes the array third (lea r8)
+    // and gets no ability system, so the call before it is another function. The older ones pass the array fourth (6.00
+    // 0x2DD5A8E: call GetAbilitySystemInterface; mov r8, rax; lea r9; call).
+    if (GadgetItems && PassesAddressThird(PreviousCall ? PreviousCall + 5 : SelectableGadgets, GadgetItemsCall))
+    {
+        AbilitySystemInterface = 0;
+        Natives::bGetSelectableGadgetItemsTakesAbilitySystem = false;
+    }
+
+    if ((!AbilitySystemInterface && Natives::bGetSelectableGadgetItemsTakesAbilitySystem) || !GadgetItems || !ModeLoadout || (!OwnedNodes && !NodeItemAbilityKits))
     {
         Log::Error(L"Finder: homebase gadgets not found (owned nodes {}, selectable gadgets {}, gadget items {}, mode loadout {}, node item kits {})", OwnedNodes != 0, SelectableGadgets != 0, GadgetItems != 0, ModeLoadout != 0,
             NodeItemAbilityKits != 0);
@@ -11251,9 +11982,14 @@ bool Finder::ResolveAshtonCanInteractWithGameObjectLive(ptrdiff_t VillainTeamNum
     }
     int32_t Found = -1;
     int32_t Matches = 0;
-    for (int32_t Index = 0; Index < 0x140; ++Index)
+    // 14.20 (CL-14354056): slot 0x140, so on past 0x13F when nothing is found before.
+    for (int32_t Index = 0; Index < (Matches ? 0x140 : 0x160); ++Index)
     {
         const uintptr_t Own = VTableEntry(AshtonVTable, Index);
+        if (Index >= 0x140 && (!Own || !VTableEntry(MutatorVTable, Index)))
+        {
+            break;
+        }
         if (!Own || Own == VTableEntry(MutatorVTable, Index))
         {
             continue;
@@ -11487,6 +12223,14 @@ bool Finder::ResolveCheckWinConditionOnPlayerRemovalLive()
             Found = RemoveFound;
             Matches = RemoveMatches;
         }
+        else if (RemoveMatches == 1 && Matches == 1 && RemoveFound != Found)
+        {
+            // That other question is 21.40's FortGameModeAthena_ShouldRemoveFromAlivePlayers(bool&) (21.40 0x148FD7980,
+            // [rax+938h]): a 2 answer of false keeps the player among the alive players. 12.61 0xFFFF80099A97DB77
+            // ([rax+838h], slot 0x107; win check slot 0xEB in 0xFFFF80099A9573E0); 12.00 has none (0x...90363750).
+            Natives::AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex = RemoveFound;
+            Log::Info(L"Finder: AFortAthenaMutator's FortGameModeAthena_ShouldRemoveFromAlivePlayers is slot 0x{:X} (RemoveFromAlivePlayers 0x{:X})", RemoveFound, Remove - Finder::ImageBase());
+        }
     }
     if (Matches != 1)
     {
@@ -11531,6 +12275,237 @@ bool Finder::ResolveShouldDeferPlayerTeamPlacementOnPawnDiedLive()
     return true;
 }
 
+bool Finder::ResolveMutatorOnMutatorAddedLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortAthenaMutator_OnMutatorAddedIndex >= 0;
+    }
+    bSearched = true;
+    void** const DifficultyVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_GameDifficulty");
+    void** const MutatorVTable = DifficultyVTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator") : nullptr;
+    if (!MutatorVTable)
+    {
+        return false;
+    }
+    // The class overrides FortGameStateAthena_OnMutatorAdded, AFortAthenaMutator's own is empty (xor al, al; ret): 7.40 slot 0xDB
+    // (0xE00740), 8.51 0xE4 (0x1060E70), 9.41 0xEF (0x1240E10). Its body evaluates GameDifficultyOverride and hands it to the
+    // game state's SetGameDifficulty (push rbx; sub rsp, 20h; add rcx, GameDifficultyOverride). Its other overrides replace
+    // real bodies (the mutator context's).
+    int32_t Found = -1;
+    for (int32_t Index = 0; Index < 0x200; ++Index)
+    {
+        const uintptr_t Base = VTableEntry(MutatorVTable, Index);
+        const uintptr_t Own = VTableEntry(DifficultyVTable, Index);
+        if (!Base || !Own)
+        {
+            break;
+        }
+        static constexpr uint8_t AnswerBody[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x81, 0xC1 };
+        if (Own == Base || !Finder::IsStubFunction(Base) || std::memcmp(reinterpret_cast<const void*>(Own), AnswerBody, sizeof(AnswerBody)) != 0)
+        {
+            continue;
+        }
+        if (Found >= 0)
+        {
+            Log::Warning(L"Finder: AFortAthenaMutator_GameDifficulty's OnMutatorAdded could be slot 0x{:X} or 0x{:X}, the playlist's game difficulty stays unset", Found, Index);
+            return false;
+        }
+        Found = Index;
+    }
+    if (Found < 0)
+    {
+        Log::Warning(L"Finder: AFortAthenaMutator_GameDifficulty's OnMutatorAdded not found, the playlist's game difficulty stays unset");
+        return false;
+    }
+    Natives::AFortAthenaMutator_OnMutatorAddedIndex = Found;
+    Log::Info(L"Finder: AFortAthenaMutator's FortGameStateAthena_OnMutatorAdded is slot 0x{:X} (0x{:X})", Found, VTableEntry(DifficultyVTable, Found) - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveMutatorOnGameModeMutatorRegisteredLive(ptrdiff_t DamageMultiplierOffset)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortGameplayMutator_OnGameModeMutatorRegisteredIndex >= 0;
+    }
+    bSearched = true;
+    void** const DamageVTable = DamageMultiplierOffset > 0 ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_EnvironmentalDamage") : nullptr;
+    void** const MutatorVTable = DamageVTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator") : nullptr;
+    if (!MutatorVTable)
+    {
+        return false;
+    }
+    // AFortAthenaMutator's own is empty. The class's compares DamageMultiplier with 0 (ucomiss xmm0, [rbx+disp32]) and leaves
+    // through a jump to AFortGameStateAthena::SetEnvironmentDamageBlocked (mov [rcx+disp32], dl; ret): 12.00 0x192ADA0, 12.61
+    // 0x1ACC690, 13.00 0x1ED9DA0, 13.20 0x1F55020, 13.30 0x1FBEA00, the one function of that shape in the mutators' code.
+    // 14.10's setter (0x1FFAD20, from 0x213A150) compares first: cmp [rcx+disp32], dl; je; mov [rcx+disp32], dl; ret.
+    int32_t Found = -1;
+    for (int32_t Index = 0; Index < 0x200; ++Index)
+    {
+        const uintptr_t Base = VTableEntry(MutatorVTable, Index);
+        const uintptr_t Own = VTableEntry(DamageVTable, Index);
+        if (!Base || !Own)
+        {
+            break;
+        }
+        const uintptr_t End = Own != Base && Finder::IsStubFunction(Base) ? Finder::FunctionEnd(Own) : 0;
+        const uintptr_t Compare = End > Own && End - Own <= 0x100 ? FindInstruction(Own, End, { 0x0F, 0x2E, 0x83 }) : 0;
+        if (!Compare || *reinterpret_cast<const int32_t*>(Compare + 3) != DamageMultiplierOffset)
+        {
+            continue;
+        }
+        bool bSetsFlag = false;
+        for (uintptr_t Jump = FindInstruction(Compare, End, { 0xE9 }); Jump && Jump + 5 <= End && !bSetsFlag; Jump = FindInstruction(Jump + 1, End, { 0xE9 }))
+        {
+            const uintptr_t Setter = Jump + 5 + *reinterpret_cast<const int32_t*>(Jump + 1);
+            if (Setter < Finder::TextBegin() || Setter + 15 > Finder::TextEnd())
+            {
+                continue;
+            }
+            const uintptr_t Store = Byte(Setter) == 0x38 && Byte(Setter + 1) == 0x91 && Byte(Setter + 6) == 0x74 && Byte(Setter + 7) == 0x06
+                && *reinterpret_cast<const int32_t*>(Setter + 2) == *reinterpret_cast<const int32_t*>(Setter + 10) ? Setter + 8 : Setter;
+            bSetsFlag = Byte(Store) == 0x88 && Byte(Store + 1) == 0x91 && Byte(Store + 6) == 0xC3;
+        }
+        if (!bSetsFlag)
+        {
+            continue;
+        }
+        if (Found >= 0)
+        {
+            Log::Warning(L"Finder: AFortAthenaMutator_EnvironmentalDamage's OnGameModeMutatorRegistered could be slot 0x{:X} or 0x{:X}, vehicles keep breaking what the playlist protects", Found, Index);
+            return false;
+        }
+        Found = Index;
+    }
+    if (Found < 0)
+    {
+        Log::Warning(L"Finder: AFortAthenaMutator_EnvironmentalDamage's OnGameModeMutatorRegistered not found, vehicles keep breaking what the playlist protects");
+        return false;
+    }
+    Natives::AFortGameplayMutator_OnGameModeMutatorRegisteredIndex = Found;
+    Log::Info(L"Finder: AFortGameplayMutator's OnGameModeMutatorRegistered is slot 0x{:X} (0x{:X})", Found, VTableEntry(DamageVTable, Found) - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveShouldBlockBuildingLive(ptrdiff_t AllowBuildingOffset)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortGameStateAthena_ShouldBlockBuildingIndex >= 0;
+    }
+    bSearched = true;
+    void** const BuildingVTable = AllowBuildingOffset > 0 ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_BlockBuilding") : nullptr;
+    void** const MutatorVTable = BuildingVTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator") : nullptr;
+    void** const GameStateVTable = MutatorVTable ? CdoVTable(L"/Script/FortniteGame.FortGameStateAthena") : nullptr;
+    if (!GameStateVTable)
+    {
+        return false;
+    }
+    // The class's FortGameStateAthena_ShouldBlockBuilding: "movzx eax, byte ptr [rcx+AllowBuilding]; mov rbx, rdx; dec al; test
+    // al, 0FDh" (blocked unless BuildingsOnly 1 or All 3), 14.60 and 15.00 (slot 0x177, 0x21DC460). The two overrides after it
+    // are ShouldBlockTrapPlacement and ShouldBlockEditing, which answers without rdx kept in rbx.
+    int32_t Mutator = -1;
+    for (int32_t Index = 0; Index < 0x400 && Mutator < 0; ++Index)
+    {
+        const uintptr_t Base = VTableEntry(MutatorVTable, Index);
+        const uintptr_t Own = VTableEntry(BuildingVTable, Index);
+        if (!Base || !Own)
+        {
+            break;
+        }
+        const uintptr_t Read = Own != Base && Finder::IsStubFunction(Base) ? FindInstruction(Own, Own + 0x20, { 0x0F, 0xB6, 0x81, -1, -1, -1, -1, 0x48, 0x8B, 0xDA, 0xFE, 0xC8, 0xA8, 0xFD }) : 0;
+        if (Read && *reinterpret_cast<const int32_t*>(Read + 3) == AllowBuildingOffset)
+        {
+            Mutator = Index;
+        }
+    }
+    // The game state's own is the one of its virtuals that calls that slot (call qword ptr [rax+0BB8h]).
+    int32_t Found = -1;
+    const int32_t Displacement = Mutator * 8;
+    for (int32_t Index = 0; Mutator >= 0 && Index < 0x400; ++Index)
+    {
+        const uintptr_t Own = VTableEntry(GameStateVTable, Index);
+        if (!Own)
+        {
+            break;
+        }
+        const uintptr_t End = Finder::FunctionEnd(Own);
+        if (End <= Own || End - Own > 0x140 || !FindInstruction(Own, End, { 0xFF, 0x90, Displacement & 0xFF, (Displacement >> 8) & 0xFF, 0x00, 0x00 }))
+        {
+            continue;
+        }
+        if (Found >= 0 && VTableEntry(GameStateVTable, Found) != Own)
+        {
+            Log::Warning(L"Finder: AFortGameStateAthena::ShouldBlockBuilding could be slot 0x{:X} or 0x{:X}, players build where a mutator blocks it", Found, Index);
+            return false;
+        }
+        Found = Found >= 0 ? Found : Index;
+    }
+    if (Found < 0)
+    {
+        Log::Warning(L"Finder: AFortGameStateAthena::ShouldBlockBuilding not found (the mutator's slot {}), players build where a mutator blocks it", Mutator);
+        return false;
+    }
+    Natives::AFortGameStateAthena_ShouldBlockBuildingIndex = Found;
+    Log::Info(L"Finder: AFortGameStateAthena::ShouldBlockBuilding is slot 0x{:X} (0x{:X}, the mutator's 0x{:X})", Found, VTableEntry(GameStateVTable, Found) - Finder::ImageBase(), Mutator);
+    return true;
+}
+
+bool Finder::ResolveMutatorIsBlockingXPLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortAthenaMutator_IsBlockingXPIndex >= 0;
+    }
+    bSearched = true;
+    void** const EventVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_SpecialEvent");
+    void** const MutatorVTable = EventVTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator") : nullptr;
+    if (!MutatorVTable)
+    {
+        return false;
+    }
+    // AFortAthenaMutator's own is empty (xor al, al; ret), the special event's answers !GameResumed &&
+    // bCurrentlyInSpecialEventPlaylist: "cmp byte ptr [rcx+3B9h], 0; jnz; cmp byte ptr [rcx+35Ah], 0; jz; mov al, 1; ret;
+    // xor al, al; ret" (12.61 0x1B0E670, 12.00 0x194C600, 11.31 0x16B0C40, 13.30 0x2001AF0), the one function of that shape
+    // in the mutators' code of each build read (11.31 to 13.30).
+    int32_t Found = -1;
+    for (int32_t Index = 0; Index < 0x200; ++Index)
+    {
+        const uintptr_t Base = VTableEntry(MutatorVTable, Index);
+        const uintptr_t Own = VTableEntry(EventVTable, Index);
+        if (!Base || !Own)
+        {
+            break;
+        }
+        if (Own == Base || !Finder::IsStubFunction(Base) || Byte(Own) != 0x80 || Byte(Own + 1) != 0xB9 || Byte(Own + 6) != 0 || Byte(Own + 7) != 0x75
+            || Byte(Own + 9) != 0x80 || Byte(Own + 10) != 0xB9 || Byte(Own + 15) != 0 || Byte(Own + 16) != 0x74 || Byte(Own + 18) != 0xB0 || Byte(Own + 19) != 0x01
+            || Byte(Own + 20) != 0xC3)
+        {
+            continue;
+        }
+        if (Found >= 0)
+        {
+            Log::Warning(L"Finder: AFortAthenaMutator_SpecialEvent's IsBlockingXP could be slot 0x{:X} or 0x{:X}, a live event's match keeps giving XP", Found, Index);
+            return false;
+        }
+        Found = Index;
+    }
+    if (Found < 0)
+    {
+        // Before 11.31 the class has no such override.
+        Log::Info(L"Finder: AFortAthenaMutator_SpecialEvent has no IsBlockingXP");
+        return false;
+    }
+    Natives::AFortAthenaMutator_IsBlockingXPIndex = Found;
+    Log::Info(L"Finder: AFortAthenaMutator's FortGameStateAthena_IsBlockingXP is slot 0x{:X} (0x{:X})", Found, VTableEntry(EventVTable, Found) - Finder::ImageBase());
+    return true;
+}
+
 bool Finder::ResolveMutatorIteratorLive()
 {
     static bool bSearched = false;
@@ -11559,6 +12534,15 @@ bool Finder::ResolveMutatorIteratorLive()
             {
                 if (Byte(Call) == 0xFF && Byte(Call + 1) == 0x90 && *reinterpret_cast<const int32_t*>(Call + 2) > 0 && *reinterpret_cast<const int32_t*>(Call + 2) % 8 == 0)
                 {
+                    // Core's FFortMutatorIterator: mov [rcx+18h], esi (ContextIndex) in the step; mov [rbx+1Ch], edx (MutatorIndex),
+                    // mov [rbx+30h], rdi (Current) and cmp byte ptr [rbx+38h], 0 (bOnlyActive, the last member) in Next. The same on
+                    // 8.51 to 14.20; the build writes into Core's object, so one after that must show it.
+                    if (Packed::Changelist() > 14354056 && (!FindInstruction(StartContext, StartContext + 0x60, { 0x89, 0x71, 0x18 }) || !FindInstruction(Next, NextEnd, { 0x89, 0x53, 0x1C })
+                        || !FindInstruction(Next, NextEnd, { 0x48, 0x89, 0x7B, 0x30 }) || !FindInstruction(Next, NextEnd, { 0x80, 0x7B, 0x38, 0x00 })))
+                    {
+                        Log::Warning(L"Finder: the mutator iterator (0x{:X}, 0x{:X}) isn't as Core knows it", StartContext - Finder::ImageBase(), Next - Finder::ImageBase());
+                        return false;
+                    }
                     Natives::AFortAthenaMutator_ApplyContextActorIndex = *reinterpret_cast<const int32_t*>(Call + 2) / 8;
                     Natives::FFortMutatorIterator_StartContext = reinterpret_cast<decltype(Natives::FFortMutatorIterator_StartContext)>(StartContext);
                     Natives::FFortMutatorIterator_Next = reinterpret_cast<decltype(Natives::FFortMutatorIterator_Next)>(Next);
@@ -11616,6 +12600,59 @@ bool Finder::ResolveAdjustResourcesEarnedLive(ptrdiff_t ResourcesEarnedMultiplie
     }
     Log::Error(L"Finder: AFortAthenaMutator's FortGameStateAthena_AdjustResourcesEarned not found, Creative's Harvest Multiplier does nothing");
     return false;
+}
+
+bool Finder::ResolveGetRespawnTimeOverrideLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortAthenaMutator_GetRespawnTimeOverrideIndex >= 0;
+    }
+    bSearched = true;
+    void** const MutatorVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaMutator");
+    void** const CreativeVTable = MutatorVTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_CreativeRespawnWave") : nullptr;
+    if (!CreativeVTable)
+    {
+        return false;
+    }
+    // AFortAthenaMutator_CreativeRespawnWave's override (12.40 slot 0x169 0x1A52D70, 12.50 slot 0x16C 0x1AA4100) asks the
+    // other mutators for the time through the same slot (call qword ptr [rax+0B60h] in 12.50) when its team's timer isn't
+    // running: its one override that calls its own slot.
+    int32_t Found = -1;
+    for (int32_t Slot = 1; Slot < 0x200; ++Slot)
+    {
+        const uintptr_t Own = VTableEntry(CreativeVTable, Slot);
+        const uintptr_t Base = VTableEntry(MutatorVTable, Slot);
+        if (!Own || !Base)
+        {
+            break;
+        }
+        if (Own == Base || !Finder::FunctionEnd(Own))
+        {
+            continue;
+        }
+        const std::vector<int32_t> Calls = Finder::DecodedVirtualCallDisplacements(Own);
+        if (std::find(Calls.begin(), Calls.end(), Slot * 8) == Calls.end())
+        {
+            continue;
+        }
+        if (Found >= 0)
+        {
+            Log::Error(L"Finder: AFortAthenaMutator's FortGameStateAthena_GetRespawnTimeOverride is ambiguous (slots 0x{:X} and 0x{:X}), left unresolved", Found, Slot);
+            return false;
+        }
+        Found = Slot;
+    }
+    if (Found < 0)
+    {
+        Log::Error(L"Finder: AFortAthenaMutator's FortGameStateAthena_GetRespawnTimeOverride not found");
+        return false;
+    }
+    Natives::AFortAthenaMutator_GetRespawnTimeOverrideIndex = Found;
+    Log::Info(L"Finder: AFortAthenaMutator's FortGameStateAthena_GetRespawnTimeOverride is slot 0x{:X} (AFortAthenaMutator_CreativeRespawnWave's 0x{:X})", Found,
+        VTableEntry(CreativeVTable, Found) - Finder::ImageBase());
+    return true;
 }
 
 bool Finder::ResolveStormMutatorLive(ptrdiff_t SafeZoneLocationsInitializedOffset)
@@ -11685,6 +12722,56 @@ bool Finder::ResolveStormMutatorLive(ptrdiff_t SafeZoneLocationsInitializedOffse
     return true;
 }
 
+int32_t Finder::BoundVirtualIndex(uintptr_t Function)
+{
+    // The address a delegate binds is the compiler's thunk (14.20 0x214DD3C: mov rax, [rcx]; jmp [rax+6C0h]).
+    int32_t Displacement = 0;
+    for (const auto& [Site, Thunk] : IsInText(Function) ? DecodedAddressesTaken(Function) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (!IsInText(Thunk) || Byte(Thunk) != 0x48 || Byte(Thunk + 1) != 0x8B || Byte(Thunk + 2) != 0x01 || Byte(Thunk + 3) != 0xFF || Byte(Thunk + 4) != 0xA0)
+        {
+            continue;
+        }
+        const int32_t Found = *reinterpret_cast<const int32_t*>(Thunk + 5);
+        if (Displacement != 0 && Displacement != Found)
+        {
+            return -1;
+        }
+        Displacement = Found;
+    }
+    if (Displacement <= 0 || Displacement % 8 != 0)
+    {
+        return -1;
+    }
+    // Its own use may be a tail call (14.20: jmp [rax+6C0h]), so call and jmp both count.
+    for (const auto& [Start, End] : Finder::FunctionChunks(Function))
+    {
+        for (uintptr_t At = Start; At + 6 <= End; ++At)
+        {
+            const uint8_t ModRM = Byte(At + 1);
+            if (Byte(At) == 0xFF && (ModRM & 0xC0) == 0x80 && ((ModRM & 0x38) == 0x10 || (ModRM & 0x38) == 0x20) && *reinterpret_cast<const int32_t*>(At + 2) == Displacement)
+            {
+                return Displacement / 8;
+            }
+        }
+    }
+    return -1;
+}
+
+ptrdiff_t Finder::CobaltFirstEliminationOffset(uintptr_t Handler, ptrdiff_t AwardedOffset)
+{
+    if (!IsInText(Handler) || AwardedOffset < 0 || AwardedOffset > 0x7F)
+    {
+        return -1;
+    }
+    // 12.21 0x19B7170: cmp [Fight+bAwardedFirstEliminationOfRound], 0; jnz; cmp [Mutator+flag], 0; jnz; mov [Mutator+flag], 1;
+    // mov [Fight+bAwardedFirstEliminationOfRound], 1. 12.61 (0x1A9A110) has the accolade's call on the second branch.
+    const int32_t Awarded = static_cast<int32_t>(AwardedOffset);
+    const uintptr_t Site = FindInstruction(Handler, Handler + 0x80, { 0x80, 0x78, Awarded, 0x00, 0x75, -1, 0x80, 0xBB, -1, -1, -1, -1, 0x00, 0x75, 0x07, 0xC6, 0x83, -1, -1, -1, -1, 0x01, 0xC6, 0x40, Awarded, 0x01 });
+    const int32_t Offset = Site ? *reinterpret_cast<const int32_t*>(Site + 8) : -1;
+    return Offset > 0 && Offset == *reinterpret_cast<const int32_t*>(Site + 17) ? Offset : -1;
+}
+
 bool Finder::ResolveFlightPathWithCenterLive(ptrdiff_t FlightPathInitializedOffset)
 {
     static bool bSearched = false;
@@ -11697,30 +12784,44 @@ bool Finder::ResolveFlightPathWithCenterLive(ptrdiff_t FlightPathInitializedOffs
     // paths that sets the flag: cmp [GameMode+bFlightPathInitialized], 0; jnz; mov rcx, MapInfo; call
     // IsMapInfoValidForAircraft; test al, al; jz; movss xmm0, [360]; movaps xmm3, xmm12; movss [rsp+28h], xmm0; xor r8d, r8d;
     // mov rdx, GameState; movss [rsp+20h], xmm12; mov rcx, MapInfo; call InitializeFlightPath; mov
-    // [GameMode+bFlightPathInitialized], 1. Older builds' call has no floats and doesn't match.
+    // [GameMode+bFlightPathInitialized], 1. 9.41's (0x114E132 to 0x114E167) is the same with its zeros in sil and xmm6:
+    // cmp [GameMode+bFlightPathInitialized], sil; ...; xorps xmm3, xmm3; ...; movss [rsp+20h], xmm6. Older builds' call has
+    // no floats and doesn't match.
     const int32_t Offset = static_cast<int32_t>(FlightPathInitializedOffset);
     const auto Bytes = [](int32_t Value, int32_t Index) { return (Value >> (8 * Index)) & 0xFF; };
     const std::initializer_list<int32_t> Pattern = { 0x80, -1, Bytes(Offset, 0), Bytes(Offset, 1), Bytes(Offset, 2), Bytes(Offset, 3), 0x00, 0x75, -1, 0x49, 0x8B, -1, 0xE8, -1, -1, -1, -1,
         0x84, 0xC0, 0x74, -1, 0xF3, 0x0F, 0x10, 0x05, -1, -1, -1, -1, 0x41, 0x0F, 0x28, 0xDC, 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, 0x45, 0x33, 0xC0, 0x49, 0x8B, -1,
         0xF3, 0x44, 0x0F, 0x11, 0x64, 0x24, 0x20, 0x49, 0x8B, -1, 0xE8 };
+    const std::initializer_list<int32_t> OlderPattern = { 0x41, 0x38, -1, Bytes(Offset, 0), Bytes(Offset, 1), Bytes(Offset, 2), Bytes(Offset, 3), 0x75, -1, 0x48, 0x8B, -1, 0xE8, -1, -1, -1, -1,
+        0x84, 0xC0, 0x74, -1, 0xF3, 0x0F, 0x10, 0x05, -1, -1, -1, -1, 0x0F, 0x57, 0xDB, 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, 0x45, 0x33, 0xC0, 0x49, 0x8B, -1,
+        0xF3, 0x0F, 0x11, 0x74, 0x24, 0x20, 0x48, 0x8B, -1, 0xE8 };
+    // The address of the matched call.
     uintptr_t Found = 0;
     int32_t Matches = 0;
-    for (const auto& [Begin, End] : Finder::ExecutableSections())
+    const auto Search = [&Found, &Matches](const std::initializer_list<int32_t>& Wanted)
     {
-        for (uintptr_t Site = FindInstruction(Begin, End, Pattern); Site; Site = FindInstruction(Site + 1, End, Pattern))
+        for (const auto& [Begin, End] : Finder::ExecutableSections())
         {
-            Found = Site;
-            ++Matches;
+            for (uintptr_t Site = FindInstruction(Begin, End, Wanted); Site; Site = FindInstruction(Site + 1, End, Wanted))
+            {
+                Found = Site + Wanted.size() - 1;
+                ++Matches;
+            }
         }
+    };
+    Search(Pattern);
+    if (!Matches)
+    {
+        Search(OlderPattern);
     }
-    const uintptr_t Initialize = Matches == 1 ? RelativeTarget(Found + Pattern.size() - 1, 1, 5) : 0;
+    const uintptr_t Initialize = Matches == 1 ? RelativeTarget(Found, 1, 5) : 0;
     if (!Initialize || !IsInText(Initialize))
     {
         Log::Info(L"Finder: AFortAthenaMapInfo::InitializeFlightPath with its centre parameters isn't in this build's OnPlaylistDataLoaded ({} candidates), a mutator that moves the first circle leaves the bus where it was", Matches);
         return false;
     }
     Natives::AFortAthenaMapInfo_InitializeFlightPathWithCenter = reinterpret_cast<decltype(Natives::AFortAthenaMapInfo_InitializeFlightPathWithCenter)>(Initialize);
-    Log::Info(L"Finder: AFortAthenaMapInfo::InitializeFlightPath is at 0x{:X} (OnPlaylistDataLoaded's call 0x{:X})", Initialize - Finder::ImageBase(), Found + Pattern.size() - 1 - Finder::ImageBase());
+    Log::Info(L"Finder: AFortAthenaMapInfo::InitializeFlightPath is at 0x{:X} (OnPlaylistDataLoaded's call 0x{:X})", Initialize - Finder::ImageBase(), Found - Finder::ImageBase());
     return true;
 }
 
@@ -12062,6 +13163,12 @@ ptrdiff_t Finder::InventoryChangedEventsOffset(UObject* PlayerControllerDefault,
         const uintptr_t Function = VTableEntry(InterfaceVTable, Index);
         if (!Function)
         {
+            // Core's ModDurability is in by now (7a59222b, 13.00 slot 0xF; the one searched for is 0x14). Anything else ends
+            // the table.
+            if (IsCoreFunction(reinterpret_cast<uintptr_t>(InterfaceVTable[Index])))
+            {
+                continue;
+            }
             break;
         }
         for (uintptr_t Compare = FindInstruction(Function, Function + 0x40, { 0x48, 0x3B, 0x91 }); Compare; Compare = FindInstruction(Compare + 1, Function + 0x40, { 0x48, 0x3B, 0x91 }))
@@ -12212,10 +13319,32 @@ bool Finder::ResolveVoiceChatChannelLive(ptrdiff_t VoiceChatChannelOffset)
     }
     void** ZoneVTable = VoiceChatChannelOffset > 0 ? CdoVTable(L"/Script/FortniteGame.FortGameModeZone") : nullptr;
     const int32_t Offset = static_cast<int32_t>(VoiceChatChannelOffset);
-    const int32_t Found = FirstVTableIndexWhere(ZoneVTable, [Offset](uintptr_t Function)
+    int32_t Found = FirstVTableIndexWhere(ZoneVTable, [Offset](uintptr_t Function)
     {
         return Finder::TakesMemberAddressAt(Function, Offset);
     });
+    // 13.00 (CL-13649278, slot 0x188, 0x22FB210) hands the generated channel (slot 0x187) to a channel manager at the
+    // game mode's +0x6D0 (0x22FB9F0), which sets VoiceChatChannel: the slot whose one virtual call is the slot before
+    // it, and one of whose direct calls takes VoiceChatChannel's address.
+    if (Found < 0 && ZoneVTable)
+    {
+        Found = FirstVTableIndexWhere(ZoneVTable, [ZoneVTable, Offset](uintptr_t Function)
+        {
+            const std::vector<int32_t> VirtualCalls = Finder::DecodedVirtualCallDisplacements(Function);
+            if (VirtualCalls.size() != 1 || VirtualCalls[0] <= 0 || VirtualCalls[0] % 8 != 0 || VTableEntry(ZoneVTable, VirtualCalls[0] / 8 + 1) != Function)
+            {
+                return false;
+            }
+            for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Function))
+            {
+                if (IsInText(Target) && Finder::TakesMemberAddressAt(Target, Offset))
+                {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
     const uintptr_t Update = VTableEntry(ZoneVTable, Found);
     const std::vector<int32_t> Calls = Update ? Finder::DecodedVirtualCallDisplacements(Update) : std::vector<int32_t>();
     if (Calls.size() != 1 || Calls[0] != (Found - 1) * static_cast<int32_t>(sizeof(void*)))
@@ -12376,6 +13505,368 @@ bool Finder::ResolveSharedAnimLive(ptrdiff_t RepSharedAnimInfoOffset)
     return true;
 }
 
+// The size of the values in a TMap<FObjectKey, ...>, from the loop of the map's Find: it compares the key at the start of
+// an element and goes on with the element's HashNextId, which comes right after the value. 0 when Function isn't such a
+// Find, or its elements aren't as long as the key, that value and the two hash members.
+static int32_t ObjectKeyMapValueSize(uintptr_t Function)
+{
+    const uintptr_t End = IsInText(Function) && Finder::FunctionStart(Function) == Function ? Finder::FunctionEnd(Function) : 0;
+    if (!End || End - Function > 0x200)
+    {
+        return 0;
+    }
+    int32_t Stride = 0;
+    int32_t HashNextId = 0;
+    // 13.20 (0xA0A500) to 14.10 (0xFC1140): shl rcx, 5; cmp [rcx+rdx], esi; jnz; cmp [rcx+rdx+4], ebx; jz; mov eax,
+    // [rcx+rdx+18h]; cmp eax, -1.
+    if (const uintptr_t Shifted = FindInstruction(Function, End, { 0x48, 0xC1, 0xE1, -1, 0x39, 0x34, 0x11, 0x75, -1, 0x39, 0x5C, 0x11, 0x04, 0x74, -1, 0x8B, 0x44, 0x11, -1, 0x83, 0xF8, 0xFF }))
+    {
+        Stride = 1 << (Byte(Shifted + 3) & 0x1F);
+        HashNextId = Byte(Shifted + 18);
+    }
+    // 14.20 (0x2495C70): lea rdx, [rcx+rcx*8]; cmp [r8+rdx*4], esi; jnz; cmp [r8+rdx*4+4], edi; jz; mov eax,
+    // [r8+rdx*4+1Ch]; cmp eax, -1.
+    else if (const uintptr_t Scaled = FindInstruction(Function, End, { 0x48, 0x8D, 0x14, 0xC9, 0x41, 0x39, 0x34, 0x90, 0x75, -1, 0x41, 0x39, 0x7C, 0x90, 0x04, 0x74, -1, 0x41, 0x8B, 0x44, 0x90, -1, 0x83, 0xF8, 0xFF }))
+    {
+        Stride = 9 * 4;
+        HashNextId = Byte(Scaled + 21);
+    }
+    const int32_t ValueSize = HashNextId - static_cast<int32_t>(sizeof(FObjectKey));
+    return ValueSize > 0 && Stride == HashNextId + 2 * static_cast<int32_t>(sizeof(int32_t)) ? ValueSize : 0;
+}
+
+// 13.20 (CL-13777676): UFortCurieFirePropagationManager::NotifyElementAttached 0x225C310 and Tick 0x22670B0 with
+// UFortCurieSpatialManager's stubs inlined (see FFortCurieSpatialManagerCalls).
+static bool ResolveInlinedFortCurieSpatialManager(uintptr_t Attached, uintptr_t Tick, Finder::FFortCurieSpatialManagerCalls& OutCalls)
+{
+    UClass* const BuildingClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.BuildingSMActor");
+    const UProperty* const AttachedActors = BuildingClass ? BuildingClass->FindPropertyByName(FName(L"AttachedBuildingActors", FNAME_Find)) : nullptr;
+    const int32_t Offset = AttachedActors ? AttachedActors->GetOffset_ForInternal() : 0;
+    const auto SmallFunctionEnd = [](uintptr_t Target)
+    {
+        const uintptr_t End = IsInText(Target) && Finder::FunctionStart(Target) == Target ? Finder::FunctionEnd(Target) : 0;
+        return End && End - Target < 0x100 ? End : 0;
+    };
+    // StaticClass() starts by loading its class pointer (mov rax, [rip+disp32]) within its first instructions.
+    const auto IsBuildingStaticClass = [BuildingClass](uintptr_t Target)
+    {
+        const uintptr_t Load = IsInText(Target) ? FindInstruction(Target, Target + 0x18, { 0x48, 0x8B, 0x05 }) : 0;
+        return Load && BuildingClass && *reinterpret_cast<UClass* const*>(Finder::RelativeTarget(Load, 3, 7)) == BuildingClass;
+    };
+
+    // The player-built test (0x22507F0, called at 0x225C7F5): the only function NotifyElementAttached calls that itself
+    // asks for ABuildingSMActor::StaticClass().
+    std::vector<uintptr_t> Tests;
+    for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Attached))
+    {
+        const auto Inner = SmallFunctionEnd(Target) ? Finder::DecodedDirectCalls(Target) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+        if (std::any_of(Inner.begin(), Inner.end(), [&IsBuildingStaticClass](const auto& Call) { return IsBuildingStaticClass(Call.second); }))
+        {
+            Tests.push_back(Site);
+        }
+    }
+
+    // The entry's array = MoveTemp(neighbours), then its Shrink (0x225D044): lea rdx, [rsp+30h]; lea rcx, [rdi+120h];
+    // call; mov edx, [rdi+128h]; cmp [rdi+12Ch], edx.
+    std::vector<uintptr_t> Moves;
+    const uintptr_t AttachedEnd = Finder::FunctionEnd(Attached);
+    for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Attached))
+    {
+        const uintptr_t Begin = Site - 12;
+        if (Begin <= Attached || Site + 17 > AttachedEnd || FindInstruction(Begin, Site + 1, { 0x48, 0x8D, 0x54, 0x24, -1, 0x48, 0x8D, -1, -1, -1, -1, -1, 0xE8 }) != Begin)
+        {
+            continue;
+        }
+        const int32_t Array = *reinterpret_cast<const int32_t*>(Site - 4);
+        if (Byte(Site + 5) == 0x8B && Byte(Site + 11) == 0x39 && *reinterpret_cast<const int32_t*>(Site + 7) == Array + 8 && *reinterpret_cast<const int32_t*>(Site + 13) == Array + 12)
+        {
+            Moves.push_back(Site);
+        }
+    }
+
+    // The same for an actor that joins a fire (0x225CD58, 13.30 0x22C7C28): lea r15, [rbx+18h] (the fire's actors);
+    // mov rcx, r15; lea rdx, [rbp-20h]; call. Its neighbours go to the array at 0x225CF0F (0x22C7DDF): lea rcx,
+    // [rbx+118h]; mov edx, r15d; call.
+    const auto FindJoin = [Attached, AttachedEnd, &OutCalls](const std::initializer_list<int32_t>& Pattern, int32_t ActorsAt, int32_t CallAt)
+    {
+        const uintptr_t Join = FindInstruction(Attached, AttachedEnd, Pattern);
+        const uintptr_t Grow = Join ? FindInstruction(Join, AttachedEnd, { 0x48, 0x8D, 0x8B, -1, -1, 0x00, 0x00, 0x41, 0x8B, 0xD7, 0xE8 }) : 0;
+        const ptrdiff_t PendingFromActors = Grow ? *reinterpret_cast<const int32_t*>(Grow + 3) - static_cast<int8_t>(Byte(Join + ActorsAt)) : 0;
+        if (Join && PendingFromActors > 0 && !FindInstruction(Join + 1, AttachedEnd, Pattern))
+        {
+            OutCalls.AddToFireAttached = reinterpret_cast<uint8_t*>(Join + CallAt);
+            OutCalls.PendingFromActors = PendingFromActors;
+        }
+        return Join != 0;
+    };
+    if (!FindJoin({ 0x4C, 0x8D, 0x7B, -1, 0x49, 0x8B, 0xCF, 0x48, 0x8D, 0x55, -1, 0xE8 }, 3, 11))
+    {
+        // 14.00 (0x23AAFBA): lea rdx, [rbp-10h]; lea rcx, [rbx+18h]; call; mov r9, [rbp-8]; test r9, r9.
+        FindJoin({ 0x48, 0x8D, 0x55, -1, 0x48, 0x8D, 0x4B, -1, 0xE8, -1, -1, -1, -1, 0x4C, 0x8B, 0x4D, -1, 0x4D, 0x85, 0xC9 }, 7, 8);
+    }
+
+    // The copy of ABuildingSMActor::AttachedBuildingActors (0x2254DC0, called at 0x2267C09): reads the array and its count.
+    std::vector<uintptr_t> Copies;
+    for (const auto& [Site, Target] : Offset > 0 ? Finder::DecodedDirectCalls(Tick) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        const uintptr_t End = SmallFunctionEnd(Target);
+        const auto Reads = [Target, End](int32_t Value)
+        {
+            return FindInstruction(Target, End, { Value & 0xFF, (Value >> 8) & 0xFF, (Value >> 16) & 0xFF, (Value >> 24) & 0xFF }) != 0;
+        };
+        if (End && Reads(Offset) && Reads(Offset + 8))
+        {
+            Copies.push_back(Site);
+        }
+    }
+    if (Tests.size() != 1 || Moves.size() != 1 || Copies.size() != 1)
+    {
+        Log::Error(L"Finder: UFortCurieFirePropagationManager::NotifyElementAttached 0x{:X} (stubs inlined) has {} player-built tests and {} moves of its neighbours, Tick 0x{:X} {} copies of a "
+            L"building's attached actors (1 of each expected): fire doesn't spread", Attached - Finder::ImageBase(), Tests.size(), Moves.size(), Tick - Finder::ImageBase(), Copies.size());
+        return false;
+    }
+
+    // NotifyElementDetached (0x225D260; 13.30 0x22C8130) takes the actor's neighbours out of the map at +0xB8 (0x225D413,
+    // 0x22C82E1: lea rcx, [r15+0B8h]), counts the actor out of each one's entry in the map at +0x68 (0x225D556, 0x22C8426:
+    // mov byte ptr [rsp+28h], 0; mov [rsp+20h], rax; call 0x226EBA0, 0x22D9C00) and later looks itself up there (0x225D84C,
+    // 0x22C8760: add rcx, 68h; call). The two maps are next to each other.
+    const uintptr_t Detached = FunctionOf(L"STAT_FortCurieFirePropagationManager_NotifyElementDetached");
+    const uintptr_t DetachedEnd = Detached ? Finder::FunctionEnd(Detached) : 0;
+    const uintptr_t Update = Detached ? FindInstruction(Detached, DetachedEnd, { 0xC6, 0x44, 0x24, 0x28, 0x00, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8 }) : 0;
+    uintptr_t Entries = Update ? FindInstruction(Update, DetachedEnd, { 0x48, 0x83, 0xC1, -1, 0xE8 }) : 0;
+    uintptr_t Neighbors = Update ? FindInstruction(Detached, Update, { 0x49, 0x8D, 0x8F, -1, -1, 0x00, 0x00 }) : 0;
+    if (Update && !Neighbors)
+    {
+        // 14.20 (0x24A5BE0): lea rbx, [r15+0B8h].
+        Neighbors = FindInstruction(Detached, Update, { 0x49, 0x8D, 0x9F, -1, -1, 0x00, 0x00 });
+    }
+    if (Update && !Neighbors)
+    {
+        // 14.50 (0x2521D44): the manager is in r14, lea rcx, [r14+0B8h].
+        Neighbors = FindInstruction(Detached, Update, { 0x49, 0x8D, 0x8E, -1, -1, 0x00, 0x00 });
+    }
+    const uintptr_t UpdateFunction = Update ? Finder::RelativeTarget(Update + 10, 1, 5) : 0;
+    // 14.50 reads the map only where it looks the actor's own entry up (0x25221E6: lea rcx, [r15+68h]; call 0x2511DC0).
+    uintptr_t LookUp = Update && !Entries ? FindInstruction(Update, DetachedEnd, { 0x49, 0x8D, 0x4F, -1, 0xE8 }) : 0;
+    if (Update && !Entries && !LookUp)
+    {
+        // 14.60 (0x25196DA): the manager is in rdi, lea rcx, [rdi+68h]; call 0x2509450.
+        LookUp = FindInstruction(Update, DetachedEnd, { 0x48, 0x8D, 0x4F, -1, 0xE8 });
+    }
+    if (LookUp)
+    {
+        Entries = LookUp;
+    }
+    const ptrdiff_t EntriesOffset = Entries ? Byte(Entries + 3) : 0;
+    const ptrdiff_t NeighborsOffset = Neighbors ? *reinterpret_cast<const int32_t*>(Neighbors + 3) : 0;
+    // The look-up of the actor's own entry, the next call that takes that map (0x225D874, 14.20 0x24A6098: lea rcx,
+    // [rbx+68h]; call).
+    const uintptr_t Find = LookUp ? LookUp : Entries ? FindInstruction(Entries, (std::min)(Entries + 0x80, DetachedEnd), { 0x48, 0x8D, 0x4B, static_cast<int32_t>(EntriesOffset), 0xE8 }) : 0;
+    const int32_t EntrySize = Find ? ObjectKeyMapValueSize(Finder::RelativeTarget(Find + 4, 1, 5)) : 0;
+    if (IsInText(UpdateFunction) && EntriesOffset > 0 && EntrySize > 0 && NeighborsOffset == EntriesOffset + static_cast<ptrdiff_t>(sizeof(TMap<int32_t, int32_t>)))
+    {
+        OutCalls.IsPlayerBuilt = reinterpret_cast<void*>(Finder::RelativeTarget(Tests[0], 1, 5));
+        OutCalls.UpdateNeighbor = reinterpret_cast<void*>(UpdateFunction);
+        OutCalls.NeighborsOffset = NeighborsOffset;
+        OutCalls.NeighborEntriesOffset = EntriesOffset;
+        OutCalls.NeighborEntrySize = EntrySize;
+        Log::Info(L"Finder: UFortCurieFirePropagationManager's neighbours are at +0x{:X}, their entries (0x{:X} bytes each) at +0x{:X}, counted by 0x{:X} (NotifyElementDetached 0x{:X})", NeighborsOffset,
+            EntrySize, EntriesOffset, UpdateFunction - Finder::ImageBase(), Detached - Finder::ImageBase());
+    }
+    else
+    {
+        Log::Error(L"Finder: UFortCurieFirePropagationManager::NotifyElementDetached 0x{:X} doesn't show its neighbour maps (+0x{:X}, +0x{:X}), the size of their entries (0x{:X}) and their count 0x{:X}: fire doesn't spread between "
+            L"buildings", Detached ? Detached - Finder::ImageBase() : 0, NeighborsOffset, EntriesOffset, EntrySize, UpdateFunction ? UpdateFunction - Finder::ImageBase() : 0);
+    }
+    OutCalls.IsPlayerBuiltAttached = reinterpret_cast<uint8_t*>(Tests[0]);
+    OutCalls.MoveNeighborsAttached = reinterpret_cast<uint8_t*>(Moves[0]);
+    OutCalls.GetAttachedActorsTick = reinterpret_cast<uint8_t*>(Copies[0]);
+    Log::Info(L"Finder: UFortCurieSpatialManager's members are stripped and inlined: UFortCurieFirePropagationManager::NotifyElementAttached 0x{:X} looks for neighbours at 0x{:X} and keeps them at "
+        L"0x{:X} (new fire) and 0x{:X} (joined fire, list +0x{:X}), Tick 0x{:X} at 0x{:X}", Attached - Finder::ImageBase(), Tests[0] - Finder::ImageBase(), Moves[0] - Finder::ImageBase(),
+        OutCalls.AddToFireAttached ? reinterpret_cast<uintptr_t>(OutCalls.AddToFireAttached) - Finder::ImageBase() : 0, OutCalls.PendingFromActors, Tick - Finder::ImageBase(), Copies[0] - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveFortCurieSpatialManagerLive(FFortCurieSpatialManagerCalls& OutCalls)
+{
+    if (!CdoVTable(L"/Script/FortniteGame.FortCurieFirePropagationManager"))
+    {
+        return false;
+    }
+    // 13.00: NotifyElementAttached 0x21BB3A0 and Tick 0x21C3750, by their stat names. NotifyElementAttached takes the
+    // burning actor's bounds from a helper (0x21AF8C0: GetActorBounds, 0x21AF92E, then its expansion), asks for the actors
+    // in them (0x21BB735) and tests each (0x21BBDFF); Tick (0x21C41B7) asks again around what the fire has spread to.
+    const uintptr_t Attached = FunctionOf(L"STAT_FortCurieFirePropagationManager_NotifyElementAttached");
+    const uintptr_t Tick = FunctionOf(L"STAT_FortCurieFirePropagationManager_Tick");
+    const auto IsReturnFalse = [](uintptr_t Target)
+    {
+        return BodyIs(Target, { 0x32, 0xC0, 0xC3 });
+    };
+    const auto StubCalls = [&IsReturnFalse](uintptr_t Function)
+    {
+        std::vector<uintptr_t> Sites;
+        for (const auto& [Site, Target] : Function ? DecodedDirectCalls(Function) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+        {
+            if (IsReturnFalse(Target))
+            {
+                Sites.push_back(Site);
+            }
+        }
+        return Sites;
+    };
+    const std::vector<uintptr_t> AttachedSites = StubCalls(Attached);
+    const std::vector<uintptr_t> TickSites = StubCalls(Tick);
+    if (Attached && Tick && AttachedSites.empty() && TickSites.empty())
+    {
+        return ResolveInlinedFortCurieSpatialManager(Attached, Tick, OutCalls);
+    }
+    uintptr_t BoundsHelper = 0;
+    if (AttachedSites.size() == 2)
+    {
+        for (const auto& [Site, Target] : DecodedDirectCalls(Attached))
+        {
+            BoundsHelper = Site < AttachedSites[0] ? Target : BoundsHelper;
+        }
+    }
+    const std::vector<uintptr_t> BoundsSites = StubCalls(BoundsHelper);
+    if (AttachedSites.size() != 2 || TickSites.size() != 1 || BoundsSites.size() != 1)
+    {
+        Log::Error(L"Finder: UFortCurieFirePropagationManager::NotifyElementAttached 0x{:X} has {} stripped calls (2 expected), its bounds helper {} (1), Tick 0x{:X} {} (1): fire doesn't spread",
+            Attached ? Attached - ImageBase() : 0, AttachedSites.size(), BoundsSites.size(), Tick ? Tick - ImageBase() : 0, TickSites.size());
+        return false;
+    }
+    OutCalls.GetActorBounds = reinterpret_cast<uint8_t*>(BoundsSites[0]);
+    OutCalls.GetActorsInBoundsAttached = reinterpret_cast<uint8_t*>(AttachedSites[0]);
+    OutCalls.CanPropagateBetweenActors = reinterpret_cast<uint8_t*>(AttachedSites[1]);
+    OutCalls.GetActorsInBoundsTick = reinterpret_cast<uint8_t*>(TickSites[0]);
+    Log::Info(L"Finder: UFortCurieSpatialManager's members are stripped: GetActorBounds called at 0x{:X}, GetActorsInBounds at 0x{:X} and 0x{:X}, CanPropagateBetweenActors at 0x{:X} "
+        L"(UFortCurieFirePropagationManager::NotifyElementAttached 0x{:X}, Tick 0x{:X})", BoundsSites[0] - ImageBase(), AttachedSites[0] - ImageBase(), TickSites[0] - ImageBase(),
+        AttachedSites[1] - ImageBase(), Attached - ImageBase(), Tick - ImageBase());
+    return true;
+}
+
+bool Finder::ResolveFortCurieLandscapeFireLive(FFortCurieLandscapeFire& Out)
+{
+    if (!CdoVTable(L"/Script/FortniteGame.FortCurieSpatialManager"))
+    {
+        return false;
+    }
+    // The RVAs are 13.00's (CL-13649278), then 13.20's (CL-13777676).
+    const uintptr_t Notify = FunctionOf(L"FFortCurieGrassGrid::NotifyActorIgnited"); // 0x21E27F0, 0x225AE90
+    const uintptr_t Ignite = FunctionOf(L"FFortCurieGrassGrid::IgniteGrassInBounds"); // 0x21E0220, 0x2259340
+    const uintptr_t Process = FunctionOf(L"FFortCurieGrassGrid::ProcessLocationToIgnite"); // 0x21E6A00, 0x22608D0
+    const uintptr_t AddArea = FunctionOf(L"STAT_FFortCurieElementSpatialGridAddElementEffectArea"); // 0x21D2820, 0x224CFB0
+    const uintptr_t RemoveArea = FunctionOf(L"STAT_FFortCurieElementSpatialGridRemoveElementEffectArea"); // 0x21EA7E0, 0x2264700
+    const uintptr_t Overlaps = FunctionOf(L"Starting a landscape fire interact with %s - Area Handle %d"); // 0x21F3460, 0x226DC40
+    if (!Notify || !Ignite || !Process || !AddArea || !RemoveArea || !Overlaps)
+    {
+        Log::Error(L"Finder: the landscape fire's functions are not all found (NotifyActorIgnited {}, IgniteGrassInBounds {}, ProcessLocationToIgnite {}, AddElementEffectArea {}, "
+            L"RemoveElementEffectArea {}, the overlaps' interactions {}): fire doesn't spread between grass and buildings", Notify != 0, Ignite != 0, Process != 0, AddArea != 0, RemoveArea != 0, Overlaps != 0);
+        return false;
+    }
+
+    const std::vector<uintptr_t> NotifyCalls = CallsTo(Notify, false);
+    // The material's bShouldIgniteLandscapeGrass: cmp byte ptr [rax+68h], 0; jge past; call (0x21E2951, 0x225AFF1).
+    uintptr_t ShouldIgnite = FindInstruction(Notify, FunctionEnd(Notify), { 0x80, 0x78, -1, 0x00, 0x7D, 0x05, 0xE8 });
+    if (!ShouldIgnite)
+    {
+        // 13.30 (NotifyActorIgnited 0x22C60E0): the flag is another bit, test byte ptr [rax+68h], 40h; jz past; call (0x22C6241).
+        ShouldIgnite = FindInstruction(Notify, FunctionEnd(Notify), { 0xF6, 0x40, -1, -1, 0x74, 0x05, 0xE8 });
+    }
+
+    // The call after the new area's is FGameplayTag::MatchesTag (0x21E6C37), run only when
+    // Curie.Fire.AllowLandscapeFirePropagationToBuildings is on; what it led to is gone.
+    std::vector<std::pair<uintptr_t, uintptr_t>> Areas;
+    const auto ProcessCalls = DecodedDirectCalls(Process);
+    for (size_t Index = 0; Index + 1 < ProcessCalls.size(); ++Index)
+    {
+        const uintptr_t Next = ProcessCalls[Index + 1].first;
+        if (ProcessCalls[Index].second == AddArea && Next > ProcessCalls[Index].first && Next - ProcessCalls[Index].first < 0x40)
+        {
+            Areas.emplace_back(ProcessCalls[Index].first, Next);
+        }
+    }
+    // Under the same variable, right before each area's removal: FindElementEffectArea(Handle); if there is one,
+    // FFortGameplayTags::Get and the area's tag compared with NAME_None (0x21F1C01 and 0x21D7BFD, 0x226C3F1 and
+    // 0x22523CD). Both answers are unread.
+    const std::vector<uintptr_t> RemoveCalls = CallsTo(RemoveArea, false);
+    std::vector<uintptr_t> FindCalls;
+    uintptr_t FindArea = 0;
+    for (const uintptr_t Remove : RemoveCalls)
+    {
+        const auto Calls = DecodedDirectCalls(FunctionStart(Remove));
+        for (size_t Index = 3; Index < Calls.size(); ++Index)
+        {
+            if (Calls[Index].first == Remove && Remove - Calls[Index - 3].first < 0x40 && (!FindArea || FindArea == Calls[Index - 3].second))
+            {
+                FindArea = Calls[Index - 3].second;
+                FindCalls.push_back(Calls[Index - 3].first);
+            }
+        }
+    }
+
+    // lea rax, (what sets the parameters' magnitude from Curie.Fire.LandscapePropagationApplicationMagnitude and their
+    // fire: 0x21D49B0, which starts with movss xmm0, [rip+disp32]); ...; call qword ptr [r10+430h]
+    // (UCurieManager::CreateInteractParams...); ...; call UCurieManager::BeginInteract (0x21F41C8, 0x226E91B).
+    uintptr_t Initialize = 0;
+    uintptr_t Begin = 0;
+    int32_t ParamsIndex = -1;
+    int32_t Found = 0;
+    const auto OverlapCalls = DecodedDirectCalls(Overlaps);
+    const auto FindInteractions = [&](const auto& IsInitialize)
+    {
+        for (const auto& [Lea, Target] : DecodedAddressesTaken(Overlaps))
+        {
+            if (!IsInText(Target) || !IsInitialize(Target))
+            {
+                continue;
+            }
+            const uintptr_t Virtual = FindInstruction(Lea, Lea + 0x40, { 0x41, 0xFF, 0x92, -1, -1, 0x00, 0x00 });
+            for (const auto& [Site, Callee] : OverlapCalls)
+            {
+                if (Virtual && Site > Virtual && Site - Virtual < 0x40)
+                {
+                    Initialize = Target;
+                    ParamsIndex = *reinterpret_cast<const int32_t*>(Virtual + 3) / 8;
+                    Begin = Callee;
+                    ++Found;
+                    break;
+                }
+            }
+        }
+    };
+    FindInteractions([](uintptr_t Target) { return FindInstruction(Target, Target + 4, { 0xF3, 0x0F, 0x10, 0x05 }) == Target; });
+    if (Found == 0)
+    {
+        // 14.60 has no such variable (UFortCurieSettings::SpatialManagerConfig has the magnitude): the caller captures it after
+        // the fire (0x25026F0: mov r8, rcx; mov rcx, [rdx]; mov eax, [r8+8]; mov [rcx+28h], eax; mov rdx, [r8]; jmp).
+        FindInteractions([](uintptr_t Target)
+        {
+            return FindInstruction(Target, Target + 17, { 0x4C, 0x8B, 0xC1, 0x48, 0x8B, 0x0A, 0x41, 0x8B, 0x40, 0x08, 0x89, 0x41, -1, 0x49, 0x8B, 0x10, 0xE9 }) == Target;
+        });
+    }
+    if (NotifyCalls.size() != 1 || !ShouldIgnite || Areas.size() != 1 || FindCalls.size() != 2 || Found != 1)
+    {
+        Log::Error(L"Finder: the landscape fire has {} NotifyActorIgnited calls (1 expected), its grass test {}, {} new areas (1), {} looked up at their end (2) and {} interaction starts (1): fire doesn't "
+            L"spread between grass and buildings", NotifyCalls.size(), ShouldIgnite != 0, Areas.size(), FindCalls.size(), Found);
+        return false;
+    }
+    Out.NotifyActorIgnitedCall = reinterpret_cast<uint8_t*>(NotifyCalls[0]);
+    Out.ShouldIgniteLandscapeCall = reinterpret_cast<uint8_t*>(ShouldIgnite + 6);
+    Out.IgniteGrassInBounds = reinterpret_cast<void*>(Ignite);
+    Out.AddElementEffectAreaCall = reinterpret_cast<uint8_t*>(Areas[0].first);
+    Out.IsFireAreaCall = reinterpret_cast<uint8_t*>(Areas[0].second);
+    Out.FindElementEffectAreaCalls[0] = reinterpret_cast<uint8_t*>(FindCalls[0]);
+    Out.FindElementEffectAreaCalls[1] = reinterpret_cast<uint8_t*>(FindCalls[1]);
+    Out.CreateInteractParamsIndex = ParamsIndex;
+    Out.InitializeLandscapeInteractParams = reinterpret_cast<void*>(Initialize);
+    Out.BeginInteract = reinterpret_cast<void*>(Begin);
+    Log::Info(L"Finder: FFortCurieGrassGrid::NotifyActorIgnited 0x{:X} is stripped (called at 0x{:X}), IgniteGrassInBounds is 0x{:X}; ProcessLocationToIgnite's buildings are stripped at 0x{:X}, their end at 0x{:X} and 0x{:X}; "
+        L"UCurieManager::BeginInteract is 0x{:X}, its parameters slot 0x{:X}", Notify - ImageBase(), NotifyCalls[0] - ImageBase(), Ignite - ImageBase(), Areas[0].second - ImageBase(), FindCalls[0] - ImageBase(), FindCalls[1] - ImageBase(),
+        Begin - ImageBase(), ParamsIndex);
+    return true;
+}
+
 bool Finder::ResolveAthenaAIPerceptionLive()
 {
     // 6.x's UAthenaAISystem::StartPlay (6.20 CL-4497486 0xAABEA0) runs UAISystem's, then, when the world's game mode is
@@ -12383,9 +13874,9 @@ bool Finder::ResolveAthenaAIPerceptionLive()
     // OnAISettingsUpdated (21.40's name; 0xA9DEA0), which clamps the four footstep settings into the manager
     // (`maxss` three times, `minss` once) and calls nothing directly.
     static bool bTried = false;
-    if (Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated || bTried)
+    if (Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated || Natives::UAthenaAISystem_StartPlayPerceptionSettings || bTried)
     {
-        return Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated != nullptr;
+        return Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated || Natives::UAthenaAISystem_StartPlayPerceptionSettings;
     }
     bTried = true;
     void** SystemVTable = CdoVTable(L"/Script/FortniteGame.AthenaAISystem");
@@ -12395,22 +13886,26 @@ bool Finder::ResolveAthenaAIPerceptionLive()
         return false;
     }
 
-    const auto IsSettingsUpdate = [](uintptr_t Target)
+    // bInlined: 13.00's form (below), where the clamp follows the game mode lookup, whose direct calls are allowed (at
+    // least one required).
+    const auto IsSettingsUpdate = [](uintptr_t Target, bool bInlined)
     {
         int32_t Maxss = 0;
         int32_t Minss = 0;
+        int32_t Calls = 0;
         for (uintptr_t Address = Target; IsInText(Address) && Address < Target + 0x100;)
         {
             const uint8_t* Code = reinterpret_cast<const uint8_t*>(Address);
             hde64s Instruction{};
             const uint32_t Length = hde64_disasm(Code, &Instruction);
-            if (!Length || (Instruction.flags & F_ERROR) || Code[0] == 0xE8 || Code[0] == 0xCC)
+            if (!Length || (Instruction.flags & F_ERROR) || (Code[0] == 0xE8 && !bInlined) || Code[0] == 0xCC)
             {
                 return false;
             }
+            Calls += Code[0] == 0xE8 ? 1 : 0;
             if (Code[0] == 0xC3)
             {
-                return Maxss >= 3 && Minss >= 1;
+                return Maxss >= 3 && Minss >= 1 && (!bInlined || Calls >= 1);
             }
             Maxss += Code[0] == 0xF3 && Code[1] == 0x0F && Code[2] == 0x5F ? 1 : 0;
             Minss += Code[0] == 0xF3 && Code[1] == 0x0F && Code[2] == 0x5D ? 1 : 0;
@@ -12425,16 +13920,48 @@ bool Finder::ResolveAthenaAIPerceptionLive()
         const uintptr_t Base = VTableEntry(BaseVTable, Index);
         for (const auto& [Site, Target] : Own && Own != Base ? Finder::DecodedDirectCalls(Own) : decltype(Finder::DecodedDirectCalls(0)){})
         {
-            if (std::find(Updates.begin(), Updates.end(), Target) == Updates.end() && IsSettingsUpdate(Target))
+            if (std::find(Updates.begin(), Updates.end(), Target) == Updates.end() && IsSettingsUpdate(Target, false))
             {
                 Updates.push_back(Target);
             }
         }
     }
+    // 13.00 (CL-13649278, UE 4.26) inlines OnAISettingsUpdated, so no override calls it. StartPlay (0x1A62360) runs
+    // UAISystem's, then tail-jumps (E9) with its PerceptionManager in rcx to the rest of its body (0x1A2FFD0): GetWorld()'s
+    // AuthorityGameMode, Cast<AFortGameModeAthena> (a direct call of its StaticClass), its AISettings, then the clamp of
+    // the four footstep settings into the manager. The build keeps no other copy of the clamp, so that piece is what is
+    // called, with the manager only: it reads the game mode's AISettings itself, as StartPlay does. Only tried when the
+    // old form finds nothing (12.61 and older call OnAISettingsUpdated, whose body makes no direct call), and only at a
+    // function start, so a jump inside a function isn't taken.
+    std::vector<uintptr_t> SettingsSteps;
+    if (Updates.empty())
+    {
+        for (int32_t Index = 0; Index < 0x60; ++Index)
+        {
+            const uintptr_t Own = VTableEntry(SystemVTable, Index);
+            const uintptr_t Base = VTableEntry(BaseVTable, Index);
+            for (const auto& [Site, Target] : Own && Own != Base ? Finder::DecodedDirectBranches(Own) : decltype(Finder::DecodedDirectBranches(0)){})
+            {
+                if (std::find(SettingsSteps.begin(), SettingsSteps.end(), Target) == SettingsSteps.end() && IsInText(Target)
+                    && Finder::FunctionStart(Target) == Target && IsSettingsUpdate(Target, true))
+                {
+                    SettingsSteps.push_back(Target);
+                }
+            }
+        }
+        if (SettingsSteps.size() == 1)
+        {
+            Natives::UAthenaAISystem_StartPlayPerceptionSettings = reinterpret_cast<decltype(Natives::UAthenaAISystem_StartPlayPerceptionSettings)>(SettingsSteps[0]);
+            Log::Info(L"Finder: UAthenaAIPerceptionManager::OnAISettingsUpdated is inlined into UAthenaAISystem::StartPlay's game mode settings step at 0x{:X} "
+                L"(the manager only; it reads the game mode's AISettings itself)", SettingsSteps[0] - Finder::ImageBase());
+            return true;
+        }
+    }
     if (Updates.size() != 1)
     {
-        Log::Error(L"Finder: UAthenaAISystem's overrides call {} functions shaped like UAthenaAIPerceptionManager::OnAISettingsUpdated, not one, so the Battle Royale AI "
-            L"hears no player's footsteps once its settings come after the world began play", Updates.size());
+        Log::Error(L"Finder: UAthenaAISystem's overrides call {} functions shaped like UAthenaAIPerceptionManager::OnAISettingsUpdated, not one, and branch to {} "
+            L"StartPlay settings steps with it inlined, so the Battle Royale AI hears no player's footsteps once its settings come after the world began play",
+            Updates.size(), SettingsSteps.size());
         return false;
     }
     Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated = reinterpret_cast<decltype(Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated)>(Updates[0]);
@@ -12502,6 +14029,151 @@ uint8_t* Finder::AthenaHearingDirectorGetCurrentCall()
         return nullptr;
     }
     Log::Info(L"Finder: UAthenaAISense_Hearing::Update's AFortAIDirector::GetCurrent call is at 0x{:X}", Sites[0] - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(Sites[0]);
+}
+
+bool Finder::AILODComponentGetCurrentCalls(uint8_t*& OutBeginPlayCall, uint8_t*& OutEndPlayCall)
+{
+    // Both end alike (13.00 0x1C7EEA0 and 0x1C845B0, 13.20 0x1CF82B0 and 0x1CFD9C0): `if (AIDirector = GetCurrent(World))
+    // AIDirector->(Un)RegisterLODAIPawn(CachedFortPawn)`: call GetCurrent; test rax, rax; jz; mov rdx, [rbx+CachedFortPawn];
+    // mov rcx, rax; call. AFortAIGoalManager::HookCallSites' vote leaves them out: the world is the component's own
+    // WorldPrivate, not a GetWorld call's.
+    void** OwnVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaAILODComponent");
+    void** BaseVTable = OwnVTable ? CdoVTable(L"/Script/Engine.ActorComponent") : nullptr;
+    const auto RegisterSite = [](uintptr_t Function) -> uintptr_t
+    {
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Function))
+        {
+            const uint8_t* After = reinterpret_cast<const uint8_t*>(Site + 5);
+            if (Finder::BodyIs(Target, { 0x33, 0xC0, 0xC3 }) && After[0] == 0x48 && After[1] == 0x85 && After[2] == 0xC0 && After[3] == 0x74
+                && After[5] == 0x48 && After[6] == 0x8B && After[7] == 0x93 && After[12] == 0x48 && After[13] == 0x8B && After[14] == 0xC8 && After[15] == 0xE8)
+            {
+                return Site;
+            }
+        }
+        return 0;
+    };
+    for (int32_t Index = 1; BaseVTable && Index < 0x80; ++Index)
+    {
+        const uintptr_t BeginPlay = VTableEntry(OwnVTable, Index);
+        const uintptr_t EndPlay = VTableEntry(OwnVTable, Index + 1);
+        if (!BeginPlay || !EndPlay)
+        {
+            break;
+        }
+        if (BeginPlay == VTableEntry(BaseVTable, Index) || EndPlay == VTableEntry(BaseVTable, Index + 1))
+        {
+            continue;
+        }
+        const uintptr_t BeginPlaySite = RegisterSite(BeginPlay);
+        const uintptr_t EndPlaySite = BeginPlaySite ? RegisterSite(EndPlay) : 0;
+        if (EndPlaySite)
+        {
+            OutBeginPlayCall = reinterpret_cast<uint8_t*>(BeginPlaySite);
+            OutEndPlayCall = reinterpret_cast<uint8_t*>(EndPlaySite);
+            Log::Info(L"Finder: UFortAthenaAILODComponent's AFortAIDirector::GetCurrent calls are at 0x{:X} (BeginPlay) and 0x{:X} (EndPlay)", BeginPlaySite - Finder::ImageBase(), EndPlaySite - Finder::ImageBase());
+            return true;
+        }
+    }
+    if (BaseVTable)
+    {
+        Log::Info(L"Finder: UFortAthenaAILODComponent has no stripped AFortAIDirector::GetCurrent calls; left as the build has it");
+    }
+    return false;
+}
+
+bool Finder::ResolvePlayerLODViewConeSettings()
+{
+    // UpdateAILOD (13.00 0x1A66850, 13.20 0x1AC73D0) ends with `if (!Level) Level = DefaultLevel`: movzx r32, byte
+    // [r+DefaultLevel]; jmp rel8. The level the view cones can't go above is the byte before it and the array of view cones
+    // starts 0x12 before it (13.00 0xC58, 0xC69, 0xC6A; 13.20 0xC98, 0xCA9, 0xCAA). All of them are read there.
+    // 13.30 (0x1B1B2B0) has a second array between them for the pawns that already have a view cone's level, read by the
+    // first one's index: only its data, never its Num (0xC98, 0xCA8, 0xCB9, 0xCBA).
+    const uintptr_t Reference = First(Finder::StringRefs(L"STAT_FortAI_UpdateAILOD"));
+    const uintptr_t UpdateAILOD = Reference ? Finder::FunctionStart(Reference) : 0;
+    TArray<int32_t> Displacements;
+    TArray<int32_t> Defaults;
+    for (const auto& [Begin, End] : UpdateAILOD ? Finder::FunctionChunks(UpdateAILOD) : std::vector<std::pair<uintptr_t, uintptr_t>>{})
+    {
+        for (uintptr_t Address = Begin; Address + 8 <= End; ++Address)
+        {
+            const uint8_t* Bytes = reinterpret_cast<const uint8_t*>(Address);
+            Displacements.Add(*reinterpret_cast<const int32_t*>(Bytes));
+            if (Bytes[0] == 0x0F && Bytes[1] == 0xB6 && (Bytes[2] & 0xC0) == 0x80 && (Bytes[2] & 0x07) != 0x04 && Bytes[7] == 0xEB)
+            {
+                Defaults.AddUnique(*reinterpret_cast<const int32_t*>(Bytes + 3));
+            }
+        }
+    }
+    int32_t Settings = -1;
+    int32_t Hysteresis = -1;
+    int32_t NotInViewCone = -1;
+    for (const int32_t Default : Defaults)
+    {
+        const int32_t LastArray = Default - 0x12;
+        if (LastArray <= 0x10 || LastArray % 8 != 0 || !Displacements.Contains(LastArray) || !Displacements.Contains(Default - 1))
+        {
+            continue;
+        }
+        const bool bHysteresis = !Displacements.Contains(LastArray + 8);
+        const int32_t Array = bHysteresis ? LastArray - 0x10 : LastArray;
+        if (Displacements.Contains(Array) && Displacements.Contains(Array + 8))
+        {
+            Settings = Settings == -1 ? Array : -2;
+            Hysteresis = bHysteresis ? LastArray : -1;
+            NotInViewCone = Default;
+        }
+    }
+    if (Settings < 0)
+    {
+        Log::Error(L"Finder: AFortAIDirector::PlayerLODViewConeSettings not found; the AI pawns' detail levels stay as the build has them");
+        return false;
+    }
+    Natives::AFortAIDirector_PlayerLODViewConeSettings = Settings;
+    Natives::AFortAIDirector_PlayerLODViewConeHysteresisSettings = Hysteresis;
+    Natives::AFortAIDirector_NotInViewConeLODLevel = NotInViewCone;
+    Log::Info(L"Finder: AFortAIDirector::PlayerLODViewConeSettings +0x{:X}, NotInViewConeLODLevel +0x{:X}{}", Settings, NotInViewCone,
+        Hysteresis >= 0 ? L", with hysteresis view cones" : L"");
+    return true;
+}
+
+uint8_t* Finder::FortQueryTestGetCurrentCall(const wchar_t* QueryTestClassPath)
+{
+    // A query test whose RunTest (slot 0x4F on 13.00, 13.20) does nothing without the AI manager it asks for first and only
+    // null-checks it: `if (GetCurrent(World))`. GoalManagerGetCurrentCalls' vote has nothing to go by there. The one call of
+    // the return-0 stub in the class's own overrides is it.
+    void** OwnVTable = CdoVTable(QueryTestClassPath);
+    void** BaseVTable = OwnVTable ? CdoVTable(L"/Script/AIModule.EnvQueryTest") : nullptr;
+    TArray<uintptr_t> Sites;
+    for (int32_t Index = 1; BaseVTable && Index < 0x61; ++Index)
+    {
+        const uintptr_t Own = VTableEntry(OwnVTable, Index);
+        if (!Own)
+        {
+            // The table's end: what follows is another class's.
+            break;
+        }
+        if (Own == VTableEntry(BaseVTable, Index))
+        {
+            continue;
+        }
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Own))
+        {
+            if (Finder::BodyIs(Target, { 0x33, 0xC0, 0xC3 }) && !Sites.Contains(Site))
+            {
+                Sites.Add(Site);
+            }
+        }
+    }
+    if (Sites.Num() != 1)
+    {
+        if (BaseVTable)
+        {
+            Log::Info(L"Finder: {}::RunTest has {} stripped GetCurrent calls, not one; left as the build has it", QueryTestClassPath, Sites.Num());
+        }
+        return nullptr;
+    }
+    Log::Info(L"Finder: {}::RunTest's GetCurrent call is at 0x{:X}", QueryTestClassPath, Sites[0] - Finder::ImageBase());
     return reinterpret_cast<uint8_t*>(Sites[0]);
 }
 
@@ -12587,6 +14259,48 @@ bool Finder::ResolveSpyTechGrantItemLive(void** GrantItemVTable, void** ParentVT
     Natives::UFortGameplayAbility_SpyTech_GrantItem_ItemsLoadedLea = reinterpret_cast<uint8_t*>(Found);
     Natives::UFortGameplayAbility_SpyTech_GrantItem_ActivateAbilityIndex = ActivateAbilityIndex;
     return true;
+}
+
+bool Finder::ResolveSpyTechGrantItemsSites(const UFunction* GrantItems, ptrdiff_t ItemOffset, ptrdiff_t CountOffset, uintptr_t& Body, std::vector<uintptr_t>& Calls, std::vector<uintptr_t>& Leas)
+{
+    Body = GrantItems ? Finder::ParameterlessExecTarget(reinterpret_cast<uintptr_t>(GrantItems->GetNativeFunc())) : 0;
+    if (!Body || !IsInText(Body) || Finder::IsStubFunction(Body))
+    {
+        return false;
+    }
+    int32_t DroppedCounts = 0;
+    for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Body))
+    {
+        const uint8_t* const Before = reinterpret_cast<const uint8_t*>(Call) - 6;
+        const uint8_t* const After = reinterpret_cast<const uint8_t*>(Finder::Unthunk(Call + 5));
+        const bool bEvaluatesCount = (Before[0] == 0x48 || Before[0] == 0x49) && Before[1] == 0x8D && (Before[2] & 0xF8) == 0x48 && Before[3] == CountOffset && Before[4] == 0x33 && Before[5] == 0xD2;
+        DroppedCounts += bEvaluatesCount && After[0] == Before[0] && After[1] == 0x8D && After[2] == Before[2] && After[3] == ItemOffset ? 1 : 0;
+    }
+    if (DroppedCounts != 1)
+    {
+        return false;
+    }
+    Calls = Finder::CallsTo(Body, true);
+    std::vector<uintptr_t> Owners{ Body };
+    for (const uintptr_t Call : Calls)
+    {
+        const uintptr_t Owner = Finder::FunctionStart(Call);
+        if (Owner && std::find(Owners.begin(), Owners.end(), Owner) == Owners.end())
+        {
+            Owners.push_back(Owner);
+        }
+    }
+    for (const uintptr_t Owner : Owners)
+    {
+        for (const auto& [Lea, Target] : Finder::DecodedAddressesTaken(Owner))
+        {
+            if (Finder::Unthunk(Target) == Body)
+            {
+                Leas.push_back(Lea);
+            }
+        }
+    }
+    return !Calls.empty();
 }
 
 bool Finder::ResolveAthenaAIControllerUnregisterLive(ptrdiff_t AIControllersOffset, int32_t MinOffset, int32_t ClassSize, UFunction* UnPossess, void** ControllerVTable, void** ParentVTable)
@@ -12766,6 +14480,155 @@ bool Finder::ResolvePreGarbageCollectLive()
     return true;
 }
 
+bool Finder::ResolveLoadMapDelegatesLive()
+{
+    // UEngine::LoadMap broadcasts PreLoadMap first, inlined (14.10 CL-14312695 0x4F97DD0: the lock count at +0x14, the
+    // count at +8, the data), and PostLoadMapWithWorld wherever it returns, through its FPostLoadMapCaller:
+    //   lea rcx, [PostLoadMapWithWorld]; call TMulticastDelegate<void(UWorld*)>::Broadcast
+    // Three such calls (14.10 0x4F98C29, 0x4F9916F, 0x4F99779, the last one after the Listen call), and no other static is
+    // passed so more than once. FCoreUObjectDelegates defines the two next to each other, PreLoadMap first. The same on
+    // 12.61, 13.00, 13.20, 13.30, 13.40 and 14.00.
+    static bool bTried = false;
+    if (bTried)
+    {
+        return Natives::FCoreUObjectDelegates_PostLoadMapWithWorld != nullptr;
+    }
+    bTried = true;
+    constexpr uintptr_t DelegateSize = 0x18;
+    const uintptr_t ListenCall = reinterpret_cast<uintptr_t>(Sites::LoadMapListenCall);
+    const uintptr_t LoadMap = ListenCall ? Finder::FunctionStart(ListenCall) : 0;
+    const uintptr_t End = LoadMap ? Finder::FunctionEnd(LoadMap) : 0;
+    if (!LoadMap || End <= ListenCall || End - LoadMap > 0x10000 || !IsInText(LoadMap) || !IsInText(End - 1))
+    {
+        Log::Info(L"Finder: UEngine::LoadMap's extent isn't known, so its PreLoadMap and PostLoadMapWithWorld aren't looked for");
+        return false;
+    }
+
+    const auto RefersTo = [](uintptr_t Begin, uintptr_t Stop, uintptr_t Target)
+    {
+        // Any instruction with a [rip+disp32] operand that ends with it.
+        for (uintptr_t ModRm = Begin; ModRm + 5 <= Stop; ++ModRm)
+        {
+            if ((Byte(ModRm) & 0xC7) == 0x05 && ModRm + 5 + *reinterpret_cast<const int32_t*>(ModRm + 1) == Target)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    // A multicast delegate that isn't mid-broadcast (see ResolvePreGarbageCollectLive).
+    const auto LooksLikeDelegate = [](uintptr_t Address)
+    {
+        if (!Finder::IsReadable(reinterpret_cast<const void*>(Address), DelegateSize))
+        {
+            return false;
+        }
+        const int32_t Num = *reinterpret_cast<const int32_t*>(Address + 8);
+        const int32_t Max = *reinterpret_cast<const int32_t*>(Address + 0xC);
+        const int32_t LockCount = *reinterpret_cast<const int32_t*>(Address + 0x14);
+        return Num >= 0 && Num <= Max && Max < 0x10000 && LockCount == 0 && (Max == 0 || *reinterpret_cast<const uintptr_t*>(Address) != 0);
+    };
+
+    // lea rcx, [Static]; call Callee.
+    const auto IsStaticCall = [](uintptr_t At)
+    {
+        return Byte(At) == 0x48 && Byte(At + 1) == 0x8D && Byte(At + 2) == 0x0D && Byte(At + 7) == 0xE8;
+    };
+    constexpr uintptr_t StaticCallSize = 12;
+    const uintptr_t PrologueEnd = LoadMap + 0x200 < End ? LoadMap + 0x200 : End;
+    uintptr_t PostLoadMapWithWorld = 0;
+    int32_t Candidates = 0;
+    for (uintptr_t At = ListenCall; At + StaticCallSize <= End; ++At)
+    {
+        const uintptr_t Static = IsStaticCall(At) ? Finder::RelativeTarget(At, 3, 7) : 0;
+        if (!Static || Static == PostLoadMapWithWorld || IsInText(Static))
+        {
+            continue;
+        }
+        const uintptr_t Callee = Finder::RelativeTarget(At + 7, 1, 5);
+        int32_t Calls = 0;
+        for (uintptr_t Other = LoadMap; Other + StaticCallSize <= End; ++Other)
+        {
+            if (IsStaticCall(Other) && Finder::RelativeTarget(Other, 3, 7) == Static && Finder::RelativeTarget(Other + 7, 1, 5) == Callee)
+            {
+                ++Calls;
+            }
+        }
+        const uintptr_t PreLoadMap = Static - DelegateSize;
+        if (Calls >= 2 && RefersTo(LoadMap, PrologueEnd, PreLoadMap) && RefersTo(LoadMap, PrologueEnd, PreLoadMap + 8) && RefersTo(LoadMap, PrologueEnd, PreLoadMap + 0x14)
+            && LooksLikeDelegate(PreLoadMap) && LooksLikeDelegate(Static))
+        {
+            PostLoadMapWithWorld = Static;
+            ++Candidates;
+        }
+    }
+    if (Candidates != 1)
+    {
+        Log::Info(L"Finder: FCoreUObjectDelegates::PreLoadMap and PostLoadMapWithWorld not found in UEngine::LoadMap (0x{:X}, {} candidates)", LoadMap - Finder::ImageBase(), Candidates);
+        return false;
+    }
+    Natives::FCoreUObjectDelegates_PreLoadMap = reinterpret_cast<void*>(PostLoadMapWithWorld - DelegateSize);
+    Natives::FCoreUObjectDelegates_PostLoadMapWithWorld = reinterpret_cast<void*>(PostLoadMapWithWorld);
+    Log::Info(L"Finder: FCoreUObjectDelegates::PreLoadMap 0x{:X}, PostLoadMapWithWorld 0x{:X} (UEngine::LoadMap 0x{:X})",
+        PostLoadMapWithWorld - DelegateSize - Finder::ImageBase(), PostLoadMapWithWorld - Finder::ImageBase(), LoadMap - Finder::ImageBase());
+    return true;
+}
+
+// The invocation list's lock count offset in a TMulticastDelegate<void>::Broadcast, whose first instructions take it:
+// inc dword ptr [rcx+14h] on the heap list (UE 4.21+), [rcx+64h] on 4.1's inline one. -1 when it isn't a broadcast.
+static int32_t BroadcastLockOffset(uintptr_t Broadcast)
+{
+    for (uintptr_t At = Broadcast; At < Broadcast + 0x10 && IsInText(At + 3); ++At)
+    {
+        if (Byte(At) == 0xFF && Byte(At + 1) == 0x41 && (Byte(At + 2) == 0x14 || Byte(At + 2) == 0x64))
+        {
+            return Byte(At + 2);
+        }
+    }
+    return -1;
+}
+
+// The redirect reads no console delegates, so it takes the instance layout from the broadcast of the delegate it binds:
+// call [rax+disp8], the instance's ExecuteIfSafe, four slots after GetHandle in 4.20's order and its 5.30 and 8.20 growths
+// (8.40: call [rax+50h], slot 10, GetHandle 6). The heap list (lock +0x14) holds no inline bytes; 4.1's inline list (lock
+// +0x64) walks 0x40-byte delegates (shl reg, 6 at 0x2A3B0C: 32 inline bytes, Natives' default) and calls [rax+40h] at 0x2A3B4C.
+static void ReadDelegateLayoutFromBroadcast(uintptr_t Broadcast, const wchar_t* DelegateName)
+{
+    const int32_t Lock = BroadcastLockOffset(Broadcast);
+    if (Lock < 0)
+    {
+        return;
+    }
+    int32_t GetHandleIndex = -1;
+    bool bInlineStride = false;
+    for (uintptr_t At = Broadcast; At < Broadcast + 0x80 && IsInText(At + 3) && GetHandleIndex < 0; ++At)
+    {
+        if (Byte(At) == 0xFF && Byte(At + 1) == 0x50 && Byte(At + 2) % 8 == 0)
+        {
+            GetHandleIndex = Byte(At + 2) / 8 - 4;
+        }
+        bInlineStride |= Byte(At) == 0x48 && Byte(At + 1) == 0xC1 && (Byte(At + 2) & 0xF8) == 0xE0 && Byte(At + 3) == 6;
+    }
+    const bool bHeap = Lock == 0x14;
+    if (Natives::IDelegateInstance_GetHandleIndexResolved)
+    {
+        if (GetHandleIndex != Natives::IDelegateInstance_GetHandleIndex)
+        {
+            Log::Warning(L"Finder: {}'s broadcast calls ExecuteIfSafe for GetHandle slot {}, the delegates read before say {}", DelegateName, GetHandleIndex, Natives::IDelegateInstance_GetHandleIndex);
+        }
+    }
+    else if ((GetHandleIndex == 4 || GetHandleIndex == 5 || GetHandleIndex == 6) && (bHeap || (bInlineStride && Natives::NumDelegateInlineBytes == 32)))
+    {
+        if (bHeap)
+        {
+            Natives::NumDelegateInlineBytes = 0;
+        }
+        Natives::IDelegateInstance_GetHandleIndex = GetHandleIndex;
+        Natives::IDelegateInstance_GetHandleIndexResolved = true;
+        Log::Info(L"Finder: IDelegateInstance::GetHandle is slot {} (from {}'s broadcast; delegates use the {} allocator)", GetHandleIndex, DelegateName, bHeap ? L"heap" : L"inline");
+    }
+}
+
 bool Finder::ResolveEngineLoopInitComplete()
 {
     // FEngineLoop::Init ends with
@@ -12791,19 +14654,6 @@ bool Finder::ResolveEngineLoopInitComplete()
         References = Finder::StringRefs(Name);
     }
 
-    // Broadcast's first instruction takes the invocation list's lock: inc dword ptr [rcx+14h] on the heap list (UE 4.21+),
-    // [rcx+64h] on 4.1's inline one.
-    const auto LockOffset = [](uintptr_t Broadcast) -> int32_t
-    {
-        for (uintptr_t At = Broadcast; At < Broadcast + 0x10 && IsInText(At + 3); ++At)
-        {
-            if (Byte(At) == 0xFF && Byte(At + 1) == 0x41 && (Byte(At + 2) == 0x14 || Byte(At + 2) == 0x64))
-            {
-                return Byte(At + 2);
-            }
-        }
-        return -1;
-    };
     uintptr_t Delegate = 0;
     uintptr_t Broadcast = 0;
     int32_t Candidates = 0;
@@ -12817,7 +14667,7 @@ bool Finder::ResolveEngineLoopInitComplete()
             }
             const uintptr_t Static = Finder::RelativeTarget(At + 5, 3, 7);
             const uintptr_t Target = Finder::RelativeTarget(At + 12, 1, 5);
-            if (!IsInText(Static) && IsInText(Target) && LockOffset(Target) >= 0 && Static != Delegate)
+            if (!IsInText(Static) && IsInText(Target) && BroadcastLockOffset(Target) >= 0 && Static != Delegate)
             {
                 Delegate = Static;
                 Broadcast = Target;
@@ -12855,7 +14705,7 @@ bool Finder::ResolveEngineLoopInitComplete()
             const uintptr_t Call = Lea ? Finder::TraceFind(Lea + 7, 6, IsCall) : 0;
             const uintptr_t Static = Lea ? Finder::RelativeTarget(Lea, 3, 7) : 0;
             const uintptr_t Target = Call ? Finder::RelativeTarget(Call, 1, 5) : 0;
-            if (Call && !IsInText(Static) && IsInText(Target) && LockOffset(Target) >= 0 && Static != Delegate)
+            if (Call && !IsInText(Static) && IsInText(Target) && BroadcastLockOffset(Target) >= 0 && Static != Delegate)
             {
                 Delegate = Static;
                 Broadcast = Target;
@@ -12868,7 +14718,7 @@ bool Finder::ResolveEngineLoopInitComplete()
         }
     }
 
-    const int32_t Lock = Broadcast ? LockOffset(Broadcast) : -1;
+    const int32_t Lock = Broadcast ? BroadcastLockOffset(Broadcast) : -1;
     const bool bReadable = Delegate && Finder::IsReadable(reinterpret_cast<const void*>(Delegate), Lock + 4);
     if (Candidates != 1 || !bReadable || *reinterpret_cast<const int32_t*>(Delegate + Lock) != 0)
     {
@@ -12876,44 +14726,77 @@ bool Finder::ResolveEngineLoopInitComplete()
         return false;
     }
 
-    // The redirect reads no console delegates, so it takes the instance layout from this broadcast: call [rax+disp8], the
-    // instance's ExecuteIfSafe, four slots after GetHandle in 4.20's order and its 5.30 and 8.20 growths (8.40: call
-    // [rax+50h], slot 10, GetHandle 6). The heap list (lock +0x14) holds no inline bytes; 4.1's inline list (lock +0x64)
-    // walks 0x40-byte delegates (shl reg, 6 at 0x2A3B0C: 32 inline bytes, Natives' default) and calls [rax+40h] at 0x2A3B4C.
-    if (Lock == 0x14 || Lock == 0x64)
-    {
-        int32_t GetHandleIndex = -1;
-        bool bInlineStride = false;
-        for (uintptr_t At = Broadcast; At < Broadcast + 0x80 && IsInText(At + 3) && GetHandleIndex < 0; ++At)
-        {
-            if (Byte(At) == 0xFF && Byte(At + 1) == 0x50 && Byte(At + 2) % 8 == 0)
-            {
-                GetHandleIndex = Byte(At + 2) / 8 - 4;
-            }
-            bInlineStride |= Byte(At) == 0x48 && Byte(At + 1) == 0xC1 && (Byte(At + 2) & 0xF8) == 0xE0 && Byte(At + 3) == 6;
-        }
-        const bool bHeap = Lock == 0x14;
-        if (Natives::IDelegateInstance_GetHandleIndexResolved)
-        {
-            if (GetHandleIndex != Natives::IDelegateInstance_GetHandleIndex)
-            {
-                Log::Warning(L"Finder: FCoreDelegates::OnFEngineLoopInitComplete's broadcast calls ExecuteIfSafe for GetHandle slot {}, the console's delegates say {}", GetHandleIndex, Natives::IDelegateInstance_GetHandleIndex);
-            }
-        }
-        else if ((GetHandleIndex == 4 || GetHandleIndex == 5 || GetHandleIndex == 6) && (bHeap || (bInlineStride && Natives::NumDelegateInlineBytes == 32)))
-        {
-            if (bHeap)
-            {
-                Natives::NumDelegateInlineBytes = 0;
-            }
-            Natives::IDelegateInstance_GetHandleIndex = GetHandleIndex;
-            Natives::IDelegateInstance_GetHandleIndexResolved = true;
-            Log::Info(L"Finder: IDelegateInstance::GetHandle is slot {} (from FCoreDelegates::OnFEngineLoopInitComplete's broadcast; delegates use the {} allocator)", GetHandleIndex, bHeap ? L"heap" : L"inline");
-        }
-    }
+    ReadDelegateLayoutFromBroadcast(Broadcast, L"FCoreDelegates::OnFEngineLoopInitComplete");
 
     Natives::FCoreDelegates_OnFEngineLoopInitComplete = reinterpret_cast<void*>(Delegate);
     Log::Info(L"Finder: FCoreDelegates::OnFEngineLoopInitComplete is at 0x{:X} (FEngineLoop::Init's broadcast 0x{:X})", Delegate - Finder::ImageBase(), Broadcast - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveCoreDelegatesOnExit()
+{
+    // FEngineLoop::AppPreExit logs "Preparing to exit.", broadcasts FCoreDelegates::OnPreExit, closes the DDC pak and
+    // broadcasts FCoreDelegates::OnExit, the static 0x18 before it:
+    //   lea rcx, Delegate; call TMulticastDelegate<void>::Broadcast
+    // (12.21 0x5FBCB8: 0x78A9BE8; 12.50 0x68C1C8: 0x7B8DFF8; 12.61 0x684698: 0x7C231F8; 13.00 0x907528: 0x836E668; 13.20
+    // 0x90B6F8: 0x84E4A78; 13.30 0x912F78: 0x85A7AC8, each the second of two).
+    static bool bTried = false;
+    if (Natives::FCoreDelegates_OnExit || bTried)
+    {
+        return Natives::FCoreDelegates_OnExit != nullptr;
+    }
+    bTried = true;
+
+    // Broadcast first takes the invocation list's lock (inc dword ptr [rcx+14h]).
+    const auto TakesLock = [](uintptr_t Broadcast)
+    {
+        for (uintptr_t At = Broadcast; At < Broadcast + 0x10 && IsInText(At + 3); ++At)
+        {
+            if (Byte(At) == 0xFF && Byte(At + 1) == 0x41 && Byte(At + 2) == 0x14)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    uintptr_t Delegate = 0;
+    int32_t Candidates = 0;
+    for (const uintptr_t Reference : Finder::StringRefs(L"Preparing to exit."))
+    {
+        uintptr_t PreExit = 0;
+        uintptr_t Broadcast = 0;
+        for (uintptr_t At = Reference; At < Reference + 0x180 && IsInText(At + 12); ++At)
+        {
+            if (Byte(At) != 0x48 || Byte(At + 1) != 0x8D || Byte(At + 2) != 0x0D || Byte(At + 7) != 0xE8)
+            {
+                continue;
+            }
+            const uintptr_t Static = Finder::RelativeTarget(At, 3, 7);
+            const uintptr_t Target = Finder::RelativeTarget(At + 7, 1, 5);
+            if (IsInText(Static) || !IsInText(Target) || !TakesLock(Target))
+            {
+                continue;
+            }
+            if (!PreExit)
+            {
+                PreExit = Static;
+                Broadcast = Target;
+            }
+            else if (Target == Broadcast && Static == PreExit - 0x18)
+            {
+                Delegate = Static;
+                ++Candidates;
+                break;
+            }
+        }
+    }
+    if (Candidates != 1 || !Finder::IsReadable(reinterpret_cast<const void*>(Delegate), 0x18) || *reinterpret_cast<const int32_t*>(Delegate + 0x14) != 0)
+    {
+        Log::Warning(L"Finder: FCoreDelegates::OnExit not found ({} candidates)", Candidates);
+        return false;
+    }
+    Natives::FCoreDelegates_OnExit = reinterpret_cast<void*>(Delegate);
+    Log::Info(L"Finder: FCoreDelegates::OnExit is at 0x{:X} (FEngineLoop::AppPreExit's second broadcast)", Delegate - Finder::ImageBase());
     return true;
 }
 
@@ -13015,6 +14898,49 @@ int32_t Finder::SetLastEquippedWeaponOrGadgetSlot()
     void** PawnVTable = CdoVTable(L"/Script/FortniteGame.FortPlayerPawn");
     const uintptr_t Entry = VTableEntry(PawnVTable, Slot);
     return Entry && Finder::IsStubFunction(Entry) ? Slot : -1;
+}
+
+bool Finder::ResolveWeaponEquipEndLive(ptrdiff_t CurrentWeaponOffset, ptrdiff_t EquipAnimationOffset)
+{
+    // The pawn's holster function (13.20 0x281F710, 13.30 0x2893800) plays the current weapon's equip animation again:
+    // mov rcx, [pawn+CurrentWeapon]; mov rdx, rcx; call. That function (0x2B81E60, 0x2BFA600) loads EquipAnimation, and
+    // where it can't play it calls the montage's end itself: xor r8d, r8d; xor edx, edx; mov rcx, weapon; call [rax+slot].
+    const std::vector<uintptr_t> Refs = StringRefs(L"Unholster id: %s, no matching holster call found");
+    const uintptr_t Holster = Refs.size() == 1 ? FunctionStart(Refs[0]) : 0;
+    const uintptr_t HolsterEnd = Holster ? FunctionEnd(Holster) : 0;
+    uintptr_t Play = 0;
+    for (uintptr_t Load = HolsterEnd ? FindInstruction(Holster, HolsterEnd, { 0x48, 0x8B, -1, -1, -1, -1, -1, 0x48, 0x8B, 0xD1, 0xE8 }) : 0; Load && !Play;
+        Load = FindInstruction(Load + 1, HolsterEnd, { 0x48, 0x8B, -1, -1, -1, -1, -1, 0x48, 0x8B, 0xD1, 0xE8 }))
+    {
+        const uintptr_t Target = RelativeTarget(Load + 10, 1, 5);
+        Play = *reinterpret_cast<const int32_t*>(Load + 3) == CurrentWeaponOffset && IsInText(Target) ? Target : 0;
+    }
+    // The montage is loaded twice at least: for the play and for its end delegate.
+    const uintptr_t PlayEnd = Play ? FunctionEnd(Play) : 0;
+    const auto LoadsMontage = [EquipAnimationOffset](uintptr_t Load) { return Load && *reinterpret_cast<const int32_t*>(Load + 3) == EquipAnimationOffset; };
+    int32_t Loads = 0;
+    for (uintptr_t Load = PlayEnd ? FindInstruction(Play, PlayEnd, { -1, 0x8B, -1, -1, -1, -1, -1 }) : 0; Load; Load = FindInstruction(Load + 1, PlayEnd, { -1, 0x8B, -1, -1, -1, -1, -1 }))
+    {
+        Loads += LoadsMontage(Load) ? 1 : 0;
+    }
+    int32_t Slot = -1;
+    int32_t Sites = 0;
+    for (uintptr_t Call = Loads >= 2 ? FindInstruction(Play, PlayEnd, { 0x45, 0x33, 0xC0, 0x33, 0xD2, 0x48, 0x8B, -1, 0xFF, 0x90 }) : 0; Call;
+        Call = FindInstruction(Call + 1, PlayEnd, { 0x45, 0x33, 0xC0, 0x33, 0xD2, 0x48, 0x8B, -1, 0xFF, 0x90 }))
+    {
+        const int32_t Found = *reinterpret_cast<const int32_t*>(Call + 10) / 8;
+        Sites += Slot == Found ? 0 : 1;
+        Slot = Found;
+    }
+    const uintptr_t Ended = Sites == 1 ? VTableEntry(CdoVTable(L"/Script/FortniteGame.FortWeapon"), Slot) : 0;
+    if (!Ended || IsStubFunction(Ended))
+    {
+        Log::Info(L"Finder: the end of a weapon's equip montage isn't found (holster 0x{:X}, play 0x{:X})", Holster ? Holster - ImageBase() : 0, Play ? Play - ImageBase() : 0);
+        return false;
+    }
+    Natives::AFortWeapon_EquipMontageEndedIndex = Slot;
+    Log::Info(L"Finder: a weapon's equip montage ends in slot 0x{:X} (0x{:X}; played by 0x{:X})", Slot, Ended - ImageBase(), Play - ImageBase());
+    return true;
 }
 
 bool Finder::ResolveWorldItemDefinitionLive()
@@ -13142,6 +15068,65 @@ bool Finder::ResolveAbilityCommittedCallbacksLive()
     }
     Natives::UAbilitySystemComponent_AbilityCommittedCallbacks = Committed;
     Log::Info(L"Finder: UAbilitySystemComponent::AbilityCommittedCallbacks +0x{:X} (NotifyAbilityCommit 0x{:X})", Committed, Notify - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveOnExplodedDelegateLive()
+{
+    static bool bTried = false;
+    if (bTried)
+    {
+        return Natives::AFortGameplayEffectDeliveryActor_OnExplodedDelegate > 0;
+    }
+    bTried = true;
+
+    UClass* const Class = AFortGameplayEffectDeliveryActor::StaticClass();
+    UObject* const Default = Class ? Class->GetDefaultObject() : nullptr;
+    if (!Default || !AFortGameplayEffectDeliveryActor::HasExplodedFlag())
+    {
+        return false;
+    }
+    // BroadcastExplosion_Implementation, a virtual of the class's: mov eax, [rcx+Flags] (the bitfield bHasExploded is in);
+    // test al, 4 (played already); or eax, 2; the OnExploded event; OnExplodedDelegate.Broadcast(this, HitActors,
+    // HitResults), a call on 4.10 (slot 198, lea rcx, [rbx+4F0h]) and inlined on 8.51 (slot 204, 0x1891370: lea rsi,
+    // [rbp+3F0h]). BroadcastExplosion runs it on the server too. The default object has the delegate as the constructor left it.
+    const int32_t Flags = static_cast<int32_t>(AFortGameplayEffectDeliveryActor::HasExplodedOffset()) & ~3;
+    void** const VTable = *reinterpret_cast<void***>(Default);
+    const ptrdiff_t Size = Class->GetPropertiesSize();
+    TArray<ptrdiff_t> Offsets;
+    uintptr_t Found = 0;
+    for (int32_t Index = 1; Index < 0x180; ++Index)
+    {
+        const uintptr_t Entry = VTableEntry(VTable, Index);
+        if (!Entry)
+        {
+            // A slot Core has swapped; anything else ends the table.
+            if (IsCoreFunction(reinterpret_cast<uintptr_t>(VTable[Index])))
+            {
+                continue;
+            }
+            break;
+        }
+        bool bReadsFlags = false;
+        for (uintptr_t At = Entry; At < Entry + 0x30 && !bReadsFlags; ++At)
+        {
+            bReadsFlags = Byte(At) == 0x8B && (Byte(At + 1) & 0xC7) == 0x81 && *reinterpret_cast<const int32_t*>(At + 2) == Flags;
+        }
+        const ptrdiff_t Offset = bReadsFlags ? Finder::LastBroadcastDelegateOffset(Entry) : -1;
+        if (Offset > 0 && Offset + static_cast<ptrdiff_t>(sizeof(FMulticastDelegateBase)) <= Size
+            && FMulticastDelegateBase::IsDefaultConstructedAt(reinterpret_cast<const uint8_t*>(Default) + Offset) && !Offsets.Contains(Offset))
+        {
+            Offsets.Add(Offset);
+            Found = Entry;
+        }
+    }
+    if (Offsets.Num() != 1)
+    {
+        Log::Info(L"Finder: AFortGameplayEffectDeliveryActor::OnExplodedDelegate has {} candidates, not one (flags +0x{:X}): Core's bots hear no explosions", Offsets.Num(), Flags);
+        return false;
+    }
+    Natives::AFortGameplayEffectDeliveryActor_OnExplodedDelegate = Offsets[0];
+    Log::Info(L"Finder: AFortGameplayEffectDeliveryActor::OnExplodedDelegate +0x{:X} (BroadcastExplosion_Implementation 0x{:X})", Offsets[0], Found - Finder::ImageBase());
     return true;
 }
 
@@ -13274,8 +15259,21 @@ bool Finder::ResolveNavigationSystemLive()
     const uintptr_t VirtualCandidates = SpawnMissing ? FindVirtualCall(SpawnMissing + 6, SpawnMissing + 0x18) : 0;
     const int32_t ProcessCandidatesSlot = VirtualCandidates && !FindRawCall(SpawnMissing + 6, VirtualCandidates) ? VirtualSlot(VirtualCandidates) : -1;
     const uintptr_t ProcessCandidates = ProcessCandidatesSlot < 0 && SpawnMissing ? FindRawCall(SpawnMissing, BuildEnd) : 0;
-    const uintptr_t RebuildAllCall = ProcessCandidatesSlot >= 0 ? FindRawCall(VirtualCandidates + 6, BuildEnd) : ProcessCandidates ? FindRawCall(ProcessCandidates + 5, BuildEnd) : 0;
-    const uintptr_t RebuildAll = RebuildAllCall ? Finder::RelativeTarget(RebuildAllCall, 1, 5) : 0;
+    const uintptr_t BuildRawCall = ProcessCandidatesSlot >= 0 ? FindRawCall(VirtualCandidates + 6, BuildEnd) : ProcessCandidates ? FindRawCall(ProcessCandidates + 5, BuildEnd) : 0;
+    const uintptr_t BuildRawTarget = BuildRawCall ? Finder::RelativeTarget(BuildRawCall, 1, 5) : 0;
+    // Later Builds update the invokers first when only their tiles are generated (if (bGenerateNavigationOnlyAroundNavigationInvokers)
+    // UpdateInvokers(); RebuildAll();): the raw call is then UpdateInvokers, skipped by its own "jz short +8" over
+    // "mov rcx, this; call", and RebuildAll(false) comes right after, "xor edx, edx". RebuildAll is raw on 9.41 (0xFFFF8009885D4DA2
+    // UpdateInvokers, 0x...4DAC RebuildAll) and virtual from 10.40 (0xFFFF8008960BE0AF [rax+380h]; 11.31 [rax+3A8h]; 12.00,
+    // 12.61 and 13.00 [rax+3C0h], 13.00 0x4E6969A / 0x4E696A7). 6.00 (0x2BC9AEE) calls RebuildAll alone: the raw call is it.
+    const bool bUpdatesInvokersFirst = BuildRawCall && Byte(BuildRawCall - 5) == 0x74 && Byte(BuildRawCall - 4) == 0x08 && Byte(BuildRawCall - 3) == 0x48 && Byte(BuildRawCall - 2) == 0x8B;
+    const uintptr_t AfterInvokers = bUpdatesInvokersFirst ? BuildRawCall + 5 : 0;
+    const uintptr_t RawRebuildCall = AfterInvokers && AfterInvokers + 10 <= BuildEnd && Byte(AfterInvokers) == 0x33 && Byte(AfterInvokers + 1) == 0xD2 && Byte(AfterInvokers + 2) == 0x48 && Byte(AfterInvokers + 3) == 0x8B
+        && Byte(AfterInvokers + 5) == 0xE8 && IsInText(Finder::RelativeTarget(AfterInvokers + 5, 1, 5)) ? AfterInvokers + 5 : 0;
+    const uintptr_t InvokersVirtualRebuildCall = AfterInvokers && AfterInvokers + 14 <= BuildEnd && Byte(AfterInvokers) == 0x48 && Byte(AfterInvokers + 1) == 0x8B && Byte(AfterInvokers + 3) == 0x33 && Byte(AfterInvokers + 4) == 0xD2
+        && Byte(AfterInvokers + 5) == 0x48 && Byte(AfterInvokers + 6) == 0x8B && Byte(AfterInvokers + 8) == 0xFF && Byte(AfterInvokers + 9) == 0x90 ? AfterInvokers + 8 : 0;
+    const uintptr_t UpdateInvokers = bUpdatesInvokersFirst ? BuildRawTarget : 0;
+    const uintptr_t RebuildAll = !bUpdatesInvokersFirst ? BuildRawTarget : RawRebuildCall ? Finder::RelativeTarget(RawRebuildCall, 1, 5) : 0;
 
     const int32_t SpawnMissingSlot = VirtualSlot(SpawnMissing);
     const uintptr_t ProcessCandidatesTarget = ProcessCandidates ? Finder::RelativeTarget(ProcessCandidates, 1, 5) : 0;
@@ -13295,7 +15293,7 @@ bool Finder::ResolveNavigationSystemLive()
         }
         const uintptr_t Next = FindRawCall(Candidates + 6, Candidates + 18);
         const uintptr_t Target = Next ? Finder::RelativeTarget(Next, 1, 5) : 0;
-        if (Target && Target != RebuildAll && Target != PopulateNavOctree)
+        if (Target && Target != BuildRawTarget && Target != RebuildAll && Target != PopulateNavOctree)
         {
             PopulateNavOctree = Target;
             ++PopulateCandidates;
@@ -13309,7 +15307,7 @@ bool Finder::ResolveNavigationSystemLive()
         }
         const uintptr_t Next = FindRawCall(Call + 5, Call + 17);
         const uintptr_t Target = Next ? Finder::RelativeTarget(Next, 1, 5) : 0;
-        if (Target && Target != RebuildAll && Target != PopulateNavOctree)
+        if (Target && Target != BuildRawTarget && Target != RebuildAll && Target != PopulateNavOctree)
         {
             PopulateNavOctree = Target;
             ++PopulateCandidates;
@@ -13376,13 +15374,12 @@ bool Finder::ResolveNavigationSystemLive()
         }
     }
 
-    if (LockFlagsOffset <= 0 || !IsInText(RebuildAll) || OctreeLockOffset <= 0)
+    if (LockFlagsOffset <= 0 || !IsInText(BuildRawTarget) || OctreeLockOffset <= 0)
     {
-        Log::Error(L"Finder: UNavigationSystem not resolved (cheat slot {}, build slot {}, lock flags {}, rebuild all {}, populate candidates {}, octree lock {})", CheatSlot, BuildSlot, LockFlagsOffset, RebuildAll != 0, PopulateCandidates, OctreeLockOffset);
+        Log::Error(L"Finder: UNavigationSystem not resolved (cheat slot {}, build slot {}, lock flags {}, rebuild all {}, populate candidates {}, octree lock {})", CheatSlot, BuildSlot, LockFlagsOffset, BuildRawTarget != 0, PopulateCandidates, OctreeLockOffset);
         return false;
     }
     Natives::UNavigationSystem_NavBuildingLockFlags = LockFlagsOffset;
-    Natives::UNavigationSystem_RebuildAll = reinterpret_cast<decltype(Natives::UNavigationSystem_RebuildAll)>(RebuildAll);
     Natives::UNavigationSystem_ConditionalPopulateNavOctree = reinterpret_cast<decltype(Natives::UNavigationSystem_ConditionalPopulateNavOctree)>(PopulateNavOctree);
     Natives::UNavigationSystem_bNavOctreeLock = OctreeLockOffset;
     // Build spawns the agents' missing navigation data and registers the queue before it rebuilds: the virtual call after
@@ -13391,8 +15388,62 @@ bool Finder::ResolveNavigationSystemLive()
     Natives::UNavigationSystem_ProcessRegistrationCandidatesIndex = ProcessCandidatesSlot;
     Natives::UNavigationSystem_ProcessRegistrationCandidates = ProcessCandidatesSlot < 0 && IsInText(ProcessCandidatesTarget)
         ? reinterpret_cast<decltype(Natives::UNavigationSystem_ProcessRegistrationCandidates)>(ProcessCandidatesTarget) : nullptr;
-    Log::Info(L"Finder: UNavigationSystem::Build is slot 0x{:X}, NavBuildingLockFlags +0x{:X}, RebuildAll +0x{:X}, ConditionalPopulateNavOctree +0x{:X}, bNavOctreeLock +0x{:X}, SpawnMissingNavigationData slot 0x{:X}, ProcessRegistrationCandidates {}",
-        BuildSlot, LockFlagsOffset, RebuildAll - Finder::ImageBase(), PopulateNavOctree - Finder::ImageBase(), OctreeLockOffset, SpawnMissingSlot,
+
+    // Where the raw call is UpdateInvokers, RebuildAll is the virtual call right after it (Natives.h has 13.00's): the
+    // shape above, else (9169b357's first check, kept) the virtual call after the raw one that logs RebuildAll's name.
+    const uintptr_t VirtualRebuildCall = InvokersVirtualRebuildCall ? InvokersVirtualRebuildCall
+        : ProcessCandidatesSlot >= 0 && BuildRawCall && !RawRebuildCall ? FindVirtualCall(BuildRawCall + 5, std::min(BuildRawCall + 0x18, BuildEnd)) : 0;
+    const uintptr_t VirtualRebuild = VTableEntry(NavigationSystemVTable, VirtualSlot(VirtualRebuildCall));
+    const uintptr_t VirtualRebuildEnd = VirtualRebuild && Finder::FunctionStart(VirtualRebuild) == VirtualRebuild ? Finder::FunctionEnd(VirtualRebuild) : 0;
+    bool bLogsRebuildAll = false;
+    for (const uintptr_t Ref : VirtualRebuildEnd ? Finder::StringRefs(L"UNavigationSystemV1::RebuildAll") : std::vector<uintptr_t>())
+    {
+        bLogsRebuildAll = bLogsRebuildAll || (Ref >= VirtualRebuild && Ref < VirtualRebuildEnd);
+    }
+    // 12.00 and 11.31 keep no log in it (12.00's RebuildAll, 0xFFFF80089304DD00, slot 0x78, has only "   Building NavData:  %s.";
+    // 11.31's, 0xFFFF800893E8E670, slot 0x75, not even that): the shape alone tells it there.
+    if (VirtualRebuildEnd && (InvokersVirtualRebuildCall || bLogsRebuildAll))
+    {
+        Natives::UNavigationSystemV1_RebuildAllIndex = VirtualSlot(VirtualRebuildCall);
+    }
+    // Where it is virtual, Natives::UNavigationSystem_RebuildAll stays null: UNavigationSystem::RebuildAll calls the slot.
+    if (Natives::UNavigationSystemV1_RebuildAllIndex < 0 && IsInText(RebuildAll))
+    {
+        Natives::UNavigationSystem_RebuildAll = reinterpret_cast<decltype(Natives::UNavigationSystem_RebuildAll)>(RebuildAll);
+    }
+    if (bLogsRebuildAll)
+    {
+        const auto LastVirtualSlot = [](uintptr_t Begin, uintptr_t End)
+        {
+            int32_t Slot = -1;
+            for (uintptr_t Site = FindVirtualCall(Begin, End); Site; Site = FindVirtualCall(Site + 1, End))
+            {
+                Slot = VirtualSlot(Site) >= 0 ? VirtualSlot(Site) : Slot;
+            }
+            return Slot;
+        };
+        Natives::ANavigationData_RebuildAllIndex = LastVirtualSlot(VirtualRebuild, VirtualRebuildEnd);
+        Natives::ARecastNavMesh_UpdateActiveTilesIndex = LastVirtualSlot(BuildRawTarget, Finder::FunctionEnd(BuildRawTarget));
+        // CancelBuild by its body, the generator's third virtual after its destructor.
+        const int32_t CancelBuildSlot = Natives::ANavigationData_RebuildAllIndex >= 0 ? Natives::ANavigationData_RebuildAllIndex + 2 : -1;
+        const uintptr_t CancelBuild = VTableEntry(CdoVTable(L"/Script/NavigationSystem.RecastNavMesh"), CancelBuildSlot);
+        if (CancelBuild && FindInstruction(CancelBuild, CancelBuild + 20, { 0x48, 0x8B, 0x89, -1, -1, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x74, -1, 0x48, 0x8B, 0x01, 0x48, 0xFF, 0x60, 0x18, 0xC3 }) == CancelBuild)
+        {
+            Natives::ANavigationData_CancelBuildIndex = CancelBuildSlot;
+        }
+        const uintptr_t UpdateActiveTiles = VTableEntry(CdoVTable(L"/Script/NavigationSystem.RecastNavMesh"), Natives::ARecastNavMesh_UpdateActiveTilesIndex);
+        Natives::ARecastNavMesh_RemoveTilesIndex = UpdateActiveTiles ? LastVirtualSlot(UpdateActiveTiles, Finder::FunctionEnd(UpdateActiveTiles)) : -1;
+        Log::Info(L"Finder: ANavigationData::RebuildAll slot 0x{:X}, CancelBuild slot 0x{:X}, ARecastNavMesh::UpdateActiveTiles slot 0x{:X}, RemoveTiles slot 0x{:X}",
+            Natives::ANavigationData_RebuildAllIndex, Natives::ANavigationData_CancelBuildIndex, Natives::ARecastNavMesh_UpdateActiveTilesIndex, Natives::ARecastNavMesh_RemoveTilesIndex);
+    }
+    if (UpdateInvokers && !Natives::UNavigationSystem_RebuildAll && Natives::UNavigationSystemV1_RebuildAllIndex < 0)
+    {
+        Log::Error(L"Finder: UNavigationSystem::Build updates the invokers first (UpdateInvokers +0x{:X}) and RebuildAll wasn't found after it: navigation build lock releases won't rebuild", UpdateInvokers - Finder::ImageBase());
+    }
+    Log::Info(L"Finder: UNavigationSystem::Build is slot 0x{:X}, NavBuildingLockFlags +0x{:X}, RebuildAll {}{}, ConditionalPopulateNavOctree +0x{:X}, bNavOctreeLock +0x{:X}, SpawnMissingNavigationData slot 0x{:X}, ProcessRegistrationCandidates {}",
+        BuildSlot, LockFlagsOffset,
+        Natives::UNavigationSystemV1_RebuildAllIndex >= 0 ? std::format(L"slot 0x{:X}", Natives::UNavigationSystemV1_RebuildAllIndex) : Natives::UNavigationSystem_RebuildAll ? std::format(L"+0x{:X}", RebuildAll - Finder::ImageBase()) : std::wstring(L"not found"),
+        UpdateInvokers ? std::format(L" (UpdateInvokers +0x{:X} before it)", UpdateInvokers - Finder::ImageBase()) : std::wstring(), PopulateNavOctree - Finder::ImageBase(), OctreeLockOffset, SpawnMissingSlot,
         ProcessCandidatesSlot >= 0 ? std::format(L"slot 0x{:X}", ProcessCandidatesSlot) : Natives::UNavigationSystem_ProcessRegistrationCandidates ? std::format(L"+0x{:X}", ProcessCandidatesTarget - Finder::ImageBase()) : std::wstring(L"not found"));
     return true;
 }
@@ -13504,6 +15555,22 @@ bool Finder::ResolveAddNavigationSystemToWorldLive(ptrdiff_t WorldNavigationSyst
     return true;
 }
 
+// FRecastNavMeshGenerator::AddGeneratedTileLayer (13.00 0x4E94510), with the "tile limit reached!!" log of the older
+// AddGeneratedTiles: `call dtNavMesh::addTile; mov ecx, eax; mov <r>, eax; and ecx, 80000004h; cmp ecx, 80000004h` (13.00
+// 0x4E94832, 13.20 0x4F642A2, 13.30 0x4FDA812: 0x4E2A070, 0x4EF9070, 0x4F6F440).
+static uintptr_t FindAddGeneratedTileLayerCall(uintptr_t Reference, int32_t& Matches)
+{
+    uintptr_t Call = 0;
+    Matches = 0;
+    for (uintptr_t Site = Reference ? FindInstruction(Reference - 0x600, Reference, { 0xE8, -1, -1, -1, -1, 0x8B, -1, 0x8B, -1, 0x81, -1, 0x04, 0x00, 0x00, 0x80, 0x81, -1, 0x04, 0x00, 0x00, 0x80 }) : 0; Site;
+         Site = FindInstruction(Site + 1, Reference, { 0xE8, -1, -1, -1, -1, 0x8B, -1, 0x8B, -1, 0x81, -1, 0x04, 0x00, 0x00, 0x80, 0x81, -1, 0x04, 0x00, 0x00, 0x80 }))
+    {
+        Call = Site;
+        ++Matches;
+    }
+    return Call;
+}
+
 bool Finder::ResolveRecastNavMeshLive()
 {
     if (Natives::dtNavMesh_addTile)
@@ -13578,6 +15645,12 @@ bool Finder::ResolveRecastNavMeshLive()
     const uintptr_t Added = AddTileCall && Impl ? FindInstruction(AddTileCall, End, { 0x41, 0xFF, Generator, -1, -1, -1, -1 }) : 0;
     if (!Impl || !Active || !IsInText(AddTile) || !Added)
     {
+        int32_t LayerCalls = 0;
+        if (FindAddGeneratedTileLayerCall(Reference, LayerCalls) && LayerCalls == 1)
+        {
+            Log::Info(L"Finder: this build has AddGeneratedTileLayer, not AddGeneratedTiles: dtNavMesh::addTile is found when an island's tiles are asked for");
+            return false;
+        }
         Log::Error(L"Finder: dtNavMesh::addTile not resolved (AddGeneratedTiles {}, impl {}, active tiles {}, add tile {}, tile count {})", Function != 0, Impl != 0, Active != 0, IsInText(AddTile), Added != 0);
         return false;
     }
@@ -13589,6 +15662,112 @@ bool Finder::ResolveRecastNavMeshLive()
     Natives::dtNavMesh_addTile = reinterpret_cast<decltype(Natives::dtNavMesh_addTile)>(AddTile);
     Log::Info(L"Finder: dtNavMesh::addTile at 0x{:X}; RecastNavMeshImpl +0x{:X}, DetourNavMesh +0x{:X}, generator DestNavMesh +0x{:X}, ActiveTiles +0x{:X}, NumActiveTiles +0x{:X}", AddTile - Finder::ImageBase(),
         Natives::ARecastNavMesh_RecastNavMeshImpl, Natives::FPImplRecastNavMesh_DetourNavMesh, Natives::FRecastNavMeshGenerator_DestNavMesh, Natives::FRecastNavMeshGenerator_ActiveTiles, Natives::FRecastNavMeshGenerator_NumActiveTiles);
+    return true;
+}
+
+bool Finder::ResolveRecastNavMeshTilesLive()
+{
+    static bool bTried = false;
+    static bool bResolved = false;
+    if (bTried)
+    {
+        return bResolved;
+    }
+    bTried = true;
+    if (Finder::ResolveRecastNavMeshLive())
+    {
+        return bResolved = true;
+    }
+    // 13.00 (CL-13649278 0x4EB94A0) begins `mov rcx, [rcx+4C8h] (RecastNavMeshImpl); test rcx, rcx; jz; mov rcx, [rcx+8]
+    // (DetourNavMesh); test rcx, rcx; jz`, then `mov rbx, [rsi+2E0h] (the generator); test rbx, rbx; jz` and, further on,
+    // `mov rax, [rsi+2E0h]; ...; lea r14, [rax+110h] (ActiveTiles)`.
+    const uintptr_t Update = VTableEntry(CdoVTable(L"/Script/NavigationSystem.RecastNavMesh"), Natives::ARecastNavMesh_UpdateActiveTilesIndex);
+    const uintptr_t Mesh = Update ? FindInstruction(Update, Update + 0x50, { 0x48, 0x8B, 0x89, -1, -1, 0x00, 0x00, 0x48, 0x85, 0xC9, 0x0F, 0x84, -1, -1, -1, -1, 0x48, 0x8B, 0x49, -1, 0x48, 0x85, 0xC9 }) : 0;
+    const uintptr_t Generator = Mesh ? FindInstruction(Mesh + 23, Mesh + 0x60, { 0x48, 0x8B, 0x9E, -1, -1, 0x00, 0x00, 0x48, 0x85, 0xDB }) : 0;
+    const uintptr_t Active = Generator ? FindInstruction(Generator + 10, Generator + 0x120, { 0x4C, 0x8D, 0xB0, -1, -1, 0x00, 0x00 }) : 0;
+    // dtNavMesh::getTilesAt (13.00 0x4E36280) hashes x with 8DA6B343h and walks the chain: `mov rcx, [rcx+next]; test rcx, rcx; jnz`.
+    int32_t Next = -1;
+    for (uintptr_t Site = Active ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), { 0x43, 0xB3, 0xA6, 0x8D }) : 0; Site && Next < 0; Site = FindInstruction(Site + 1, Finder::TextEnd(), { 0x43, 0xB3, 0xA6, 0x8D }))
+    {
+        const uintptr_t Walk = FindInstruction(Site, Site + 0x80, { 0x48, 0x8B, 0x49, -1, 0x48, 0x85, 0xC9, 0x75 });
+        Next = Walk && (Byte(Walk + 3) == 96 || Byte(Walk + 3) == 104) ? Byte(Walk + 3) : -1;
+    }
+    if (Next < 0)
+    {
+        Log::Error(L"Finder: ARecastNavMesh's tiles not resolved (UpdateActiveTiles {}, Detour mesh {}, generator {}, active tiles {}): Core can't count them", Update != 0, Mesh != 0, Generator != 0, Active != 0);
+        return false;
+    }
+    Natives::ARecastNavMesh_RecastNavMeshImpl = *reinterpret_cast<const int32_t*>(Mesh + 3);
+    Natives::FPImplRecastNavMesh_DetourNavMesh = Byte(Mesh + 19);
+    Natives::ANavigationData_NavDataGenerator = *reinterpret_cast<const int32_t*>(Generator + 3);
+    Natives::FRecastNavMeshGenerator_ActiveTiles = *reinterpret_cast<const int32_t*>(Active + 3);
+    Natives::dtMeshTile_next = Next;
+    Log::Info(L"Finder: ARecastNavMesh's RecastNavMeshImpl +0x{:X}, DetourNavMesh +0x{:X}, generator +0x{:X}, its ActiveTiles +0x{:X}, dtMeshTile::next +{}", Natives::ARecastNavMesh_RecastNavMeshImpl,
+        Natives::FPImplRecastNavMesh_DetourNavMesh, Natives::ANavigationData_NavDataGenerator, Natives::FRecastNavMeshGenerator_ActiveTiles, Natives::dtMeshTile_next);
+    return bResolved = true;
+}
+
+bool Finder::ResolvePendingTileSizeLive()
+{
+    static bool bTried = false;
+    if (bTried || Natives::FRecastNavMeshGenerator_ActiveTiles < 0x20)
+    {
+        return Natives::FRecastNavMeshGenerator_PendingTileSize > 0;
+    }
+    bTried = true;
+    // ProcessTileTasksAsync (14.10 0x5275AD0, the same code on 12.61 to 14.20) takes the waiting tiles from the last one on:
+    // `mov eax, [r15+0F8h] (PendingDirtyTiles.Num()); mov edi, r12d; ...; lea esi, [rax-1]; ...; test esi, esi; js;
+    // movsxd rbx, esi; shl rbx, 5`. A size that is no power of two has no shift there and stays unread.
+    const uint32_t Num = static_cast<uint32_t>(Natives::FRecastNavMeshGenerator_ActiveTiles - 0x20 + 8);
+    // 14.30 (CL-14456520 0x534A1C0) has the generator in r14 and the zero in r13d.
+    uintptr_t Site = FindInstruction(Finder::TextBegin(), Finder::TextEnd(), { 0x41, 0x8B, 0x87, static_cast<int32_t>(Num & 0xFF), static_cast<int32_t>((Num >> 8) & 0xFF), 0x00, 0x00, 0x41, 0x8B, 0xFC,
+        0x44, 0x89, 0x64, 0x24, -1, 0x89, 0x44, 0x24, -1, 0x8D, 0x70, 0xFF, 0x89, 0x74, 0x24, -1, 0x85, 0xF6, 0x0F, 0x88, -1, -1, -1, -1, 0x48, 0x63, 0xDE, 0x48, 0xC1, 0xE3, -1 });
+    if (!Site)
+    {
+        Site = FindInstruction(Finder::TextBegin(), Finder::TextEnd(), { 0x41, 0x8B, 0x86, static_cast<int32_t>(Num & 0xFF), static_cast<int32_t>((Num >> 8) & 0xFF), 0x00, 0x00, 0x41, 0x8B, 0xFD,
+            0x44, 0x89, 0x6C, 0x24, -1, 0x89, 0x44, 0x24, -1, 0x8D, 0x70, 0xFF, 0x89, 0x74, 0x24, -1, 0x85, 0xF6, 0x0F, 0x88, -1, -1, -1, -1, 0x48, 0x63, 0xDE, 0x48, 0xC1, 0xE3, -1 });
+    }
+    if (!Site || Byte(Site + 40) > 12)
+    {
+        Log::Info(L"Finder: the size of the navmesh generator's waiting tiles not read");
+        return false;
+    }
+    Natives::FRecastNavMeshGenerator_PendingTileSize = 1 << Byte(Site + 40);
+    Log::Info(L"Finder: the navmesh generator's waiting tiles are {} bytes each", Natives::FRecastNavMeshGenerator_PendingTileSize);
+    return true;
+}
+
+bool Finder::ResolveDetourAddTileLive()
+{
+    static bool bTried = false;
+    if (bTried || Natives::dtNavMesh_addTile)
+    {
+        return Natives::dtNavMesh_addTile != nullptr;
+    }
+    bTried = true;
+    if (!Finder::ResolveRecastNavMeshTilesLive() || Natives::ANavigationData_NavDataGenerator < 0)
+    {
+        return false;
+    }
+    const uintptr_t Reference = First(Finder::StringRefs(L"%s> Tile (%d,%d:%d), tile limit reached!! (%d)"));
+    int32_t Matches = 0;
+    const uintptr_t Call = FindAddGeneratedTileLayerCall(Reference, Matches);
+    const uintptr_t AddTile = Matches == 1 ? Finder::RelativeTarget(Call, 1, 5) : 0;
+    // Then `inc dword ptr [r13+0ACh]` (NumActiveTiles).
+    uintptr_t Added = 0;
+    for (uintptr_t Site = AddTile ? FindInstruction(Call, Reference + 0x200, { 0x41, 0xFF, -1, -1, -1, 0x00, 0x00 }) : 0; Site && !Added; Site = FindInstruction(Site + 1, Reference + 0x200, { 0x41, 0xFF, -1, -1, -1, 0x00, 0x00 }))
+    {
+        // inc [r8-r15 + disp32], r12's SIB form apart; the count comes before the generator's arrays.
+        Added = (Byte(Site + 2) & 0xF8) == 0x80 && (Byte(Site + 2) & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(Site + 3) < Natives::FRecastNavMeshGenerator_ActiveTiles - 0x20 ? Site : 0;
+    }
+    if (!IsInText(AddTile) || !Added)
+    {
+        Log::Error(L"Finder: dtNavMesh::addTile not resolved (log {}, {} calls, tile count {}): the island's navmesh isn't saved", Reference != 0, Matches, Added != 0);
+        return false;
+    }
+    Natives::FRecastNavMeshGenerator_NumActiveTiles = *reinterpret_cast<const int32_t*>(Added + 3);
+    Natives::dtNavMesh_addTile = reinterpret_cast<decltype(Natives::dtNavMesh_addTile)>(AddTile);
+    Log::Info(L"Finder: dtNavMesh::addTile at 0x{:X}, the generator's NumActiveTiles +0x{:X}", AddTile - Finder::ImageBase(), Natives::FRecastNavMeshGenerator_NumActiveTiles);
     return true;
 }
 
@@ -13636,6 +15815,81 @@ bool Finder::ResolveBadgeScoresLive()
     }
     Natives::AFortGameMode_SetBadgeScores = reinterpret_cast<decltype(Natives::AFortGameMode_SetBadgeScores)>(Function);
     Log::Info(L"Finder: AFortGameMode::SetBadgeScores found");
+    return true;
+}
+
+bool Finder::ResolveContestedBuildingLive(ptrdiff_t DestroyedTimeOffset, FContestedBuildingSites& OutSites)
+{
+    // AFortGameMode::ProcessContestedBuildingRequests (21.40 0x149E329C0; 10.40 0x1596980, 12.61 0x1E649D0, 13.00 0x22F4740,
+    // 13.20 0x237B3A0), which AFortGameMode::Tick calls: intact but for its three calls of AFortPlayerController::
+    // ServerCreateBuildingActorInternal, compiled to the shared return-zero function (13.00 0x22F4A28, 0x22F4BD8, 0x22F4CF7).
+    // Each passes true as the last argument (mov byte ptr [rsp+40h], 1) and tests what it gets (test rax, rax).
+    const std::vector<uintptr_t> Refs = Finder::StringRefs(L"%s won the contested wall bc previous owner");
+    const uintptr_t Function = Refs.size() == 1 ? Finder::FunctionStart(Refs[0]) : 0;
+    if (!Function || DestroyedTimeOffset <= 0)
+    {
+        return false;
+    }
+    int32_t NumCalls = 0;
+    for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Function))
+    {
+        if (IsStubFunction(Target) && FindInstruction(Site - 0x70, Site, { 0xC6, 0x44, 0x24, 0x40, 0x01 }) && Byte(Site + 5) == 0x48 && Byte(Site + 6) == 0x85 && Byte(Site + 7) == 0xC0)
+        {
+            if (NumCalls < 3)
+            {
+                OutSites.CreateCalls[NumCalls] = reinterpret_cast<uint8_t*>(Site);
+            }
+            ++NumCalls;
+        }
+    }
+
+    // ContestedBuildingRequests, the first member it takes the address of (lea rbx, [this+608h] on 13.00), at +0x30 on all.
+    int32_t RequestsOffset = -1;
+    for (uintptr_t Address = Function; Address < Function + 0x40 && RequestsOffset < 0; ++Address)
+    {
+        const uint8_t ModRM = Byte(Address + 2);
+        if ((Byte(Address) & 0xF8) == 0x48 && Byte(Address + 1) == 0x8D && (ModRM & 0xC0) == 0x80 && (ModRM & 0x07) != 0x04)
+        {
+            RequestsOffset = *reinterpret_cast<const int32_t*>(Address + 3);
+        }
+    }
+
+    // The Athena controller's grid check refuses a piece where one was destroyed less than the playlist's
+    // DestructedBuildingInGridTimeout ago (13.00 0x1DB5100): the grid lookup (0x207E3C0) is its last call before it
+    // subtracts DestroyedTime (subss xmm0, [rax+DestroyedTime]).
+    const uintptr_t CanPlace = VTableEntry(CdoVTable(L"/Script/FortniteGame.FortPlayerControllerAthena"), Natives::AFortPlayerController_CanPlaceBuildableClassInStructuralGridIndex);
+    const uintptr_t CanPlaceEnd = CanPlace ? Finder::FunctionEnd(CanPlace) : 0;
+    uintptr_t DestroyedTimeRead = 0;
+    for (uintptr_t Address = CanPlace; CanPlace && !DestroyedTimeRead && Address + 8 <= CanPlaceEnd; ++Address)
+    {
+        if (Byte(Address) == 0xF3 && Byte(Address + 1) == 0x0F && Byte(Address + 2) == 0x5C && (Byte(Address + 3) & 0xC7) == 0x80
+            && *reinterpret_cast<const int32_t*>(Address + 4) == static_cast<int32_t>(DestroyedTimeOffset))
+        {
+            DestroyedTimeRead = Address;
+        }
+    }
+    uintptr_t Lookup = 0;
+    if (DestroyedTimeRead)
+    {
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(CanPlace))
+        {
+            if (Site < DestroyedTimeRead && DestroyedTimeRead - Site < 0x80)
+            {
+                Lookup = Target;
+            }
+        }
+    }
+    if (NumCalls != 3 || RequestsOffset <= 0 || !Lookup || IsStubFunction(Lookup))
+    {
+        Log::Error(L"Finder: AFortGameMode::ProcessContestedBuildingRequests (0x{:X}) has {} stripped create calls, its requests at 0x{:X}, grid lookup 0x{:X}: a contested wall goes to the first request",
+            Function - Finder::ImageBase(), NumCalls, RequestsOffset, Lookup ? Lookup - Finder::ImageBase() : 0);
+        return false;
+    }
+    OutSites.RequestsOffset = RequestsOffset;
+    OutSites.GetBuildingInGrid = reinterpret_cast<decltype(OutSites.GetBuildingInGrid)>(Lookup);
+    Log::Info(L"Finder: AFortGameMode::ProcessContestedBuildingRequests (0x{:X}) creates the winner's piece with stripped calls at 0x{:X}, 0x{:X} and 0x{:X}; its requests are at 0x{:X}, the grid lookup is 0x{:X}",
+        Function - Finder::ImageBase(), reinterpret_cast<uintptr_t>(OutSites.CreateCalls[0]) - Finder::ImageBase(), reinterpret_cast<uintptr_t>(OutSites.CreateCalls[1]) - Finder::ImageBase(),
+        reinterpret_cast<uintptr_t>(OutSites.CreateCalls[2]) - Finder::ImageBase(), RequestsOffset, Lookup - Finder::ImageBase());
     return true;
 }
 
@@ -13790,6 +16044,7 @@ bool Finder::ResolveMatchEndScoresLive(FEarnScoreCallSites& OutSites, int32_t To
     uintptr_t Scores = 0;
     uintptr_t ScoresEnd = 0;
     int32_t GrantIndex = -1;
+    bool bTakesSettings = false;
     const int32_t Index = FirstVTableIndexWhere(GameModeVTable, [&](uintptr_t Entry)
     {
         const uintptr_t EntryEnd = Finder::FunctionStart(Entry) == Entry ? Finder::FunctionEnd(Entry) : 0;
@@ -13817,6 +16072,9 @@ bool Finder::ResolveMatchEndScoresLive(FEarnScoreCallSites& OutSites, int32_t To
                 Scores = Target;
                 ScoresEnd = TargetEnd;
                 GrantIndex = Grant;
+                // 13.20 (CL-13777676): lea r8, [rsp+30h] (0x23733A9), the settings it has just filled in on its stack. Before
+                // it the multipliers are floats and nothing is put in r8.
+                bTakesSettings = FindInstruction(Entry, Call, { 0x4C, 0x8D, 0x44, 0x24, -1 }) != 0;
                 return true;
             }
         }
@@ -13841,9 +16099,11 @@ bool Finder::ResolveMatchEndScoresLive(FEarnScoreCallSites& OutSites, int32_t To
     OutSites.GateCall = reinterpret_cast<uint8_t*>(GateCall);
     OutSites.ScoreCall = reinterpret_cast<uint8_t*>(ScoreCall);
     Natives::AFortGameMode_GetPlayersAndScores = reinterpret_cast<decltype(Natives::AFortGameMode_GetPlayersAndScores)>(Scores);
+    Natives::AFortGameMode_bGetPlayersAndScoresTakesSettings = bTakesSettings;
     Natives::AFortGameMode_GrantScoreRewardIndex = GrantIndex;
     Natives::AFortPlayerState_GetStatIndex = GetStatIndex;
-    Log::Info(L"Finder: AFortGameMode::SendEarnScore is slot 0x{:X}: scores 0x{:X}, grant slot 0x{:X}, AFortPlayerState::GetStat slot 0x{:X}", Index, Scores - Finder::ImageBase(), GrantIndex, GetStatIndex);
+    Log::Info(L"Finder: AFortGameMode::SendEarnScore is slot 0x{:X}: scores 0x{:X}{}, grant slot 0x{:X}, AFortPlayerState::GetStat slot 0x{:X}", Index, Scores - Finder::ImageBase(),
+        bTakesSettings ? L" (takes its settings in a struct)" : L"", GrantIndex, GetStatIndex);
     return true;
 }
 
@@ -14731,6 +16991,39 @@ bool Finder::ResolveNeverPersistItemDefinitionLive()
             AddedIndex = Index;
         }
     }
+    // 15.00 (CL-14835335 slots 0x83 0x281BE00 and 0x84 0x281BEC0) broadcasts a second delegate, which also takes the owner
+    // and the definition, after the first: both broadcast through the same two calls, and Removed keeps the negated count
+    // in a register (neg esi).
+    const auto BroadcastTargets = [](uintptr_t Entry, uintptr_t& OutFirst, uintptr_t& OutLast)
+    {
+        const uintptr_t EntryEnd = Entry && IsInText(Entry) && Finder::FunctionStart(Entry) == Entry ? Finder::FunctionEnd(Entry) : 0;
+        const auto Calls = EntryEnd > Entry && EntryEnd - Entry < 0x100 ? Finder::DecodedDirectCalls(Entry) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+        OutFirst = Calls.size() >= 2 ? Calls.front().second : 0;
+        OutLast = Calls.size() >= 2 ? Calls.back().second : 0;
+        return OutFirst != 0 && OutFirst == OutLast;
+    };
+    const auto NegatesRegister = [](uintptr_t Entry)
+    {
+        for (uintptr_t At = Entry; At + 2 <= Finder::FunctionEnd(Entry); ++At)
+        {
+            if (Byte(At) == 0xF7 && (Byte(At + 1) & 0xF8) == 0xD8)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int32_t Index = 1; WorldItemDefinitionVTable && Index < 0x100 && AddedIndex < 0; ++Index)
+    {
+        const uintptr_t Added = VTableEntry(WorldItemDefinitionVTable, Index);
+        const uintptr_t Removed = VTableEntry(WorldItemDefinitionVTable, Index + 1);
+        uintptr_t AddedFirst = 0, AddedLast = 0, RemovedFirst = 0, RemovedLast = 0;
+        if (BroadcastTargets(Added, AddedFirst, AddedLast) && BroadcastTargets(Removed, RemovedFirst, RemovedLast) && AddedFirst == RemovedFirst
+            && !NegatesRegister(Added) && NegatesRegister(Removed))
+        {
+            AddedIndex = Index;
+        }
+    }
     if (AddedIndex < 0)
     {
         Log::Error(L"Finder: UFortNeverPersistItemDefinition item count slots not found");
@@ -14803,7 +17096,12 @@ bool Finder::ResolveDisassemblyLive(UFunction* ServerDisassembleInventoryItem, U
         Natives::AFortPlayerController_DisassembleInventoryItem = reinterpret_cast<decltype(Natives::AFortPlayerController_DisassembleInventoryItem)>(Disassemble);
     }
     Natives::UFortWorldItemDefinition_GetDisassemblyResults = reinterpret_cast<decltype(Natives::UFortWorldItemDefinition_GetDisassemblyResults)>(Results);
-    Log::Info(L"Finder: AFortPlayerController::DisassembleInventoryItem{} +0x{:X}, UFortWorldItemDefinition::GetDisassemblyResults +0x{:X}", bBatch ? L"s" : L"", Disassemble - Finder::ImageBase(), Results - Finder::ImageBase());
+    // It keeps the durability before its first call: movaps xmm7, xmm3 up to 9.41 (4.1 0xD79929, 9.41 0x16DC7AA),
+    // movaps xmm7, xmm2 from 10.40 (0x172CD1A).
+    const uintptr_t ResultsFirstCall = FindRawCall(Results, Finder::FunctionEnd(Results));
+    Natives::bGetDisassemblyResultsTakesDurabilityThird = FindInstruction(Results, ResultsFirstCall, { 0x0F, 0x28, 0xFA }) && !FindInstruction(Results, ResultsFirstCall, { 0x0F, 0x28, 0xFB });
+    Log::Info(L"Finder: AFortPlayerController::DisassembleInventoryItem{} +0x{:X}, UFortWorldItemDefinition::GetDisassemblyResults +0x{:X}{}", bBatch ? L"s" : L"", Disassemble - Finder::ImageBase(), Results - Finder::ImageBase(),
+        Natives::bGetDisassemblyResultsTakesDurabilityThird ? L" (the durability third)" : L"");
     return true;
 }
 
@@ -14985,6 +17283,31 @@ bool Finder::ResolvePlaylistDataTablesLive()
 
     Natives::AFortGameModeAthena_ApplyPlaylistDataTables = reinterpret_cast<decltype(Natives::AFortGameModeAthena_ApplyPlaylistDataTables)>(Apply);
     Log::Info(L"Finder: AFortGameModeAthena::ApplyPlaylistDataTables at 0x{:X}", Apply - Finder::ImageBase());
+
+    // UCurveTable::CreateTableFromOtherTable (14.00 0x4A28B20): the last call before the log of the playlist's GameData that
+    // goes to a function with "No input table provided" (UDataTable's has the same text; the ranged weapons' call of it comes
+    // before).
+    TArray<uintptr_t> CopyFunctions;
+    for (const uintptr_t Ref : Finder::StringRefs(L"No input table provided"))
+    {
+        CopyFunctions.AddUnique(Finder::FunctionStart(Ref));
+    }
+    for (const uintptr_t LogRef : Finder::StringRefs(L"PLAYLIST: Patched Game Data with %s"))
+    {
+        uintptr_t LastSite = 0;
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Apply))
+        {
+            if (Site < LogRef && Site > LastSite && CopyFunctions.Contains(Target))
+            {
+                LastSite = Site;
+                Natives::UCurveTable_CreateTableFromOtherTable = reinterpret_cast<decltype(Natives::UCurveTable_CreateTableFromOtherTable)>(Target);
+            }
+        }
+    }
+    if (Natives::UCurveTable_CreateTableFromOtherTable)
+    {
+        Log::Info(L"Finder: UCurveTable::CreateTableFromOtherTable at 0x{:X}", reinterpret_cast<uintptr_t>(Natives::UCurveTable_CreateTableFromOtherTable) - Finder::ImageBase());
+    }
     return true;
 }
 
@@ -15189,6 +17512,46 @@ bool Finder::ResolveMatchAssignmentLive(void** GameModeVTable)
         Log::Error(L"Finder: AFortGameState::MatchOptions not found (the custom match options at 0x{:X} {}), a party's custom match options won't reach its playlist",
             CustomMatchOptions - Finder::ImageBase(), bOptionsTaken ? L"are taken, but the game state isn't given them by a member's assignment" : L"aren't called from OnGivenMatchAssignment");
     }
+    return true;
+}
+
+bool Finder::ResolveWorldItemCanBeDroppedLive(ptrdiff_t CanBeDroppedOffset)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::UFortWorldItem_CanBeDroppedIndex >= 0;
+    }
+    bSearched = true;
+
+    // 13.00 0x24BEAC0 (12.00 slot 0x7E, 12.61 and 13.00 0x7F, 13.30 0x82 0x25B6AA0): the definition through a virtual, its
+    // class, "movzx ebx, byte ptr [rbx+342h]; shr bl, 4; and bl, 1", then the game state's answer for the item's owner
+    // (0x1D7EDC0 there, a tail jump). 7.40's (slot 0x75) is the flag alone. The next slot reads the byte after it.
+    void** const WorldItemVTable = CdoVTable(L"/Script/FortniteGame.FortWorldItem");
+    // One function, not one slot: past the vtable's end comes another item class's, which may hold it again.
+    uintptr_t FoundFunction = 0;
+    int32_t Matches = 0;
+    int32_t Found = -1;
+    for (int32_t Index = 0; WorldItemVTable && CanBeDroppedOffset > 0 && Index < 0xC0; ++Index)
+    {
+        const uintptr_t Function = VTableEntry(WorldItemVTable, Index);
+        const uintptr_t End = Function && Finder::FunctionStart(Function) == Function ? Finder::FunctionEnd(Function) : 0;
+        if (Function != FoundFunction && End > Function && End - Function <= 0x200 && FindVirtualCall(Function, End) != 0
+            && Finder::ReadsMemberAt(Function, static_cast<int32_t>(CanBeDroppedOffset)))
+        {
+            ++Matches;
+            FoundFunction = Function;
+            Found = Index;
+        }
+    }
+    if (Matches != 1)
+    {
+        Log::Info(L"Finder: UFortWorldItem's CanBeDropped not found ({} candidates for the flag at +0x{:X}), a death's drop goes by the definition's flag alone", Matches,
+            CanBeDroppedOffset > 0 ? static_cast<int32_t>(CanBeDroppedOffset) : 0);
+        return false;
+    }
+    Natives::UFortWorldItem_CanBeDroppedIndex = Found;
+    Log::Info(L"Finder: UFortWorldItem's CanBeDropped is slot 0x{:X} (0x{:X})", Found, VTableEntry(WorldItemVTable, Found) - Finder::ImageBase());
     return true;
 }
 
@@ -15411,6 +17774,11 @@ bool Finder::ResolveOnPostEarnedKillLive(ptrdiff_t MutatorGenericInt0Offset, ptr
     {
         const uintptr_t Base = reinterpret_cast<uintptr_t>(MutatorVTable[Slot]);
         const uintptr_t Own = reinterpret_cast<uintptr_t>(TdmVTable[Slot]);
+        // On 15.00 AFortAthenaMutator_GameModeBase's restored slot (0xD8) is already Core's when this runs: skip it.
+        if (IsCoreFunction(Base) || IsCoreFunction(Own))
+        {
+            continue;
+        }
         if (!IsInText(Base) || !IsInText(Own))
         {
             break;
@@ -15461,6 +17829,10 @@ bool Finder::ResolveOnPostEarnedKillLive(ptrdiff_t MutatorGenericInt0Offset, ptr
         {
             const uintptr_t Base = reinterpret_cast<uintptr_t>(MutatorVTable[Slot]);
             const uintptr_t Own = reinterpret_cast<uintptr_t>(TdmVTable[Slot]);
+            if (IsCoreFunction(Base) || IsCoreFunction(Own))
+            {
+                continue;
+            }
             if (!IsInText(Base) || !IsInText(Own))
             {
                 break;
@@ -15658,7 +18030,7 @@ bool Finder::ResolveShouldOverrideLightingLive(ptrdiff_t LightIntensityOverrideO
     return true;
 }
 
-bool Finder::ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, ptrdiff_t AllowRespawningOffset, uint8_t AllowRespawningMask)
+bool Finder::ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, ptrdiff_t AllowRespawningOffset, uint8_t AllowRespawningMask, ptrdiff_t RespawnTypeOffset, ptrdiff_t DeathInitializedOffset)
 {
     static bool bSearched = false;
     if (bSearched)
@@ -15673,13 +18045,23 @@ bool Finder::ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, pt
     // the first that has one; else false unless the game state's bAllowRespawning is set ("test byte ptr [rbx+1B00h],
     // 1"); else true, unless the playlist is InfiniteRespawnExceptStorm and the player died outside the safe zone. Other
     // game mode functions read the mutators (Tick, PlayerCanRestart, FinishRestartPlayer), none of them tests the flag.
+    // 6.00 (no reflected bAllowRespawning; AllowRespawningOffset < 0) has the same function in the same slot
+    // (0xFFFF80091AE35CC0 in the dump: "mov rbx, [rcx+0ED8h]", then its own unreflected flag "test byte ptr [rsi+8D0h],
+    // 1"), so it is taken by the rule's own reads instead: "cmp byte ptr [rdi+315h], 2" (the playlist's RespawnType is
+    // InfiniteRespawnExceptStorm) and "cmp byte ptr [rbp+1004h], 0" (the player state's DeathInfo.bInitialized).
+    // 5.41 (CL-4363240 0xBF1BF0, the same slot) doesn't ask the mutators yet and makes no virtual call: it starts with
+    // its own flag ("test byte ptr [rcx+8C8h], 1" right after the prologue), then has the same two compares.
     void** VTable = CdoVTable(L"/Script/FortniteGame.FortGameModeAthena");
     const int32_t Mutators = static_cast<int32_t>(GameplayMutatorsOffset);
     const int32_t AllowRespawning = static_cast<int32_t>(AllowRespawningOffset);
+    const bool bFlagForm = AllowRespawning > 0 && AllowRespawningMask;
+    const bool bStormRuleForm = !bFlagForm && RespawnTypeOffset > 0 && DeathInitializedOffset > 0;
+    const int32_t RespawnType = static_cast<int32_t>(RespawnTypeOffset);
+    const int32_t DeathInitialized = static_cast<int32_t>(DeathInitializedOffset);
     int32_t Index = -1;
     int32_t Count = 0;
     uintptr_t Function = 0;
-    for (int32_t Slot = 0; VTable && Mutators > 0 && AllowRespawning > 0 && AllowRespawningMask && Slot < 0x400; ++Slot)
+    for (int32_t Slot = 0; VTable && Mutators > 0 && (bFlagForm || bStormRuleForm) && Slot < 0x400; ++Slot)
     {
         const uintptr_t Entry = reinterpret_cast<uintptr_t>(VTable[Slot]);
         // The vtable's end; a slot Core has swapped holds one of its own functions.
@@ -15693,23 +18075,39 @@ bool Finder::ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, pt
             continue;
         }
         bool bReadsMutators = false;
+        bool bTestsOwnFlagFirst = false;
         bool bTestsAllowRespawning = false;
+        bool bTestsRespawnType = false;
+        bool bTestsDeathInitialized = false;
         for (uintptr_t Address = Entry; Address + 7 <= End; ++Address)
         {
             // mov r64, [reg+GameplayMutators]
             bReadsMutators = bReadsMutators || ((Byte(Address) & 0xF8) == 0x48 && Byte(Address + 1) == 0x8B && (Byte(Address + 2) & 0xC0) == 0x80 && (Byte(Address + 2) & 0x07) != 0x04
                 && *reinterpret_cast<const int32_t*>(Address + 3) == Mutators);
             // test byte ptr [reg+bAllowRespawning], mask
-            bTestsAllowRespawning = bTestsAllowRespawning || (Byte(Address) == 0xF6 && (Byte(Address + 1) & 0xF8) == 0x80 && (Byte(Address + 1) & 0x07) != 0x04
+            bTestsAllowRespawning = bTestsAllowRespawning || (bFlagForm && Byte(Address) == 0xF6 && (Byte(Address + 1) & 0xF8) == 0x80 && (Byte(Address + 1) & 0x07) != 0x04
                 && *reinterpret_cast<const int32_t*>(Address + 2) == AllowRespawning && Byte(Address + 6) == AllowRespawningMask);
+            // test byte ptr [rcx+disp32], 1, as the function starts
+            bTestsOwnFlagFirst = bTestsOwnFlagFirst || (bStormRuleForm && Address < Entry + 0x18 && Byte(Address) == 0xF6 && Byte(Address + 1) == 0x81 && Byte(Address + 6) == 0x01);
+            // cmp byte ptr [reg+RespawnType], 2; cmp byte ptr [reg+DeathInfo.bInitialized], 0
+            const bool bCmpByte = bStormRuleForm && Byte(Address) == 0x80 && (Byte(Address + 1) & 0xF8) == 0xB8 && (Byte(Address + 1) & 0x07) != 0x04;
+            bTestsRespawnType = bTestsRespawnType || (bCmpByte && *reinterpret_cast<const int32_t*>(Address + 2) == RespawnType && Byte(Address + 6) == 2);
+            bTestsDeathInitialized = bTestsDeathInitialized || (bCmpByte && *reinterpret_cast<const int32_t*>(Address + 2) == DeathInitialized && Byte(Address + 6) == 0);
         }
+        const bool bMatches = bFlagForm ? bTestsAllowRespawning : (bTestsRespawnType && bTestsDeathInitialized);
         // The first slot holding it: the vtables sit back to back, so a subclass's that follows repeats it.
-        if (bReadsMutators && bTestsAllowRespawning && FindVirtualCall(Entry, End) && Entry != Function)
+        if (((bReadsMutators && FindVirtualCall(Entry, End)) || bTestsOwnFlagFirst) && bMatches && Entry != Function)
         {
             Index = Count == 0 ? Slot : Index;
             Function = Count == 0 ? Entry : Function;
             ++Count;
         }
+    }
+    if (Count != 1 && bStormRuleForm)
+    {
+        Log::Error(L"Finder: AFortGameModeAthena::IsRespawningAllowed not found ({} functions read GameplayMutators +0x{:X} and test RespawnType +0x{:X} and DeathInfo.bInitialized +0x{:X}), a death asks the playlist's RespawnType only",
+            Count, Mutators > 0 ? Mutators : 0, RespawnType, DeathInitialized);
+        return false;
     }
     if (Count != 1)
     {
@@ -15718,7 +18116,62 @@ bool Finder::ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, pt
         return false;
     }
     Natives::AFortGameModeAthena_IsRespawningAllowedIndex = Index;
-    Log::Info(L"Finder: AFortGameModeAthena::IsRespawningAllowed is slot 0x{:X} (0x{:X} asks the game mode's mutators, then the game state's bAllowRespawning)", Index, Function - Finder::ImageBase());
+    Log::Info(L"Finder: AFortGameModeAthena::IsRespawningAllowed is slot 0x{:X} (0x{:X} asks {})", Index, Function - Finder::ImageBase(),
+        bFlagForm ? L"the game mode's mutators, then the game state's bAllowRespawning" : L"the game mode's own flag and the storm rule on the stored death");
+    return true;
+}
+
+bool Finder::ResolveBotRespawnAfterDeathTimerLive(int32_t SuperSize, int32_t ClassSize)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortAthenaAIBotController_RespawnAfterDeathTimerHandle > 0;
+    }
+    bSearched = true;
+
+    // AFortAthenaAIBotController::SetRespawnAfterDeathTimer (21.40 0x1533DB3A0; 12.61 CL-13498980 0x169D000, 12.00
+    // CL-11556442 0x...0CF230, 11.31 0x...13A3330) is the one function that logs "Waiting to respawn.." and hands its
+    // RespawnAfterDeathTimerHandle to FTimerManager::SetTimer: its only lea rdx, [reg+disp32] (12.61 lea rdx, [rdi+860h],
+    // 12.00 [rdi+818h], 11.31 [rdi+778h]). OnAgentDied tests that handle (12.61 0x1692470 cmp qword ptr [rbx+860h], 0;
+    // 12.00 [rbx+818h]; 11.31 cmp [r14+778h], r13) before it broadcasts OnAgentGameOver. The handle is the controller's
+    // own member: past its parent's bytes and within its own.
+    uintptr_t Function = 0;
+    bool bOneFunction = true;
+    // 14.40's (CL-14550713) and 14.50's text is wide.
+    std::vector<uintptr_t> Refs = Finder::StringRefs("Waiting to respawn..");
+    if (Refs.empty())
+    {
+        Refs = Finder::StringRefs(L"Waiting to respawn..");
+    }
+    for (const uintptr_t Ref : Refs)
+    {
+        const uintptr_t Owner = Finder::FunctionStart(Ref);
+        bOneFunction = bOneFunction && (!Function || !Owner || Owner == Function);
+        Function = Owner ? Owner : Function;
+    }
+    const uintptr_t End = Function && bOneFunction ? Finder::FunctionEnd(Function) : 0;
+    int32_t Offset = -1;
+    int32_t Count = 0;
+    for (uintptr_t Address = Function; End && Address + 7 <= End; ++Address)
+    {
+        // lea rdx, [reg+disp32]: 48/49 8D, mod 10, reg rdx, no SIB and not rbp.
+        const uint8_t ModRm = Byte(Address + 2);
+        if ((Byte(Address) == 0x48 || Byte(Address) == 0x49) && Byte(Address + 1) == 0x8D && (ModRm & 0xF8) == 0x90 && (ModRm & 0x07) != 0x04
+            && (Byte(Address) == 0x49 || (ModRm & 0x07) != 0x05))
+        {
+            Offset = *reinterpret_cast<const int32_t*>(Address + 3);
+            ++Count;
+        }
+    }
+    if (Count != 1 || Offset < SuperSize || Offset + 8 > ClassSize || (Offset & 0x07) != 0)
+    {
+        Log::Error(L"Finder: AFortAthenaAIBotController's RespawnAfterDeathTimerHandle not found (SetRespawnAfterDeathTimer 0x{:X}, {} handles, +0x{:X} of 0x{:X}-0x{:X}), a bot's death asks IsRespawningAllowed instead",
+            Function ? Function - Finder::ImageBase() : 0, Count, Offset > 0 ? Offset : 0, SuperSize, ClassSize);
+        return false;
+    }
+    Natives::AFortAthenaAIBotController_RespawnAfterDeathTimerHandle = Offset;
+    Log::Info(L"Finder: AFortAthenaAIBotController's RespawnAfterDeathTimerHandle is +0x{:X} (SetRespawnAfterDeathTimer 0x{:X})", Offset, Function - Finder::ImageBase());
     return true;
 }
 
@@ -16109,6 +18562,60 @@ bool Finder::ResolveLootDataTablesLive(ptrdiff_t GameDataLootTierDataTablesOffse
     return true;
 }
 
+// AFortGameStateZone::OnAbilitySystemInterfaceReadyForPersistentGameplayEffects where the build has no stat names (1.7.2
+// CL-3700114 0x5BE6E0, the one AFortAIPawn and the building actors call): on the authority it spawns
+// GlobalEnvironmentAbilityActor if it has none ("cmp qword ptr [rcx+0D00h], 0"), then calls
+// FActiveGameplayModifier::ApplyModifierToAbilitySystemInterface for each of ActiveGameplayModifiers' Items with
+// "movzx r9d, byte ptr [rsi+0DDCh]" (ActiveGameplayModifiers +0xD18, bSupportRuntimeModifierShutdown +0xC4) just before
+// the call, the only such load in 1.7.2's .text. The one function with that load and a GlobalEnvironmentAbilityActor
+// read, or 0 (none, several, or the members aren't reflected).
+static uintptr_t PersistentGameplayEffectsByShape()
+{
+    UClass* const GameStateZone = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortGameStateZone");
+    const UScriptStruct* const ModifierArray = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.ActiveGameplayModifierArray");
+    const UProperty* const Active = GameStateZone ? GameStateZone->FindPropertyByName(FName(L"ActiveGameplayModifiers", FNAME_Find)) : nullptr;
+    const UProperty* const Environment = GameStateZone ? GameStateZone->FindPropertyByName(FName(L"GlobalEnvironmentAbilityActor", FNAME_Find)) : nullptr;
+    const UProperty* const Shutdown = ModifierArray ? ModifierArray->FindPropertyByName(FName(L"bSupportRuntimeModifierShutdown", FNAME_Find)) : nullptr;
+    if (!Active || !Environment || !Shutdown)
+    {
+        return 0;
+    }
+    const int32_t ShutdownOffset = Active->GetOffset_ForInternal() + Shutdown->GetOffset_ForInternal();
+    const int32_t EnvironmentOffset = Environment->GetOffset_ForInternal();
+    const auto Bytes = [](int32_t Value, int32_t Index) { return (Value >> (8 * Index)) & 0xFF; };
+    const std::initializer_list<int32_t> Load = { 0x44, 0x0F, 0xB6, -1, Bytes(ShutdownOffset, 0), Bytes(ShutdownOffset, 1), Bytes(ShutdownOffset, 2), Bytes(ShutdownOffset, 3) };
+    const std::initializer_list<int32_t> EnvironmentDisplacement = { -1, Bytes(EnvironmentOffset, 0), Bytes(EnvironmentOffset, 1), Bytes(EnvironmentOffset, 2), Bytes(EnvironmentOffset, 3) };
+    const uintptr_t TextEnd = Finder::TextEnd();
+    uintptr_t Found = 0;
+    for (uintptr_t Site = FindInstruction(Finder::TextBegin(), TextEnd, Load); Site; Site = FindInstruction(Site + 1, TextEnd, Load))
+    {
+        // movzx r9d, byte ptr [reg+disp32] (mod 2, reg r9, no SIB), then the call.
+        const uint8_t ModRm = Byte(Site + 3);
+        if ((ModRm & 0xC0) != 0x80 || (ModRm & 0x38) != 0x08 || (ModRm & 0x07) == 0x04 || !FindRawCall(Site + 8, Site + 0x18))
+        {
+            continue;
+        }
+        const uintptr_t Function = Finder::FunctionStart(Site);
+        const uintptr_t FunctionEnd = Function ? Finder::FunctionEnd(Function) : 0;
+        bool bReadsEnvironment = false;
+        for (uintptr_t At = FunctionEnd > Function ? FindInstruction(Function, FunctionEnd, EnvironmentDisplacement) : 0; At && !bReadsEnvironment; At = FindInstruction(At + 1, FunctionEnd, EnvironmentDisplacement))
+        {
+            bReadsEnvironment = (Byte(At) & 0xC0) == 0x80 && (Byte(At) & 0x07) != 0x04;
+        }
+        if (!bReadsEnvironment)
+        {
+            continue;
+        }
+        if (Found && Found != Function)
+        {
+            Log::Error(L"Finder: AFortGameStateZone::OnAbilitySystemInterfaceReadyForPersistentGameplayEffects is ambiguous by its modifier loop (0x{:X}, 0x{:X})", Found - Finder::ImageBase(), Function - Finder::ImageBase());
+            return 0;
+        }
+        Found = Function;
+    }
+    return Found;
+}
+
 bool Finder::ResolvePersistentGameplayEffectsLive()
 {
     static bool bSearched = false;
@@ -16123,9 +18630,18 @@ bool Finder::ResolvePersistentGameplayEffectsLive()
     // STAT_Fort_GameStateZoneApplyingPersistentEffects scope: on the authority it spawns the game state's
     // GlobalEnvironmentAbilityActor if it has none, then has each of ActiveGameplayModifiers apply its modifier's
     // persistent effects and ability sets to the actor (FActiveGameplayModifier::ApplyModifierToAbilitySystemInterface,
-    // 5.41 0xE6AC60). 1.x builds compile their stats out, so they have no name to find it by.
+    // 5.41 0xE6AC60). 1.x builds compile their stats out, so they have no name to find it by: there it is found by its
+    // shape (PersistentGameplayEffectsByShape).
     const std::vector<uintptr_t> Refs = Finder::StringRefs(L"STAT_Fort_GameStateZoneApplyingPersistentEffects");
-    const uintptr_t Ready = Finder::FunctionStart(First(Refs));
+    uintptr_t Ready = Finder::FunctionStart(First(Refs));
+    if (Refs.empty())
+    {
+        Ready = PersistentGameplayEffectsByShape();
+        if (IsInText(Ready))
+        {
+            Log::Info(L"Finder: AFortGameStateZone::OnAbilitySystemInterfaceReadyForPersistentGameplayEffects found by its modifier loop (no stat names in this build)");
+        }
+    }
     if (!IsInText(Ready))
     {
         Log::Info(L"Finder: AFortGameStateZone::OnAbilitySystemInterfaceReadyForPersistentGameplayEffects not found ({} references to its stat), so no actor gets the gameplay modifiers' persistent effects from Core", Refs.size());
@@ -16542,14 +19058,39 @@ uint8_t* Finder::BotMutatorCreateServerBotManagerCall(int32_t ServerBotManagerCl
 
 // 11.20 (CL-10297577 0x151CD90): the item's PostActorSpawn is only movss xmm2, [rcx+Skill]; jmp to the body it shares with
 // UBotELOSpawningInfo's (0x151CBF0, which starts with test rdx, rdx). Returns that body, 0 for any other function.
+// 12.60 (CL-13315662 0x1B0A600), where Skill is an FScalableFloat: mov rbx, rdx; mov rdi, rcx; add rcx, Skill; xor edx,
+// edx; call FScalableFloat::GetValueAtLevel; movaps xmm2, xmm0; ...; jmp the shared body (0x1B0A3C0).
+// A negative SkillOffset takes any.
 static uintptr_t PlayerBotPostActorSpawnBody(uintptr_t Function, int32_t SkillOffset)
 {
-    if (!Finder::BodyIs(Function, { 0xF3, 0x0F, 0x10, 0x91 }) || *reinterpret_cast<const int32_t*>(Function + 4) != SkillOffset || Byte(Function + 8) != 0xE9)
+    const auto IsBody = [](uintptr_t Body) { return IsInText(Body) && Finder::BodyIs(Body, { 0x48, 0x85, 0xD2 }); };
+    if (Finder::BodyIs(Function, { 0xF3, 0x0F, 0x10, 0x91 }) && (SkillOffset < 0 || *reinterpret_cast<const int32_t*>(Function + 4) == SkillOffset) && Byte(Function + 8) == 0xE9)
     {
-        return 0;
+        const uintptr_t Body = Finder::RelativeTarget(Function + 8, 1, 5);
+        return IsBody(Body) ? Body : 0;
     }
-    const uintptr_t Body = Finder::RelativeTarget(Function + 8, 1, 5);
-    return IsInText(Body) && Finder::BodyIs(Body, { 0x48, 0x85, 0xD2 }) ? Body : 0;
+    uintptr_t SkillAt = 0;
+    for (uintptr_t At = Function; IsInText(At) && At < Function + 0x20 && !SkillAt; ++At)
+    {
+        if (Byte(At) == 0x48 && Byte(At + 1) == 0x81 && Byte(At + 2) == 0xC1 && (SkillOffset < 0 || *reinterpret_cast<const int32_t*>(At + 3) == SkillOffset)
+            && Byte(At + 7) == 0x33 && Byte(At + 8) == 0xD2 && Byte(At + 9) == 0xE8 && Byte(At + 14) == 0x0F && Byte(At + 15) == 0x28 && Byte(At + 16) == 0xD0)
+        {
+            SkillAt = At + 17;
+        }
+    }
+    for (uintptr_t At = SkillAt; SkillAt && At < SkillAt + 0x20; ++At)
+    {
+        if (Byte(At) == 0xC3)
+        {
+            return 0;
+        }
+        if (Byte(At) == 0xE9)
+        {
+            const uintptr_t Body = Finder::RelativeTarget(At, 1, 5);
+            return IsBody(Body) ? Body : 0;
+        }
+    }
+    return 0;
 }
 
 int32_t Finder::PlayerBotPostActorSpawnIndex(int32_t SkillOffset, int32_t StartupInventoryOffset)
@@ -16594,9 +19135,9 @@ uint8_t* Finder::BotControllerSetStartupInventoryCall(uintptr_t PostActorSpawn, 
     // PostActorSpawn calls the bot manager's configure step (11.00 CL-9562734 0x13C6EC0), which calls
     // AFortAthenaAIBotController::SetStartupInventory (0x109D700, call 0x13C7036): push rdi; sub rsp, 30h; mov rdi, rcx;
     // test rdx, rdx; jz +7; mov [rcx+498h], rdx (StartupInventory).
-    if (PostActorSpawn && Finder::BodyIs(PostActorSpawn, { 0xF3, 0x0F, 0x10, 0x91 }))
+    if (const uintptr_t Body = PostActorSpawn ? PlayerBotPostActorSpawnBody(PostActorSpawn, -1) : 0)
     {
-        PostActorSpawn = PlayerBotPostActorSpawnBody(PostActorSpawn, *reinterpret_cast<const int32_t*>(PostActorSpawn + 4));
+        PostActorSpawn = Body;
     }
     uintptr_t Found = 0;
     int32_t Matches = 0;
@@ -16704,7 +19245,19 @@ bool Finder::ResolvePhoebeWarmupUnpauseLive(int32_t ServerBotManagerOffset)
     // 0x1406040, which arms it on FTimerManager for Phoebe.UnpauseWarmupFailSafeTime).
     const std::vector<uintptr_t> FailSafeRefs = Finder::StringRefs(L"Phoebe:UnpauseWarmupFailSafe: Fail safe triggered!");
     const uintptr_t FailSafe = FailSafeRefs.size() == 1 ? Finder::FunctionStart(FailSafeRefs[0]) : 0;
-    const uintptr_t DoneSet = FailSafe ? FindSetByte(FailSafe, Finder::FunctionEnd(FailSafe)) : 0;
+    uintptr_t DoneSet = FailSafe ? FindSetByte(FailSafe, Finder::FunctionEnd(FailSafe)) : 0;
+    // 13.40 (CL-14113327) has one function for the flag (0x20199B0: clears the fail safe's timer, then sets it), which the
+    // fail safe jumps to (0x20280B3), OnAllBotsSpawned (slot 0x1AF, 0x2022D10) calls, and the spawning update calls
+    // where it has no bots to spawn (0x201B5C5, 0x201B611).
+    uintptr_t SpawningDone = 0;
+    for (const auto& [Site, Target] : FailSafe && !DoneSet ? Finder::DecodedDirectBranches(FailSafe) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (Byte(Site) == 0xE9 && IsInText(Target) && Finder::FunctionStart(Target) == Target && Finder::FunctionEnd(Target) - Target <= 0x100)
+        {
+            DoneSet = FindSetByte(Target, Finder::FunctionEnd(Target));
+            SpawningDone = DoneSet ? Target : 0;
+        }
+    }
     const ptrdiff_t DoneOffset = DoneSet ? Disp(DoneSet + 2) : -1;
     const std::vector<uintptr_t> Bindings = FailSafe ? Finder::AddressRefs(FailSafe) : std::vector<uintptr_t>();
 
@@ -16722,7 +19275,18 @@ bool Finder::ResolvePhoebeWarmupUnpauseLive(int32_t ServerBotManagerOffset)
             continue;
         }
         const uintptr_t Set = FindSetByte(Own, Finder::FunctionEnd(Own));
-        if (Set && Disp(Set + 2) == DoneOffset)
+        if ((Set && Disp(Set + 2) == DoneOffset) || (SpawningDone && CallWithin(Own, Finder::FunctionEnd(Own) - Own, SpawningDone)))
+        {
+            AllSpawnedIndex = Index;
+            ++Matches;
+        }
+    }
+    // 14.30 (CL-14456520 slot 0x1C0, 0x21ACF10) counts the bots of the UAthenaAIPopulationTracker instead, so it doesn't read the
+    // manager.
+    for (int32_t Index = 0; !Matches && SpawningDone && BotsVTable && ParentVTable && Index < 0x200; ++Index)
+    {
+        const uintptr_t Own = VTableEntry(BotsVTable, Index);
+        if (Own && Own != FailSafe && Own != SpawningDone && Own != VTableEntry(ParentVTable, Index) && Finder::FunctionEnd(Own) - Own <= 0x80 && CallWithin(Own, Finder::FunctionEnd(Own) - Own, SpawningDone))
         {
             AllSpawnedIndex = Index;
             ++Matches;
@@ -16739,6 +19303,16 @@ bool Finder::ResolvePhoebeWarmupUnpauseLive(int32_t ServerBotManagerOffset)
     Natives::AFortAthenaMutator_Bots_AllBotsSpawnedOffset = DoneOffset;
     Natives::AFortAthenaMutator_Bots_UnpauseWarmupFailSafe = reinterpret_cast<decltype(Natives::AFortAthenaMutator_Bots_UnpauseWarmupFailSafe)>(FailSafe);
     Natives::AFortAthenaMutator_Bots_UnpauseWarmupFailSafeBinding = reinterpret_cast<uint8_t*>(Bindings[0]);
+    Natives::AFortAthenaMutator_Bots_SpawningDone = reinterpret_cast<decltype(Natives::AFortAthenaMutator_Bots_SpawningDone)>(SpawningDone);
+    int32_t DoneCalls = 0;
+    for (const uintptr_t Site : SpawningDone ? Finder::CallsTo(SpawningDone, true) : std::vector<uintptr_t>())
+    {
+        const uintptr_t Caller = Finder::FunctionStart(Site);
+        if (Caller != FailSafe && Caller != VTableEntry(BotsVTable, AllSpawnedIndex) && DoneCalls < UE_ARRAY_COUNT(Natives::AFortAthenaMutator_Bots_SpawningDoneCalls))
+        {
+            Natives::AFortAthenaMutator_Bots_SpawningDoneCalls[DoneCalls++] = reinterpret_cast<uint8_t*>(Site);
+        }
+    }
     Natives::AFortAthenaMutator_Bots_OnAllBotsSpawnedIndex = AllSpawnedIndex;
     Log::Info(L"Finder: Phoebe's warmup pause is the game mode's +0x{:X} & 0x{:X} (UpdateWarmupPhase 0x{:X}); AFortAthenaMutator_Bots::UnpauseWarmupFailSafe 0x{:X} (bound at 0x{:X}), OnAllBotsSpawned slot 0x{:X} (0x{:X}), done flag +0x{:X}",
         Natives::AFortGameModeAthena_PauseWarmupOffset, Natives::AFortGameModeAthena_PauseWarmupMask, Update - Finder::ImageBase(), FailSafe - Finder::ImageBase(),
@@ -16812,11 +19386,39 @@ bool Finder::ResolveBusDropPOILocationsLive()
                 break;
             }
         }
+        // 13.00 (CL-13649278): SetBotMutator (0x1E52DC0) calls UFortServerBotManagerAthena::CachePointsOnNavMesh
+        // (21.40's name, from its log; 0x1E33910), which caches the foundations and then calls the bus setup (0x1E33610)
+        // and the on-ground one (0x1E337C0), so the bus setup is the first of them one call deeper.
+        for (const std::pair<uintptr_t, uintptr_t>& Call : BusSetup ? std::vector<std::pair<uintptr_t, uintptr_t>>() : Finder::DecodedDirectCalls(SetBotMutator))
+        {
+            for (const std::pair<uintptr_t, uintptr_t>& Inner : Finder::DecodedDirectCalls(Call.second))
+            {
+                if (Inner.second == Setups[0] || Inner.second == Setups[1])
+                {
+                    BusSetup = Inner.second;
+                    break;
+                }
+            }
+            if (BusSetup)
+            {
+                break;
+            }
+        }
     }
     if (!BusSetup)
     {
-        Log::Info(L"Finder: UFortServerBotManagerAthena's bus drop POI setup not found ({} function(s) log its missing game state, SetBotMutator {})", Setups.size(),
+        // 11.00-11.50 keep no two such functions (the setup went with CreateServerBotManager, or is inlined); a build
+        // with both has the setup and should have been found.
+        const std::wstring Message = std::format(L"Finder: UFortServerBotManagerAthena's bus drop POI setup not found ({} function(s) log its missing game state, SetBotMutator {})", Setups.size(),
             SetBotMutator ? std::format(L"0x{:X}", SetBotMutator - Finder::ImageBase()) : std::wstring(L"not found"));
+        if (Setups.size() != 2)
+        {
+            Log::Info(L"{}", Message);
+        }
+        else
+        {
+            Log::Error(L"{}, so the bus POI entries keep no flight path weights", Message);
+        }
         return false;
     }
     Natives::UFortServerBotManagerAthena_CacheBusDropPOILocations = reinterpret_cast<decltype(Natives::UFortServerBotManagerAthena_CacheBusDropPOILocations)>(BusSetup);
@@ -16824,7 +19426,76 @@ bool Finder::ResolveBusDropPOILocationsLive()
     return true;
 }
 
+bool Finder::ResolveRemainingSquadsToUseAllPOIsLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs != nullptr;
+    }
+    bSearched = true;
+    if (!Finder::ResolveBusDropPOILocationsLive())
+    {
+        return false;
+    }
+    // 13.00 (CL-13649278) 0x1E36E60: ... mov eax, [rbx+970h]; sub eax, [rbx+99Ch] (AlreadyUsedBotsSquadId.Num());
+    // movd xmm1, eax; cvtdq2ps xmm1, xmm1; mulss xmm1, xmm0; cvttss2si eax, xmm1; mov [rbx+900h], eax.
+    uintptr_t Found = 0;
+    ptrdiff_t Offset = -1;
+    int32_t Matches = 0;
+    for (const auto& [Site, Target] : Finder::DecodedDirectCalls(reinterpret_cast<uintptr_t>(Natives::UFortServerBotManagerAthena_CacheBusDropPOILocations)))
+    {
+        for (uintptr_t At = Target; IsInText(At) && Target != Found && At < Target + 0x60; ++At)
+        {
+            if (Byte(At) == 0x8B && Byte(At + 1) == 0x83 && Byte(At + 6) == 0x2B && Byte(At + 7) == 0x83 && Byte(At + 12) == 0x66 && Byte(At + 13) == 0x0F && Byte(At + 14) == 0x6E
+                && Byte(At + 23) == 0xF3 && Byte(At + 24) == 0x0F && Byte(At + 25) == 0x2C && Byte(At + 27) == 0x89 && Byte(At + 28) == 0x83)
+            {
+                ++Matches;
+                Found = Target;
+                Offset = *reinterpret_cast<const int32_t*>(At + 29);
+            }
+        }
+    }
+    if (Matches != 1)
+    {
+        Log::Info(L"Finder: UFortServerBotManagerAthena's RemainingSquadsToUseAllPOIs step not found ({} candidates)", Matches);
+        return false;
+    }
+    Natives::UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs = reinterpret_cast<decltype(Natives::UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs)>(Found);
+    Natives::UFortServerBotManagerAthena_RemainingSquadsToUseAllPOIsOffset = Offset;
+    Log::Info(L"Finder: UFortServerBotManagerAthena's RemainingSquadsToUseAllPOIs (+0x{:X}) is set at 0x{:X}", Offset, Found - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveCachePointsOnNavMeshTimerLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset > 0;
+    }
+    bSearched = true;
+    // 13.00 (CL-13649278 0x1E33910): the log line, then lea rdx, [r14+838h] (0x1E33BE7) and FTimerManager::InternalSetTimer
+    // (0x1E33C14).
+    const auto SetTimer = reinterpret_cast<uintptr_t>(Natives::FTimerManager_InternalSetTimer);
+    const std::vector<uintptr_t> Refs = Finder::StringRefs(L"UFortServerBotManagerAthena::CachePointsOnNavMesh - Trying to cache navmesh points on the island but navmesh is null or not ready, retrying in 1 second.");
+    for (uintptr_t Site = SetTimer && Refs.size() == 1 ? Refs[0] : 0; Site && Site < Refs[0] + 0x200; ++Site)
+    {
+        // 48/49 8D, ModRM mod 2 reg 2 (rdx), base not rsp/r12 (SIB)
+        if ((Byte(Site) == 0x48 || Byte(Site) == 0x49) && Byte(Site + 1) == 0x8D && (Byte(Site + 2) & 0xF8) == 0x90 && (Byte(Site + 2) & 7) != 4 && CallWithin(Site + 7, 0x40, SetTimer))
+        {
+            Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset = *reinterpret_cast<const int32_t*>(Site + 3);
+            break;
+        }
+    }
+    Log::Info(L"Finder: UFortServerBotManagerAthena::CachePointsOnNavMesh's timer handle at +0x{:X} ({} reference(s) to its log line)",
+        Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset, Refs.size());
+    return Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset > 0;
+}
+
 static std::vector<uint8_t*> StrippedStatEventCalls;
+// The empty function those calls went to in the image. The calls themselves go to Core from UFortQuestManager::HookNatives on.
+static uintptr_t StrippedStatEventTarget = 0;
 static std::vector<uint8_t*> StrippedTeamStatEventCalls;
 // Of the first, those whose empty target tags are a local at [rsp+40h]: the flush of a pawn's recorded damage (IsStatEventCall).
 static std::vector<uint8_t*> StrippedDamageFlushCalls;
@@ -17111,6 +19782,7 @@ static bool ResolveStrippedQuestStatEvents()
     }
 
     StrippedStatEventCalls = std::move(Calls);
+    StrippedStatEventTarget = SharedEmpty;
     StrippedTeamStatEventCalls = std::move(TeamCalls);
     StrippedDamageFlushCalls = LocalFifthSlotCalls;
     StrippedStatEventsGetterSlot = GetterDisplacement % 8 == 0 ? GetterDisplacement / 8 : -1;
@@ -17141,6 +19813,60 @@ static bool ResolveStrippedQuestStatEvents()
 const std::vector<uint8_t*>& Finder::StrippedQuestStatEventCalls()
 {
     return StrippedStatEventCalls;
+}
+
+uint8_t* Finder::StrippedPoiVisitCall(uint8_t VisitDiscoverPOIType)
+{
+    // The stripped VisitDiscoverPOI send is in the same function, after both: 15.00 (CL-14835335) 0x2163966, the mark
+    // 0x2163730 (GetComponentByClass's answer: test rax, rax; jz; mov rdx, [tags]; mov rcx, rax; add rdx, offset; call) and
+    // the visit test 0x2163770 (cmp byte [this+Role], ROLE_Authority; jnz; mov rcx, controller; call; test al, al; jz).
+    for (const uint8_t* const Send : StrippedStatEventCalls)
+    {
+        const uintptr_t Site = reinterpret_cast<uintptr_t>(Send);
+        if (!StatEventCallLoadsType(Site, VisitDiscoverPOIType))
+        {
+            continue;
+        }
+        uintptr_t Mark = 0;
+        uintptr_t Test = 0;
+        for (uintptr_t Call = Site - 0x20; Call + 0x400 > Site; --Call)
+        {
+            if (Byte(Call) != 0xE8)
+            {
+                continue;
+            }
+            if (!Mark && Byte(Call - 14) == 0x48 && Byte(Call - 13) == 0x85 && Byte(Call - 12) == 0xC0 && Byte(Call - 11) == 0x74 && Byte(Call - 8) == 0x8B && Byte(Call - 6) == 0x48
+                && Byte(Call - 5) == 0x8B && Byte(Call - 4) == 0xC8 && Byte(Call - 2) == 0x03)
+            {
+                Mark = Call;
+            }
+            else if (!Test && Byte(Call - 10) == 0x03 && Byte(Call - 9) == 0x0F && Byte(Call - 8) == 0x85 && Byte(Call - 3) == 0x48 && Byte(Call - 2) == 0x8B && Byte(Call + 5) == 0x84
+                && Byte(Call + 6) == 0xC0 && Byte(Call + 7) == 0x0F && Byte(Call + 8) == 0x84)
+            {
+                Test = Call;
+            }
+        }
+        if (!Mark)
+        {
+            Log::Info(L"Finder: the map discovery's visits are not marked in AFortPoiManager::ProcessTagDeltaForController");
+            return nullptr;
+        }
+        const uintptr_t Marker = RelativeTarget(Mark, 1, 5);
+        if (Marker != StrippedStatEventTarget)
+        {
+            Log::Info(L"Finder: the map discovery's visits are the build's own (0x{:X} calls 0x{:X}, the empty function is 0x{:X})", Mark - ImageBase(), Marker - ImageBase(), StrippedStatEventTarget - ImageBase());
+            return nullptr;
+        }
+        if (!Test)
+        {
+            Log::Error(L"Finder: the map discovery's visits are stripped (0x{:X}), but the test for them isn't found: places unlock on the map only in the next match", Mark - ImageBase());
+            return nullptr;
+        }
+        Natives::AFortPoiManager_CanControllerVisitPOI = reinterpret_cast<bool (*)(AFortPlayerController*)>(RelativeTarget(Test, 1, 5));
+        Log::Info(L"Finder: the map discovery's visits are stripped at 0x{:X}, restored; they count by 0x{:X}", Mark - ImageBase(), RelativeTarget(Test, 1, 5) - ImageBase());
+        return reinterpret_cast<uint8_t*>(Mark);
+    }
+    return nullptr;
 }
 
 bool Finder::ResolveFlushDamageDoneLive(uint8_t DamageType)
@@ -17393,6 +20119,60 @@ bool Finder::ResolveAthenaLoadoutWithOverridesLive()
     Natives::AFortPlayerController_GetAthenaLoadoutWithOverridesInternal = reinterpret_cast<decltype(Natives::AFortPlayerController_GetAthenaLoadoutWithOverridesInternal)>(Function);
     Log::Info(L"Finder: AFortPlayerController::GetAthenaLoadoutWithOverridesInternal at 0x{:X}", Function - Finder::ImageBase());
     return true;
+}
+
+static bool IsDisp32AccessAnyBase(uintptr_t Site, uint8_t Opcode, int32_t Reg, ptrdiff_t Displacement);
+
+ptrdiff_t Finder::AthenaControllerHeroOffset()
+{
+    static bool bSearched = false;
+    static ptrdiff_t Offset = -1;
+    if (bSearched || !ResolveAthenaHeroLive())
+    {
+        return Offset;
+    }
+    bSearched = true;
+
+    // AFortPlayerControllerAthena::GetOrInitializeHero (12.50 0x19A8670) begins by returning the controller's hero while
+    // its weak pointer holds one: lea rcx, [r12+1A24h]; call FWeakObjectPtr::IsValid; test al, al; jz; lea rcx,
+    // [r12+1A24h]; ...; jmp FWeakObjectPtr::Get. The displacement both leas share is the member.
+    void** VTable = CdoVTable(L"/Script/FortniteGame.FortPlayerControllerAthena");
+    const uintptr_t Function = VTable ? reinterpret_cast<uintptr_t>(VTable[Natives::AFortPlayerController_GetOrInitializeHeroIndex]) : 0;
+    const uintptr_t FunctionEnd = Function && IsInText(Function) && Finder::FunctionStart(Function) == Function ? Finder::FunctionEnd(Function) : 0;
+    const uintptr_t End = FunctionEnd > Function ? std::min(FunctionEnd, Function + 0x100) : 0;
+    const auto HeroLea = [End](uintptr_t Site, int32_t& OutDisplacement, uintptr_t& OutNext)
+    {
+        // "REX.W 8D ModRM [SIB] disp32": lea rcx, [base + disp32].
+        if (Site + 8 > End || (Byte(Site) & 0xFE) != 0x48 || !IsDisp32AccessAnyBase(Site + 1, 0x8D, 1, -1))
+        {
+            return false;
+        }
+        const uintptr_t Displacement = Site + ((Byte(Site + 2) & 0x07) == 0x04 ? 4 : 3);
+        OutDisplacement = *reinterpret_cast<const int32_t*>(Displacement);
+        OutNext = Displacement + 4;
+        return true;
+    };
+    for (uintptr_t Site = Function; End && Site + 0x20 < End; ++Site)
+    {
+        int32_t Displacement = 0;
+        int32_t Second = 0;
+        uintptr_t Next = 0;
+        uintptr_t SecondNext = 0;
+        // call rel32; test al, al; jz rel8, then the same lea again.
+        if (HeroLea(Site, Displacement, Next) && Displacement > 0 && Byte(Next) == 0xE8 && Byte(Next + 5) == 0x84 && Byte(Next + 6) == 0xC0 && Byte(Next + 7) == 0x74
+            && HeroLea(Next + 9, Second, SecondNext) && Second == Displacement)
+        {
+            Offset = Displacement;
+            break;
+        }
+    }
+    if (Offset < 0)
+    {
+        Log::Error(L"Finder: AFortPlayerControllerAthena::GetOrInitializeHero's hero pointer not found (function 0x{:X})", Function ? Function - Finder::ImageBase() : 0);
+        return Offset;
+    }
+    Log::Info(L"Finder: AFortPlayerControllerAthena's hero pointer is +0x{:X} (GetOrInitializeHero 0x{:X} returns it while it holds a hero)", Offset, Function - Finder::ImageBase());
+    return Offset;
 }
 
 bool Finder::ResolveAthenaMenuHero()
@@ -17730,7 +20510,14 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
     // CancelAbilities: StopNativeAction's first virtual call is ApplyAbilityBlockAndCancelTags (slot 0xAD), and
     // UAbilitySystemComponent's (1.8 0x3E21000) ends with CancelAbilities(&CancelTags, nullptr, RequestingAbility).
     const uintptr_t StopEnd = AbilitySystemStop ? Finder::FunctionEnd(AbilitySystemStop) : 0;
-    const uintptr_t BlockAndCancel = StopEnd ? VTableEntry(AbilitySystemVTable, VirtualSlot(FindVirtualCall(AbilitySystemStop, StopEnd))) : 0;
+    // 13.00 (CL-13649278 0x19DA800) has a call's rel32 that reads as jmp [rdi+disp32] first (E8 0D FF A7 02 at
+    // 0x19DAA3E): a hit with no slot is passed over, so the real call [rax+660h] (0x19DAA6A) is taken.
+    uintptr_t BlockAndCancelCall = StopEnd ? FindVirtualCall(AbilitySystemStop, StopEnd) : 0;
+    while (BlockAndCancelCall && VirtualSlot(BlockAndCancelCall) < 0)
+    {
+        BlockAndCancelCall = FindVirtualCall(BlockAndCancelCall + 1, StopEnd);
+    }
+    const uintptr_t BlockAndCancel = BlockAndCancelCall ? VTableEntry(AbilitySystemVTable, VirtualSlot(BlockAndCancelCall)) : 0;
     const uintptr_t BlockAndCancelEnd = BlockAndCancel ? Finder::FunctionEnd(BlockAndCancel) : 0;
     const std::vector<std::pair<uintptr_t, uintptr_t>> BlockAndCancelCalls = BlockAndCancelEnd ? Finder::DirectCalls(BlockAndCancel, BlockAndCancelEnd) : std::vector<std::pair<uintptr_t, uintptr_t>>();
     uintptr_t CancelAbilities = BlockAndCancelCalls.empty() ? 0 : BlockAndCancelCalls.back().second;
@@ -17745,6 +20532,68 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
             break;
         }
     }
+    // 13.00 (UE 4.26, CL-13649278) inlines CancelAbilities into ApplyAbilityBlockAndCancelTags (0x9790A0), whose last call
+    // is then UAbilitySystemComponent::DecrementAbilityListLock (0x986310: sub dword ptr [rcx+560h], 1 right after its
+    // frame). The real CancelAbilities (0x980F70) counts the same AbilityScopeLockCount up near its top (inc dword ptr
+    // [rcx+560h]), cancels through the CancelAbilitySpec slot the inlined copy calls (call [rax+7B8h], after its own
+    // inc dword ptr [r15+560h]) and keeps Ignore (mov r13, r9), which CancelAbility (0x981140) and CancelAbilityHandle
+    // (0x9811C0) don't: the only such function in .text is taken.
+    const uintptr_t LockDecrement = CancelAbilities ? FindInstruction(CancelAbilities, CancelAbilities + 0x40, { 0x83, 0xA9, -1, -1, -1, -1, 0x01 }) : 0;
+    if (LockDecrement)
+    {
+        const int32_t LockOffset = *reinterpret_cast<const int32_t*>(LockDecrement + 2);
+        int32_t SpecDisplacement = 0;
+        for (uintptr_t Site = BlockAndCancel; Site + 6 <= BlockAndCancelEnd && !SpecDisplacement; ++Site)
+        {
+            // inc dword ptr [r64+LockOffset]: FF /0, mod 10, no SIB (a REX before it is skipped over).
+            if (Byte(Site) == 0xFF && (Byte(Site + 1) & 0xF8) == 0x80 && (Byte(Site + 1) & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(Site + 2) == LockOffset)
+            {
+                const uintptr_t Spec = FindVirtualCall(Site + 6, BlockAndCancelEnd);
+                SpecDisplacement = VirtualSlot(Spec) >= 0 ? *reinterpret_cast<const int32_t*>(Spec + 2) : 0;
+            }
+        }
+        const auto CallsSpec = [SpecDisplacement](uintptr_t Begin, uintptr_t End)
+        {
+            for (uintptr_t Call = FindVirtualCall(Begin, End); Call; Call = FindVirtualCall(Call + 1, End))
+            {
+                if (*reinterpret_cast<const int32_t*>(Call + 2) == SpecDisplacement)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto KeepsFourthArgument = [](uintptr_t Function)
+        {
+            for (uintptr_t Move = Function; Move + 3 <= Function + 0x40; ++Move)
+            {
+                // mov r64, r9: REX.W+B 8B /r with rm 1, or REX.W+R 89 /r with reg 1.
+                if (((Byte(Move) & 0xFB) == 0x49 && Byte(Move + 1) == 0x8B && (Byte(Move + 2) & 0xC7) == 0xC1)
+                    || ((Byte(Move) & 0xFE) == 0x4C && Byte(Move + 1) == 0x89 && (Byte(Move + 2) & 0xF8) == 0xC8))
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const int32_t L0 = LockOffset & 0xFF, L1 = (LockOffset >> 8) & 0xFF, L2 = (LockOffset >> 16) & 0xFF, L3 = (LockOffset >> 24) & 0xFF;
+        uintptr_t Standalone = 0;
+        int32_t StandaloneCount = 0;
+        for (uintptr_t Site = SpecDisplacement ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), { 0xFF, 0x81, L0, L1, L2, L3 }) : 0; Site;
+            Site = FindInstruction(Site + 1, Finder::TextEnd(), { 0xFF, 0x81, L0, L1, L2, L3 }))
+        {
+            const uintptr_t Function = Finder::FunctionStart(Site);
+            const uintptr_t End = Function && Site < Function + 0x20 ? Finder::FunctionEnd(Function) : 0;
+            if (End && CallsSpec(Function, End) && KeepsFourthArgument(Function) && Function != Standalone)
+            {
+                Standalone = Function;
+                ++StandaloneCount;
+            }
+        }
+        Log::Info(L"Finder: ApplyAbilityBlockAndCancelTags (0x{:X}) inlines CancelAbilities and ends in DecrementAbilityListLock (0x{:X}); {} standalone CancelAbilities found",
+            BlockAndCancel - Finder::ImageBase(), CancelAbilities - Finder::ImageBase(), StandaloneCount);
+        CancelAbilities = StandaloneCount == 1 ? Standalone : 0;
+    }
 
     // UpdateDBNOInteractCollision (1.8 0x80CC80): the only reader of "DBNOInteractCollision", the box teammates revive
     // through, made while DBNO and destroyed otherwise.
@@ -17754,6 +20603,7 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
     // The DBNO timer, which kills the pawn when it runs out: StartDBNO (slot 0x18B, 1.8 0x805D90) sets bIsDBNO, calls
     // UpdateDBNOInteractCollision, then sets it with "lea rdx, [pawn + handle]" (1.8 +0x1660, 1.8.1 +0x1670).
     ptrdiff_t TimerOffset = -1;
+    uintptr_t SetIsDBNO = 0;
     if (UpdateCollision && IsDBNOOffset > 0)
     {
         FirstVTableIndexWhere(PawnVTable, [&](uintptr_t Entry)
@@ -17780,6 +20630,7 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
                     if (Lea)
                     {
                         TimerOffset = *reinterpret_cast<const int32_t*>(Lea + 3);
+                        SetIsDBNO = !bStoresOne && Byte(Site) == 0xE8 ? Finder::RelativeTarget(Site, 1, 5) : 0;
                         return true;
                     }
                 }
@@ -17929,6 +20780,7 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
     Natives::UAbilitySystemComponent_CancelAbilities = reinterpret_cast<decltype(Natives::UAbilitySystemComponent_CancelAbilities)>(CancelAbilities);
     Natives::AFortPlayerPawn_UpdateDBNOInteractCollision = reinterpret_cast<decltype(Natives::AFortPlayerPawn_UpdateDBNOInteractCollision)>(UpdateCollision);
     Natives::AFortPlayerPawn_DBNOTimerHandle = TimerOffset;
+    Natives::AFortPawn_SetIsDBNO = reinterpret_cast<decltype(Natives::AFortPawn_SetIsDBNO)>(SetIsDBNO);
     Natives::AFortPlayerControllerZone_OnPawnRevivedIndex = OnPawnRevivedIndex;
     Natives::AFortPlayerControllerZone_ApplyResurrectDurabilityPenaltyIndex = DurabilityPenaltyIndex;
     Natives::AFortPlayerController_RefocusQuickBars = reinterpret_cast<decltype(Natives::AFortPlayerController_RefocusQuickBars)>(RefocusQuickBars);
@@ -17941,8 +20793,8 @@ bool Finder::ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOf
     const auto Rva = [](uintptr_t Address) { return Address ? Address - Finder::ImageBase() : 0; };
     Log::Info(L"Finder: DBNO revive: CanReviveFromDBNO slot 0x{:X}, StopNativeAction slot 0x{:X}, CancelAbilities 0x{:X}, UpdateDBNOInteractCollision 0x{:X}, DBNO timer +0x{:X}, OnPawnRevived slot 0x{:X}",
         CanReviveIndex, StopIndex, Rva(CancelAbilities), Rva(UpdateCollision), TimerOffset, OnPawnRevivedIndex);
-    Log::Info(L"Finder: DBNO revive: durability penalty slot {}, RefocusQuickBars 0x{:X}, ForgetPawnForAllAI 0x{:X}, stat find 0x{:X} and add 0x{:X}, ServerDBNOReviveInterrupted slot {}",
-        DurabilityPenaltyIndex, Rva(RefocusQuickBars), Rva(ForgetPawn), Rva(FindStat), Rva(IncrementStat), Natives::AFortPlayerControllerAthena_ServerDBNOReviveInterruptedIndex);
+    Log::Info(L"Finder: DBNO revive: durability penalty slot {}, RefocusQuickBars 0x{:X}, ForgetPawnForAllAI 0x{:X}, stat find 0x{:X} and add 0x{:X}, ServerDBNOReviveInterrupted slot {}, SetIsDBNO 0x{:X} (slot {})",
+        DurabilityPenaltyIndex, Rva(RefocusQuickBars), Rva(ForgetPawn), Rva(FindStat), Rva(IncrementStat), Natives::AFortPlayerControllerAthena_ServerDBNOReviveInterruptedIndex, Rva(SetIsDBNO), Natives::AFortPawn_SetIsDBNOIndex);
     return true;
 }
 
@@ -17979,18 +20831,96 @@ int32_t Finder::StartDBNOIndex(ptrdiff_t IsDBNOOffset)
     return Index;
 }
 
-int32_t Finder::HandleDeathIndex(ptrdiff_t IsDBNOOffset, ptrdiff_t SpecContextOffset, bool& bOutTakesSpec)
+static bool ContainsDisp32(uintptr_t Begin, uintptr_t End, int32_t Displacement);
+
+bool Finder::FunctionUsesDisplacement(uintptr_t Function, ptrdiff_t Displacement)
+{
+    const uintptr_t End = Function && Displacement > 0 ? FunctionEnd(Function) : 0;
+    if (!End)
+    {
+        return false;
+    }
+    if (ContainsDisp32(Function, End, static_cast<int32_t>(Displacement)))
+    {
+        return true;
+    }
+    for (const auto& [ChunkBegin, ChunkEnd] : FunctionChunks(Function))
+    {
+        if (ContainsDisp32(ChunkBegin, ChunkEnd, static_cast<int32_t>(Displacement)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t Finder::PreReplicationIndex(ptrdiff_t AttributeReplicationProxyOffset)
+{
+    // AActor::CallPreReplication (14.00 0x4833B60) calls PreReplication(Tracker) (call [rax+2C8h], slot 0x59) and, for a
+    // replay, the slot after it, PreReplicationForReplay(Tracker): the only two slots in a row it calls.
+    const uintptr_t CallPreReplication = reinterpret_cast<uintptr_t>(Natives::AActor_CallPreReplication);
+    const uintptr_t End = CallPreReplication ? FunctionEnd(CallPreReplication) : 0;
+    int32_t Index = -1;
+    int32_t Previous = -1;
+    for (uintptr_t Site = End ? FindVirtualCall(CallPreReplication, End) : 0; Site && Index < 0; Site = FindVirtualCall(Site + 1, End))
+    {
+        const int32_t Slot = VirtualSlot(Site);
+        Index = Previous >= 0 && Slot == Previous + 1 ? Previous : -1;
+        Previous = Slot;
+    }
+    const uintptr_t PreReplication = Index >= 0 ? VTableEntry(CdoVTable(L"/Script/FortniteGame.FortPlayerPawnAthena"), Index) : 0;
+    if (!PreReplication || !FunctionUsesDisplacement(PreReplication, AttributeReplicationProxyOffset))
+    {
+        Log::Error(L"Finder: AActor::PreReplication not found (slot {}, AttributeReplicationProxy +0x{:X})", Index, AttributeReplicationProxyOffset);
+        return -1;
+    }
+    Log::Info(L"Finder: AActor::PreReplication slot 0x{:X}, AFortPlayerPawnAthena's 0x{:X}", Index, PreReplication - ImageBase());
+    return Index;
+}
+
+bool Finder::ResolveGameplayCueProxy(int32_t PreReplicationIndex, ptrdiff_t MinimalReplicationGameplayCuesOffset)
+{
+    // AFortAIPawn's PreReplication (14.00 0x291D9A0) keeps the calls: lea rdx, [rbp+0DB8h] (the ability system's
+    // MinimalReplicationGameplayCues); lea rcx, [rsi+1460h] (the pawn's FastReplicationMinimalGameplayCueProxy); call.
+    const UClass* const PawnClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAIPawn");
+    const UProperty* const Proxy = PawnClass ? PawnClass->FindPropertyByName(FName(L"FastReplicationMinimalGameplayCueProxy", FNAME_Find)) : nullptr;
+    const uintptr_t PreReplication = Proxy && MinimalReplicationGameplayCuesOffset > 0 ? VTableEntry(CdoVTable(L"/Script/FortniteGame.FortAIPawn"), PreReplicationIndex) : 0;
+    uintptr_t Found = 0;
+    if (PreReplication && FunctionUsesDisplacement(PreReplication, MinimalReplicationGameplayCuesOffset))
+    {
+        for (const auto& [Offset, Target] : MemberThisCalls(PreReplication))
+        {
+            if (Offset == Proxy->GetOffset_ForInternal())
+            {
+                Found = Found && Found != Target ? 0 : Target;
+            }
+        }
+    }
+    if (!Found)
+    {
+        Log::Error(L"Finder: FMinimalGameplayCueReplicationProxy::PreReplication not found, other players won't see a pawn's lasting gameplay cues");
+        return false;
+    }
+    Natives::FMinimalGameplayCueReplicationProxy_PreReplication = reinterpret_cast<decltype(Natives::FMinimalGameplayCueReplicationProxy_PreReplication)>(Found);
+    Log::Info(L"Finder: FMinimalGameplayCueReplicationProxy::PreReplication 0x{:X}", Found - ImageBase());
+    return true;
+}
+
+int32_t Finder::HandleDeathIndex(ptrdiff_t IsDBNOOffset, ptrdiff_t SpecContextOffset, bool& bOutTakesSpec, bool& bOutTakesSpecAndHandle)
 {
     static bool bSearched = false;
     static int32_t FoundIndex = -1;
     static bool bTakesSpec = false;
+    static bool bTakesSpecAndHandle = false;
     if (bSearched)
     {
         bOutTakesSpec = bTakesSpec;
+        bOutTakesSpecAndHandle = bTakesSpecAndHandle;
         return FoundIndex;
     }
     bSearched = true;
     bOutTakesSpec = false;
+    bOutTakesSpecAndHandle = false;
 
     // 21.40's AFortPawn::HandleDeath by its arguments and its place by the DBNO virtuals (the name is a best guess). 4.1's
     // UFortCheatManager::DBNO calls it ("call [rax+930h]"). AFortPlayerPawn's is the only function of its vtable that calls
@@ -18053,16 +20983,92 @@ int32_t Finder::HandleDeathIndex(ptrdiff_t IsDBNOOffset, ptrdiff_t SpecContextOf
         return (Loads(9, Offset + 8) && Loads(9, Offset + 0x10)) || (Saved >= 0 && Loads(Saved, Offset + 8) && Loads(Saved, Offset + 0x10));
     };
     const bool bSpec = CopiesHandleAt(static_cast<int32_t>(SpecContextOffset));
-    if (bSpec == CopiesHandleAt(0))
+    const bool bHandle = CopiesHandleAt(0);
+    // 12.60 (CL-13315662, 0x232B9D0; 12.41 CL-12905909 still takes the spec alone, 12.50 unchecked) passes the context
+    // handle on its own after the spec, so the controller and the causer
+    // move one along: (Damage, Tags, Spec, ContextHandle, InstigatedBy, DamageCauser). It keeps the spec (r9) in r15 and
+    // copies the handle from the first stack argument: "mov r12, [rbp+1B0h]; ...; mov rax, [r12+8]; ...; mov rax, [r12+10h]"
+    // (0x232BA0E, 0x232BB14, 0x232BB24); its caller 0x2310EB1 stores the handle at [rsp+20h]. Taken only where neither
+    // shape above is.
+    bool bSpecAndHandle = false;
+    if (!bSpec && !bHandle && Saved >= 0)
+    {
+        // The frame: pushes, then lea rbp, [rsp+X] and sub rsp, Y in either order. The first stack argument is at
+        // [entry rsp+28h].
+        int32_t Pushed = 0;
+        int32_t RbpFromRsp = 0;
+        bool bHasRbp = false;
+        int32_t Allocated = 0;
+        uintptr_t Site = Function;
+        for (bool bPrologue = true; bPrologue && Site + 8 <= CopyEnd;)
+        {
+            if (Byte(Site) >= 0x50 && Byte(Site) <= 0x57)
+            {
+                Pushed += 8;
+                Site += 1;
+            }
+            else if ((Byte(Site) == 0x40 || Byte(Site) == 0x41) && Byte(Site + 1) >= 0x50 && Byte(Site + 1) <= 0x57)
+            {
+                Pushed += 8;
+                Site += 2;
+            }
+            else if (Byte(Site) == 0x48 && Byte(Site + 1) == 0x8D && Byte(Site + 2) == 0x6C && Byte(Site + 3) == 0x24)
+            {
+                RbpFromRsp = static_cast<int8_t>(Byte(Site + 4)) - Allocated;
+                bHasRbp = true;
+                Site += 5;
+            }
+            else if (Byte(Site) == 0x48 && Byte(Site + 1) == 0x8D && Byte(Site + 2) == 0xAC && Byte(Site + 3) == 0x24)
+            {
+                RbpFromRsp = *reinterpret_cast<const int32_t*>(Site + 4) - Allocated;
+                bHasRbp = true;
+                Site += 8;
+            }
+            else if (Byte(Site) == 0x48 && Byte(Site + 1) == 0x83 && Byte(Site + 2) == 0xEC)
+            {
+                Allocated += Byte(Site + 3);
+                Site += 4;
+            }
+            else if (Byte(Site) == 0x48 && Byte(Site + 1) == 0x81 && Byte(Site + 2) == 0xEC)
+            {
+                Allocated += *reinterpret_cast<const int32_t*>(Site + 3);
+                Site += 7;
+            }
+            else
+            {
+                bPrologue = false;
+            }
+        }
+        // RbpFromRsp is rbp's distance from rsp right after the pushes.
+        const int32_t FromRbp = Pushed + 0x28 - RbpFromRsp;
+        const int32_t FromRsp = Pushed + Allocated + 0x28;
+        for (uintptr_t Load = Site; !bSpecAndHandle && Load + 8 <= std::min(CopyEnd, Function + 0x80); ++Load)
+        {
+            // mov r64, [rbp+disp32] (modrm 10 reg 101) or mov r64, [rsp+disp32] (modrm 10 reg 100, SIB 24).
+            if ((Byte(Load) & 0xFB) != 0x48 || Byte(Load + 1) != 0x8B)
+            {
+                continue;
+            }
+            const uint8_t ModRm = Byte(Load + 2);
+            const int32_t Register = ((Byte(Load) & 4) << 1) | ((ModRm >> 3) & 7);
+            const bool bFromRbp = bHasRbp && (ModRm & 0xC7) == 0x85 && *reinterpret_cast<const int32_t*>(Load + 3) == FromRbp;
+            const bool bFromRsp = (ModRm & 0xC7) == 0x84 && Byte(Load + 3) == 0x24 && *reinterpret_cast<const int32_t*>(Load + 4) == FromRsp;
+            bSpecAndHandle = (bFromRbp || bFromRsp) && Register != Saved && Loads(Register, 8) && Loads(Register, 0x10);
+        }
+    }
+    if (bSpec == bHandle && !bSpecAndHandle)
     {
         Log::Error(L"Finder: AFortPawn::HandleDeath (slot 0x{:X}, 0x{:X}) takes neither an effect context handle nor an effect spec Core knows", Index, Function - Finder::ImageBase());
         return -1;
     }
     FoundIndex = Index;
-    bTakesSpec = bSpec;
-    bOutTakesSpec = bSpec;
+    bTakesSpec = bSpec || bSpecAndHandle;
+    bTakesSpecAndHandle = bSpecAndHandle;
+    bOutTakesSpec = bTakesSpec;
+    bOutTakesSpecAndHandle = bTakesSpecAndHandle;
     Log::Info(L"Finder: AFortPawn::HandleDeath is slot 0x{:X} (AFortPlayerPawn's 0x{:X}), its effect is {}", Index, Function - Finder::ImageBase(),
-        bSpec ? L"the FGameplayEffectSpec" : L"the FGameplayEffectContextHandle");
+        bSpecAndHandle ? L"the FGameplayEffectSpec, then its FGameplayEffectContextHandle on its own (the controller and the causer one argument later)"
+            : bSpec ? L"the FGameplayEffectSpec" : L"the FGameplayEffectContextHandle");
     return Index;
 }
 
@@ -18279,6 +21285,157 @@ bool Finder::ResolveOctopusTowhookLive()
         Index, Override - Finder::ImageBase(), StubCalls[0] - Finder::ImageBase(),
         Natives::AFortOctopusTowhookAttachableProjectile_OnRep_ReplicatedAttachedInfo_bComponentByValue ? L"value" : L"reference",
         BodyInstanceIndex, GetUnrealWorldTransform - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveOctopusCollisionLive(FOctopusCollisionCalls& OutCalls)
+{
+    // The function by its own warning (8.51 0xFD63F5, 13.00 0x1DBEAE8, 13.20 0x1E39F58). Next comes
+    // OnHit(&Location, &Normal, SpeedKmh, OtherActor) (13.00 0x1DBEB2C), then for an ABuildingActor twice "may the vehicle do
+    // damage, can the building be damaged, hasn't it the tag NoVehicleDamage": the first time with "does it boost" behind it,
+    // the second time with nothing.
+    const std::vector<uintptr_t> Refs = StringRefs(L"AFortOctopusVehicle::DispatchPhysicsCollisionHit: IncomingSpeedKmh is NaN!");
+    if (Refs.size() != 1)
+    {
+        Log::Error(L"Finder: AFortOctopusVehicle::DispatchPhysicsCollisionHit not found ({} references to its warning), the Baller doesn't damage buildings", Refs.size());
+        return false;
+    }
+    const uintptr_t Begin = Refs[0];
+    const uintptr_t End = Begin + 0x130;
+    const auto IsDirectCall = [](uintptr_t Address) { return Byte(Address) == 0xE8 && IsInText(RelativeTarget(Address, 1, 5)); };
+    // call rel32, or call [rax+disp32].
+    const auto TakeCall = [&IsDirectCall](uintptr_t Address, void*& OutFunction, int32_t& OutIndex) -> uintptr_t
+    {
+        if (IsDirectCall(Address))
+        {
+            OutFunction = reinterpret_cast<void*>(RelativeTarget(Address, 1, 5));
+            return Address + 5;
+        }
+        if (Byte(Address) == 0xFF && Byte(Address + 1) == 0x90 && *reinterpret_cast<const int32_t*>(Address + 2) > 0)
+        {
+            OutIndex = *reinterpret_cast<const int32_t*>(Address + 2) / static_cast<int32_t>(sizeof(void*));
+            return Address + 6;
+        }
+        return 0;
+    };
+
+    uintptr_t Address = Begin;
+    // mov [rsp+20h], rax; lea r8, [rsp+..]; mov rcx, ..; lea rdx, [rsp+..]; call.
+    for (; Address < End && !OutCalls.OnHit; ++Address)
+    {
+        if (BodyIs(Address, { 0x48, 0x89, 0x44, 0x24, 0x20, 0x4C, 0x8D, 0x44, 0x24 }) && Byte(Address + 10) == 0x48 && Byte(Address + 11) == 0x8B
+            && BodyIs(Address + 13, { 0x48, 0x8D, 0x54, 0x24 }) && IsDirectCall(Address + 18))
+        {
+            OutCalls.OnHit = reinterpret_cast<uint8_t*>(Address + 18);
+            OutCalls.OnHitFunction = reinterpret_cast<void*>(RelativeTarget(Address + 18, 1, 5));
+            Address += 22;
+        }
+    }
+    // The first call whose answer is tested: test al, al; jz.
+    bool bCanDealDamage = false;
+    for (; Address < End && OutCalls.OnHit && !bCanDealDamage; ++Address)
+    {
+        void* Function = nullptr;
+        int32_t Index = -1;
+        const uintptr_t Next = TakeCall(Address, Function, Index);
+        if (Next && BodyIs(Next, { 0x84, 0xC0, 0x74 }))
+        {
+            OutCalls.CanDealDamage = Function;
+            OutCalls.CanDealDamageIndex = Index;
+            bCanDealDamage = true;
+            Address = Next;
+        }
+    }
+    // lea rcx, [vehicle+disp32]; (mov rax, [rcx];) call.
+    bool bIsBoosting = false;
+    for (; Address < End && bCanDealDamage && !bIsBoosting; ++Address)
+    {
+        if (Byte(Address) != 0x48 || Byte(Address + 1) != 0x8D || (Byte(Address + 2) != 0x8B && Byte(Address + 2) != 0x8F))
+        {
+            continue;
+        }
+        const uintptr_t Call = Address + 7 + (BodyIs(Address + 7, { 0x48, 0x8B, 0x01 }) ? 3 : 0);
+        OutCalls.BoostOffset = *reinterpret_cast<const int32_t*>(Address + 3);
+        bIsBoosting = TakeCall(Call, OutCalls.IsBoosting, OutCalls.IsBoostingIndex) != 0 && OutCalls.BoostOffset > 0;
+    }
+    if (!bIsBoosting)
+    {
+        Log::Error(L"Finder: AFortOctopusVehicle::DispatchPhysicsCollisionHit (0x{:X}) isn't as expected (OnHit 0x{:X}, may do damage {}), the Baller doesn't damage buildings",
+            Begin - ImageBase(), OutCalls.OnHit ? reinterpret_cast<uintptr_t>(OutCalls.OnHit) - ImageBase() : 0, bCanDealDamage);
+        return false;
+    }
+    const auto Rva = [](const void* Function) { return Function ? reinterpret_cast<uintptr_t>(Function) - ImageBase() : 0; };
+    Log::Info(L"Finder: AFortOctopusVehicle::DispatchPhysicsCollisionHit calls OnHit (0x{:X}) at 0x{:X}; may do damage: slot {} or 0x{:X}; boosts: +0x{:X}, slot {} or 0x{:X}",
+        Rva(OutCalls.OnHitFunction), Rva(OutCalls.OnHit), OutCalls.CanDealDamageIndex, Rva(OutCalls.CanDealDamage), OutCalls.BoostOffset, OutCalls.IsBoostingIndex, Rva(OutCalls.IsBoosting));
+    return true;
+}
+
+bool Finder::ResolveFerretSmashedThroughLive(FFerretSmashedThroughCalls& OutCalls)
+{
+    const FName EventName(L"SmashedThroughBuildingPiece", FNAME_Find);
+    void** const VehicleVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle");
+    void** const PlaneVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaFerretVehicle");
+    // Has an event of that name too.
+    void** const QuadVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaAntelopeVehicle");
+    // The event's thunk loads its name: mov rdx, [rip+Name].
+    const auto LoadsEventName = [&EventName](uintptr_t Instruction)
+    {
+        const void* const Name = BodyIs(Instruction, { 0x48, 0x8B, 0x15 }) ? reinterpret_cast<const void*>(RelativeTarget(Instruction, 3, 7)) : nullptr;
+        return Name && IsReadable(Name, sizeof(FName)) && *static_cast<const FName*>(Name) == EventName;
+    };
+    const auto CallsReturnFalse = [](uintptr_t Instruction) { return Byte(Instruction) == 0xE8 && BodyIs(RelativeTarget(Instruction, 1, 5), { 0x32, 0xC0, 0xC3 }); };
+    for (int32_t Index = 0; VehicleVTable && PlaneVTable && !EventName.IsNone() && !OutCalls.AddImpact && !OutCalls.SmashedThroughBuildingPiece && Index < 0x400; ++Index)
+    {
+        const uintptr_t Entry = VTableEntry(PlaneVTable, Index);
+        // The table's end: what follows is another class's.
+        if ((!Entry && !IsCoreFunction(reinterpret_cast<uintptr_t>(PlaneVTable[Index]))) || PlaneVTable + Index == QuadVTable)
+        {
+            break;
+        }
+        if (!Entry || PlaneVTable[Index] == VehicleVTable[Index])
+        {
+            continue;
+        }
+        // 12.00+: HandleSmashedThroughBuildingPiece, AddImpact(CachedSpeed * scale, ImpactNormal, 0, true) and the event as its tail
+        // jump (12.61 0x18DE6A0, the call at 0x18DE6EA; 13.00 0x1CE0B60, 0x1CE0BAA; 21.40 0x148E187A0). 12.00's (0x176C5C0) is the
+        // tail jump alone.
+        static constexpr size_t MaxInstructions = 0x30;
+        if (TraceFind(Entry, MaxInstructions, LoadsEventName))
+        {
+            OutCalls.HandleSmashedThroughBuildingPieceIndex = Index;
+            OutCalls.AddImpact = reinterpret_cast<uint8_t*>(TraceFind(Entry, MaxInstructions, CallsReturnFalse));
+            break;
+        }
+        // 7.00 to 11.31: inside the hit handler (7.40 slot 0x14A, 0xD11FF0; 8.51 0x153, 0xF47250; 9.41 0x13A, 0x1109BB0; 10.40 0x13B,
+        // 0x116E8D0; 11.31 0x141, 0x14BADA0). The event is called first (7.40 0xD132DC, 9.41 0x110AF02), AddImpact right behind it
+        // (8.51 0xF48403, 10.40 0x116FB26, 11.31 0x14BBF80), but not on 7.40 and 9.41.
+        const std::vector<std::pair<uintptr_t, uintptr_t>> Calls = DecodedDirectCalls(Entry);
+        for (size_t Event = 0; Event < Calls.size() && !OutCalls.SmashedThroughBuildingPiece; ++Event)
+        {
+            const auto& [Call, Target] = Calls[Event];
+            const uintptr_t End = FunctionStart(Target) == Target ? FunctionEnd(Target) : 0;
+            bool bEvent = false;
+            for (uintptr_t Load = End > Target && End - Target < 0x100 ? FindInstruction(Target, End, { 0x48, 0x8B, 0x15 }) : 0; Load && !bEvent; Load = FindInstruction(Load + 1, End, { 0x48, 0x8B, 0x15 }))
+            {
+                bEvent = LoadsEventName(Load);
+            }
+            if (bEvent)
+            {
+                OutCalls.SmashedThroughBuildingPiece = reinterpret_cast<uint8_t*>(Call);
+                OutCalls.SmashedThroughBuildingPieceFunction = reinterpret_cast<void*>(Target);
+                const uintptr_t Next = Event + 1 < Calls.size() ? Calls[Event + 1].first : 0;
+                OutCalls.AddImpact = Next > Call && Next - Call < 0x48 && CallsReturnFalse(Next) ? reinterpret_cast<uint8_t*>(Next) : nullptr;
+            }
+        }
+    }
+    if (OutCalls.HandleSmashedThroughBuildingPieceIndex < 0 && !OutCalls.SmashedThroughBuildingPiece)
+    {
+        Log::Error(L"Finder: the plane's AFortAthenaVehicle::AddImpact call not found, it takes no damage from the buildings it flies through");
+        return false;
+    }
+    const auto Rva = [](const void* Address) { return Address ? reinterpret_cast<uintptr_t>(Address) - ImageBase() : 0; };
+    Log::Info(L"Finder: the plane calls AFortAthenaVehicle::AddImpact at 0x{:X}, SmashedThroughBuildingPiece (0x{:X}) at 0x{:X}; HandleSmashedThroughBuildingPiece slot {}", Rva(OutCalls.AddImpact),
+        Rva(OutCalls.SmashedThroughBuildingPieceFunction), Rva(OutCalls.SmashedThroughBuildingPiece), OutCalls.HandleSmashedThroughBuildingPieceIndex);
     return true;
 }
 
@@ -18557,6 +21714,7 @@ uint8_t* Finder::PawnDiedInventoryDropCall()
             // A virtual call names DropItemsOnPawnDestruction's slot; ShouldDropItemsBasedOnTags is the next (21.40's
             // order). Its body opens by testing the reason (11.20 0x1C41038: test edx, edx; a Logout always drops).
             const int32_t DropSlot = Byte(StubCalls[0]) == 0xFF ? VirtualSlot(StubCalls[0]) : -1;
+            Natives::AFortPlayerController_DropItemsOnPawnDestructionIndex = DropSlot;
             const uintptr_t TagCheck = DropSlot >= 0 ? VTableEntry(ZoneVTable, DropSlot + 1) : 0;
             if (TagCheck && reinterpret_cast<void*>(TagCheck) != Natives::SharedEmptyFunction && FindInstruction(TagCheck, TagCheck + 0x30, { 0x85, 0xD2 }))
             {
@@ -18576,9 +21734,12 @@ uint8_t* Finder::PawnPendingDestroyLogoutDropCall()
     // vtable, Athena's override 0x1900F40 ends in it): on the authority, when the controller is disconnecting (or has no
     // connection) it calls DropItemsOnPawnDestruction(Logout, the pawn's tags, the pawn, &bool) before Super, at
     // 0x225202C: mov edx, 1; call [rax+1B58h], the slot every controller fills with the shared empty function. Its only
-    // other Logout call (0x1D9AFCE, lea edx, [r9+1]) isn't a controller function. Looked for in the controller's own
-    // vtable functions: a virtual call to the drop's slot right after mov edx, 1.
-    const int32_t DropSlot = Natives::AFortPlayerController_ShouldDropItemsBasedOnTagsIndex - 1;
+    // other Logout call (0x1D9AFCE, lea edx, [r9+1]) is the game state's (OnNetCleanupForPlayerLogoutDropCall). Looked
+    // for in the controller's own vtable functions: a virtual call to the drop's slot right after mov edx, 1.
+    // 4.1 (0xF852F8), 5.41 (0x11C9E52) and 6.00 (0x121A602) make the same call, but no tag check follows the drop's slot
+    // there (0x2E4, 0x315, 0x319) to confirm it, so the slot is the death handler's own call's.
+    const bool bTagCheck = Natives::AFortPlayerController_ShouldDropItemsBasedOnTagsIndex > 0;
+    const int32_t DropSlot = bTagCheck ? Natives::AFortPlayerController_ShouldDropItemsBasedOnTagsIndex - 1 : Natives::AFortPlayerController_DropItemsOnPawnDestructionIndex;
     void** ZoneVTable = DropSlot > 0 ? CdoVTable(L"/Script/FortniteGame.FortPlayerControllerZone") : nullptr;
     if (!ZoneVTable)
     {
@@ -18608,7 +21769,63 @@ uint8_t* Finder::PawnPendingDestroyLogoutDropCall()
         Log::Info(L"Finder: AFortPlayerController::PawnPendingDestroy's stripped logout drop not found ({} candidates for slot 0x{:X}), a leaving player's bDropOnLogout items go with them", Sites.size(), DropSlot);
         return nullptr;
     }
-    Log::Info(L"Finder: AFortPlayerController::PawnPendingDestroy's logout drop is stripped at 0x{:X} (slot 0x{:X})", Sites[0] - Finder::ImageBase(), DropSlot);
+    Log::Info(L"Finder: AFortPlayerController::PawnPendingDestroy's logout drop is stripped at 0x{:X} (slot 0x{:X}, from {})", Sites[0] - Finder::ImageBase(), DropSlot,
+        bTagCheck ? L"the tag check after it" : L"the death drop's call");
+    return reinterpret_cast<uint8_t*>(Sites[0]);
+}
+
+// Whether the virtual call at Site is made on the function's first parameter after this (rdx), kept in a register till then:
+// mov reg, rdx; mov rax, [rdx]; mov rcx, reg right before call [rax+slot].
+static bool IsCalledOnParameter(uintptr_t Function, uintptr_t Site)
+{
+    if (Site < Function + 3 || (Byte(Site - 3) & 0xFE) != 0x48 || Byte(Site - 2) != 0x8B || (Byte(Site - 1) & 0xF8) != 0xC8 || Byte(Site + 1) != 0x90)
+    {
+        return false;
+    }
+    const int32_t Register = (Byte(Site - 3) & 1) << 3 | (Byte(Site - 1) & 7);
+    const uintptr_t Copy = FindInstruction(Function, Site - 3, { 0x48 | (Register >> 3 << 2), 0x8B, 0xC2 | ((Register & 7) << 3) });
+    return FindInstruction(Copy, Site - 3, { 0x48, 0x8B, 0x02 }) != 0;
+}
+
+uint8_t* Finder::OnNetCleanupForPlayerLogoutDropCall()
+{
+    // AFortGameStateZone::OnNetCleanupForPlayer (21.40 slot 361, 0x149E92560; 9.41 slot 0x136, 0x1517080; 12.21 0x1D9AF90),
+    // which AFortPlayerController::OnNetCleanup calls (9.41 0x1960750): DropItemsOnPawnDestruction(Logout, no tags, no pawn,
+    // &bool) and nothing else, a function of 0x67 bytes. Looked for in the game state's own vtable: the drop's slot, called
+    // on the function's own parameter, the controller (another class has another function in that slot), with a null pawn
+    // and Logout: xor r9d, r9d; lea edx, [r9+1]. The images of 7.40 to 14.00 read have the same bytes but for the slot.
+    const int32_t DropSlot = Natives::AFortPlayerController_ShouldDropItemsBasedOnTagsIndex - 1;
+    void** ZoneVTable = DropSlot > 0 ? CdoVTable(L"/Script/FortniteGame.FortGameStateZone") : nullptr;
+    if (!ZoneVTable)
+    {
+        return nullptr;
+    }
+    std::vector<uintptr_t> Sites;
+    for (int32_t Slot = 0; Slot < 0x300; ++Slot)
+    {
+        const uintptr_t Function = VTableEntry(ZoneVTable, Slot);
+        if (!Function || reinterpret_cast<void*>(Function) == Natives::SharedEmptyFunction || Finder::FunctionStart(Function) != Function)
+        {
+            continue;
+        }
+        const uintptr_t End = Finder::FunctionEnd(Function);
+        const uintptr_t Site = End > Function && End - Function < 0x100 ? FindVirtualCall(Function, End) : 0;
+        if (!Site || VirtualSlot(Site) != DropSlot || !IsCalledOnParameter(Function, Site))
+        {
+            continue;
+        }
+        const uintptr_t NullPawn = FindInstruction(Function, Site, { 0x45, 0x33, 0xC9 });
+        if (FindInstruction(NullPawn, Site, { 0x41, 0x8D, 0x51, 0x01 }) && std::find(Sites.begin(), Sites.end(), Site) == Sites.end())
+        {
+            Sites.push_back(Site);
+        }
+    }
+    if (Sites.size() != 1)
+    {
+        Log::Info(L"Finder: AFortGameStateZone::OnNetCleanupForPlayer's stripped logout drop not found ({} candidates for slot 0x{:X})", Sites.size(), DropSlot);
+        return nullptr;
+    }
+    Log::Info(L"Finder: AFortGameStateZone::OnNetCleanupForPlayer's logout drop is stripped at 0x{:X} (slot 0x{:X})", Sites[0] - Finder::ImageBase(), DropSlot);
     return reinterpret_cast<uint8_t*>(Sites[0]);
 }
 
@@ -18647,14 +21864,11 @@ uint8_t* Finder::StartGhostModeGiveItemCall()
     return reinterpret_cast<uint8_t*>(StubCalls[0]);
 }
 
-uint8_t* Finder::SpawnBotCosmeticLoadoutCall(uint8_t OverrideMask)
+// The stripped fill of a bot's loadout from its BotData in the UFortServerBotManagerAthena function FunctionPath names:
+// a call to a stub within 24 bytes of a `test r8b/dl/cl, OverrideMask` (bOverrideCharacterCustomization).
+static uint8_t* BotManagerCosmeticLoadoutCall(const wchar_t* FunctionPath, const wchar_t* FunctionName, uint8_t OverrideMask)
 {
-    // 11.31's UFortServerBotManagerAthena::SpawnBot (0x162C4D0, from its exec 0x24A6340): `test dl, 8` (the BotData's
-    // bOverrideCharacterCustomization), then rcx = BotData, rdx = the spawned pawn, r8 = a local FFortAthenaLoadout, and
-    // a call to the shared empty function (0x162C838). The local then goes to the configure step as its loadout. 11.40
-    // (0x18B2D00, call 0x18B3059 after `test cl, 20h`) and 11.50 (0x16EB160, call 0x16EB4F4 after `test r8b, 20h`)
-    // are the same. 11.00 has no call: it passes CharacterCustomization's loadout to the configure step itself.
-    UFunction* SpawnBot = OverrideMask ? FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortServerBotManagerAthena:SpawnBot") : nullptr;
+    UFunction* SpawnBot = OverrideMask ? FindObject<UFunction>(nullptr, FunctionPath) : nullptr;
     const uintptr_t ExecCall = SpawnBot ? reinterpret_cast<uintptr_t>(Finder::ImplementationCall(SpawnBot)) : 0;
     const uintptr_t Implementation = ExecCall && Byte(ExecCall) == 0xE8 ? Finder::RelativeTarget(ExecCall, 1, 5) : 0;
     if (!Implementation || Finder::FunctionStart(Implementation) != Implementation)
@@ -18680,12 +21894,32 @@ uint8_t* Finder::SpawnBotCosmeticLoadoutCall(uint8_t OverrideMask)
     }
     if (Sites.size() != 1)
     {
-        Log::Info(L"Finder: UFortServerBotManagerAthena::SpawnBot (0x{:X}) has no stripped BotData loadout call ({} candidates)", Implementation - Finder::ImageBase(), Sites.size());
+        Log::Info(L"Finder: UFortServerBotManagerAthena::{} (0x{:X}) has no stripped BotData loadout call ({} candidates)", FunctionName, Implementation - Finder::ImageBase(), Sites.size());
         return nullptr;
     }
-    Log::Info(L"Finder: UFortServerBotManagerAthena::SpawnBot (0x{:X}) fills the BotData's loadout with a stripped call at 0x{:X}", Implementation - Finder::ImageBase(),
+    Log::Info(L"Finder: UFortServerBotManagerAthena::{} (0x{:X}) fills the BotData's loadout with a stripped call at 0x{:X}", FunctionName, Implementation - Finder::ImageBase(),
         Sites[0] - Finder::ImageBase());
     return reinterpret_cast<uint8_t*>(Sites[0]);
+}
+
+uint8_t* Finder::SpawnBotCosmeticLoadoutCall(uint8_t OverrideMask)
+{
+    // 11.31's UFortServerBotManagerAthena::SpawnBot (0x162C4D0, from its exec 0x24A6340): `test dl, 8` (the BotData's
+    // bOverrideCharacterCustomization), then rcx = BotData, rdx = the spawned pawn, r8 = a local FFortAthenaLoadout, and
+    // a call to the shared empty function (0x162C838). The local then goes to the configure step as its loadout. 11.40
+    // (0x18B2D00, call 0x18B3059 after `test cl, 20h`) and 11.50 (0x16EB160, call 0x16EB4F4 after `test r8b, 20h`)
+    // are the same. 11.00 has no call: it passes CharacterCustomization's loadout to the configure step itself.
+    return BotManagerCosmeticLoadoutCall(L"/Script/FortniteGame.FortServerBotManagerAthena:SpawnBot", L"SpawnBot", OverrideMask);
+}
+
+uint8_t* Finder::SpawnAICosmeticLoadoutCall(uint8_t OverrideMask)
+{
+    // The same call in UFortServerBotManagerAthena::SpawnAI, the AISpawnerData spawn (12.61 0xFFFF80099AA7B980, from its exec
+    // 0xFFFF80099BAF6C30 only): `test cl, 8`, rcx = the spawner data's BotData, rdx = the spawned pawn, r8 = a local
+    // FFortAthenaLoadout, r9 = the empty FGameplayTag (the PredefinedCosmeticSetTag of its default runtime data), and a call
+    // to the shared empty function at 0xFFFF80099AA7BE1B; the local goes on as the loadout when the bit is set. 12.00 has
+    // no SpawnAI; 13.00's (0xFFFF8008CA495B20) has no stub call.
+    return BotManagerCosmeticLoadoutCall(L"/Script/FortniteGame.FortServerBotManagerAthena:SpawnAI", L"SpawnAI", OverrideMask);
 }
 
 // The calls to the stripped UFortKismetLibrary::K2_SpawnPickupInWorld in a mutator's own overrides that read its
@@ -18771,6 +22005,27 @@ uint8_t* Finder::GameFeaturePluginManagerStateChangedFeatureSite(uint8_t Fronten
     return Found ? reinterpret_cast<uint8_t*>(Found + 2) : nullptr;
 }
 
+ptrdiff_t Finder::GameFeaturePluginManagerWaitingPass(const uint8_t* StateChangedSite)
+{
+    // 15.00 (CL-14835335 0x27A9997): cmp byte ptr [rbx+0E8h], 0; jz; xor edx, edx; mov byte ptr [rbx+0E8h], 0. The pass of
+    // the hotfixable ones (dl 1, +0xE9) comes after it.
+    const uintptr_t Site = reinterpret_cast<uintptr_t>(StateChangedSite);
+    const uintptr_t End = Site ? Finder::FunctionEnd(Finder::FunctionStart(Site)) : 0;
+    const uintptr_t Test = End ? FindInstruction(Site, (std::min)(End, Site + 0x40), { 0x80, -1, -1, -1, 0x00, 0x00, 0x00, 0x74, -1, 0x33, 0xD2, 0xC6 }) : 0;
+    const uint8_t* const Bytes = reinterpret_cast<const uint8_t*>(Test);
+    if (!Test || (Bytes[1] & 0xF8) != 0xB8)
+    {
+        return 0;
+    }
+    const int32_t Offset = *reinterpret_cast<const int32_t*>(Bytes + 2);
+    return *reinterpret_cast<const int32_t*>(Bytes + 13) == Offset ? Offset : 0;
+}
+
+void* Finder::GameFeaturePluginManagerLoadBuiltIn()
+{
+    return reinterpret_cast<void*>(GameFeaturePluginManagerLoad());
+}
+
 uint8_t* Finder::PawnPendingDestroyRemovalCall()
 {
     // The call is the first after the log line (CL-10082788 0x138BDBA, CL-9380822 0x124D52A: mov rdx, PlayerController; mov rcx,
@@ -18788,6 +22043,39 @@ uint8_t* Finder::PawnPendingDestroyRemovalCall()
         }
     }
     return nullptr;
+}
+
+uint8_t* Finder::FixupInvalidRespawnStatsRemovalCall()
+{
+    // StartRespawnInvalidationWatcher (12.61 0xFFFF80099AA1B780, 12.00 0xFFFF8008903F8C40, 11.31 0xFFFF8008916C21B0, 10.40
+    // CL-9380822 0x125AB50, 9.41 0xFFFF8009861FBBE0) begins "lea rax, RespawnInvalidationWatcher" for the timer's delegate;
+    // the watcher (12.61 0xFFFF80099AA0DD60) ends on FixupInvalidRespawnStats (0xFFFF80099A9FC210) when the game state's
+    // IsRespawningAllowed says no. Its one stub call is "mov rdx, rbx; mov rcx, rdi; call" (12.61 0xFFFF80099A9FC2BC, 12.00
+    // 0xFFFF8008903DBCEC, 11.31 0xFFFF8008916A6B13, 10.40 0xFFFF800893C030A3, 9.41 0xFFFF8009861E8053). 9.41 has no
+    // FixupInvalidRespawnVisuals log line to find it by, so it is read from the start Core already calls.
+    const uintptr_t Start = reinterpret_cast<uintptr_t>(Natives::AFortPlayerControllerAthena_StartRespawnInvalidationTimer);
+    const std::vector<std::pair<uintptr_t, uintptr_t>> Taken = Start ? Finder::DecodedAddressesTaken(Start) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    const uintptr_t Watcher = !Taken.empty() && IsInText(Taken[0].second) && Finder::FunctionStart(Taken[0].second) == Taken[0].second ? Taken[0].second : 0;
+    const std::vector<std::pair<uintptr_t, uintptr_t>> Branches = Watcher ? Finder::DecodedDirectBranches(Watcher) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    const uintptr_t Fixup = !Branches.empty() && Branches.back().second != Watcher && IsInText(Branches.back().second)
+        && Finder::FunctionStart(Branches.back().second) == Branches.back().second ? Branches.back().second : 0;
+    uintptr_t Found = 0;
+    int32_t StubCalls = 0;
+    for (const auto& [Site, Target] : Fixup ? Finder::DecodedDirectCalls(Fixup) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (!Finder::IsStubFunction(Target))
+        {
+            continue;
+        }
+        ++StubCalls;
+        // mov rdx, r64; mov rcx, r64 (REX.W 8B, mod 11, reg rdx then rcx): the game mode and the controller.
+        if ((Byte(Site - 6) & 0xFE) == 0x48 && Byte(Site - 5) == 0x8B && (Byte(Site - 4) & 0xF8) == 0xD0
+            && (Byte(Site - 3) & 0xFE) == 0x48 && Byte(Site - 2) == 0x8B && (Byte(Site - 1) & 0xF8) == 0xC8)
+        {
+            Found = Site;
+        }
+    }
+    return StubCalls == 1 && Found ? reinterpret_cast<uint8_t*>(Found) : nullptr;
 }
 
 std::vector<uint8_t*> Finder::ClearAreaCalls()
@@ -19100,7 +22388,14 @@ static uintptr_t GadgetDataFunction(const wchar_t* Text, bool bRemove)
     const UProperty* PriorityProperty = Class ? Class->FindPropertyByName(FName(L"GadgetPriority", FNAME_Find)) : nullptr;
     const int32_t PriorityOffset = PriorityProperty ? PriorityProperty->GetOffset_ForInternal() : -1;
     void** VTable = CdoVTable(L"/Script/FortniteGame.FortGadgetItemDefinition");
-    if (PriorityOffset <= 0 || !VTable)
+    if (PriorityOffset <= 0)
+    {
+        // Builds before 6.00 (no GadgetPriority yet) misspell both lines: 4.1 0xD43BA0, 5.41.
+        Found[0] = FunctionOf(L"UFortGadgetItemDefinition::ApplyGadgetData - Applying Gadget Data for Gadet Item [%s]!");
+        Found[1] = FunctionOf(L"UFortGadgetItemDefinition::RemoveGadgetData - Removing Gadget Data for Gadet Item [%s]!");
+        return Found[bRemove ? 1 : 0];
+    }
+    if (!VTable)
     {
         return 0;
     }
@@ -19225,6 +22520,104 @@ Finder::FGadgetOverrideCalls Finder::GadgetOverrideCalls(ptrdiff_t GadgetPriorit
     return Calls;
 }
 
+// Where a function takes the address of the stripped handler 11.00 on binds (Finder::GadgetTrackedAttributeBind).
+static std::vector<uintptr_t> PayloadLeas(uintptr_t Candidate)
+{
+    std::vector<uintptr_t> Found;
+    for (const auto& [Lea, Taken] : Finder::DecodedAddressesTaken(Candidate))
+    {
+        const uint8_t* Body = reinterpret_cast<const uint8_t*>(Taken);
+        const bool bFreesName = IsInText(Taken) && IsInText(Taken + 12) && Body[0] == 0x49 && Body[1] == 0x8B && Body[2] == 0x09 && Body[3] == 0x48 && Body[4] == 0x85
+            && Body[5] == 0xC9 && Body[6] == 0x0F && Body[7] == 0x85 && Body[12] == 0xC3;
+        // 12.10 on, FGameplayAttribute has a field path, whose array is freed too: 12.61 (CL-13498980), 13.00 0x281A520,
+        // 13.20 0x28AF030 and 13.30 0x29238A0: mov rcx, [r9+20h]; ...; call Free; mov rcx, [rbx]; ...; jmp Free.
+        if (bFreesName || Finder::FreesArgumentsOnly(Taken))
+        {
+            Found.push_back(Lea);
+        }
+    }
+    return Found;
+}
+
+bool Finder::GadgetTrackedAttributeBindOfInterface(FGadgetTrackedAttributeBind& Bind, void** InventoryOwnerVTable)
+{
+    // 14.30 (CL-14456520): ApplyGadgetData's calls are IFortInventoryOwnerInterface's virtuals, which the player's and the AI's
+    // controllers implement. ApplyGadgetItemAttributeSet (0x27C1FC0) asks the owner whether the item is applied (+0xC0,
+    // 0x20B2610: add rcx, 2380h, the set in the interface's terms), adds it (+0xB0, 0x20A6B20, the same set) and has it bind
+    // the handler (+0x110, 0x2B02E80: lea rax, 0x27D2EA0, which only frees the payload).
+    int32_t Binders = 0;
+    TArray<int32_t> Members;
+    TArray<int32_t> Sets;
+    TArray<uintptr_t> Seen;
+    for (const int32_t Displacement : Finder::DecodedVirtualCallDisplacements(Bind.Function))
+    {
+        // Past the destructor, _getUObject and a soft pointer's +0x10; the interface has 47 virtuals, the item's +0x490 isn't one.
+        const uintptr_t Target = Displacement > 0x10 && Displacement < 47 * 8 && Displacement % 8 == 0 ? reinterpret_cast<uintptr_t>(InventoryOwnerVTable[Displacement / 8]) : 0;
+        if (!Target || Seen.Contains(Target) || !IsInText(Target) || Finder::FunctionStart(Target) != Target)
+        {
+            continue;
+        }
+        Seen.Add(Target);
+        const std::vector<uintptr_t> Leas = PayloadLeas(Target);
+        if (Leas.size() == 1)
+        {
+            Bind.Lea = reinterpret_cast<uint8_t*>(Leas.front());
+            ++Binders;
+        }
+        if (const uintptr_t Add = FindInstruction(Target, Target + 0x10, { 0x48, 0x81, 0xC1, -1, -1, -1, -1 }))
+        {
+            const int32_t Member = *reinterpret_cast<const int32_t*>(Add + 3);
+            if (Members.Contains(Member))
+            {
+                Sets.AddUnique(Member);
+            }
+            Members.Add(Member);
+        }
+    }
+    if (Binders != 1 || Sets.Num() != 1)
+    {
+        Bind.Lea = nullptr;
+        return false;
+    }
+    Bind.ItemInstanceIds = Sets[0];
+    Bind.bItemGuidSet = true;
+    Bind.bAttributePayload = true;
+    Log::Info(L"Finder: ApplyGadgetItemAttributeSet (0x{:X}) has the inventory owner bind the stripped tracked attribute handler at 0x{:X}, the applied gadgets at the interface's +0x{:X}",
+        Bind.Function - Finder::ImageBase(), reinterpret_cast<uintptr_t>(Bind.Lea) - Finder::ImageBase(), Bind.ItemInstanceIds);
+    return true;
+}
+
+uint8_t* Finder::GadgetDropAllItemsCall(int32_t DropAllOnEquipOffset, uint8_t DropAllOnEquipMask)
+{
+    // 8.51 (0x144F11D), on the authority and for an AFortPlayerControllerZone: test byte ptr [r14+874h], 4; jz <past the
+    // call>; ... call [rax+398h] (the item's definition); xor r8d, r8d; mov rdx, rax; mov rcx, rdi (the controller);
+    // call <empty>. The same from 7.40 to 14.20; 11.31 on also passes r9d = 0 and [rsp+20h] = 1.
+    uint8_t* Site = nullptr;
+    const uintptr_t Function = GadgetDataFunction(L"UFortGadgetItemDefinition::ApplyGadgetData - Applying Gadget Data for Gadget Item [%s]!", false);
+    for (const auto& [Call, Target] : Function ? Finder::DecodedDirectCalls(Function) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (!Finder::IsStubFunction(Target))
+        {
+            continue;
+        }
+        for (uintptr_t At = Call - FMath::Min<uintptr_t>(Call - Function, 0x40); At + 9 <= Call; ++At)
+        {
+            // test byte ptr [reg+disp32], imm8; jz rel8
+            if (Byte(At) == 0xF6 && (Byte(At + 1) & 0xF8) == 0x80 && (Byte(At + 1) & 7) != 4 && *reinterpret_cast<const int32_t*>(At + 2) == DropAllOnEquipOffset
+                && Byte(At + 6) == DropAllOnEquipMask && Byte(At + 7) == 0x74 && At + 9 + Byte(At + 8) == Call + 5)
+            {
+                if (Site)
+                {
+                    return nullptr;
+                }
+                Site = reinterpret_cast<uint8_t*>(Call);
+                break;
+            }
+        }
+    }
+    return Site;
+}
+
 Finder::FGadgetTrackedAttributeBind Finder::GadgetTrackedAttributeBind(ptrdiff_t TrackedAttributesOffset, bool bSingleItemGuid)
 {
     // UFortGadgetItemDefinition::ApplyGadgetData (7.20 0x111B1C0), on the authority and for a gadget whose AttributeSet
@@ -19282,21 +22675,6 @@ Finder::FGadgetTrackedAttributeBind Finder::GadgetTrackedAttributeBind(ptrdiff_t
             }
         }
     }
-    // The stripped handler 11.00 on binds, below.
-    const auto PayloadLeas = [](uintptr_t Candidate)
-    {
-        std::vector<uintptr_t> Found;
-        for (const auto& [Lea, Taken] : Finder::DecodedAddressesTaken(Candidate))
-        {
-            const uint8_t* Body = reinterpret_cast<const uint8_t*>(Taken);
-            if (IsInText(Taken) && IsInText(Taken + 12) && Body[0] == 0x49 && Body[1] == 0x8B && Body[2] == 0x09 && Body[3] == 0x48 && Body[4] == 0x85
-                && Body[5] == 0xC9 && Body[6] == 0x0F && Body[7] == 0x85 && Body[12] == 0xC3)
-            {
-                Found.push_back(Lea);
-            }
-        }
-        return Found;
-    };
     // 11.20 (CL-10297577 0x1C52BE0) reads the Num through r13 again (cmp dword ptr [r13+7A0h], 0), and another of
     // ApplyGadgetData's calls (0xA35040, the ability system's) reads something at the same offset plainly and binds nothing.
     if (Candidates == 1 && Leas.empty() && PayloadLeas(Function).empty())
@@ -19313,6 +22691,25 @@ Finder::FGadgetTrackedAttributeBind Finder::GadgetTrackedAttributeBind(ptrdiff_t
             }
         }
         Function = Binders == 1 ? Binder : Function;
+    }
+    // 13.40 (CL-14113327): two of the calls read something at that offset plainly; ApplyGadgetItemAttributeSet (0x29A2200,
+    // cmp dword ptr [r15+860h], 0) is the one that binds the handler.
+    if (Candidates > 1)
+    {
+        TArray<uintptr_t> Binders;
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(ApplyGadgetData))
+        {
+            if (IsInText(Target) && Finder::FunctionStart(Target) == Target && Finder::ReadsMemberAt(Target, TrackedAttributesNum, false) && !PayloadLeas(Target).empty())
+            {
+                Binders.AddUnique(Target);
+            }
+        }
+        if (Binders.Num() == 1)
+        {
+            Function = Binders[0];
+            Leas.clear();
+            Candidates = 1;
+        }
     }
     if (Candidates != 1)
     {
@@ -19332,8 +22729,7 @@ Finder::FGadgetTrackedAttributeBind Finder::GadgetTrackedAttributeBind(ptrdiff_t
     }
     if (Leas.empty())
     {
-        Log::Info(L"Finder: AFortPlayerControllerZone::ApplyGadgetItemAttributeSet (0x{:X}) binds no stripped handler: the tracked attributes' handler is native in this build",
-            Function - Finder::ImageBase());
+        Bind.Function = Function;
         return Bind;
     }
     if (Leas.size() != 1)
@@ -19486,6 +22882,28 @@ static bool ChecksIsDBNOBefore(uintptr_t Call, ptrdiff_t IsDBNOOffset)
     return false;
 }
 
+// The stripped calls made behind a bIsDBNO check in the functions Caller calls (the force revives), each with the function it stands in.
+static void GatherForceReviveCalls(uintptr_t Caller, ptrdiff_t IsDBNOOffset, TArray<uintptr_t>& Functions, TArray<uintptr_t>& StubCalls)
+{
+    TArray<uintptr_t> Seen;
+    for (const auto& [Site, Callee] : Finder::DecodedDirectCalls(Caller))
+    {
+        if (!IsInText(Callee) || Finder::FunctionStart(Callee) != Callee || Seen.Contains(Callee))
+        {
+            continue;
+        }
+        Seen.Add(Callee);
+        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Callee))
+        {
+            if (Finder::IsStubFunction(Target) && ChecksIsDBNOBefore(Call, IsDBNOOffset) && !StubCalls.Contains(Call))
+            {
+                Functions.Add(Callee);
+                StubCalls.Add(Call);
+            }
+        }
+    }
+}
+
 uint8_t* Finder::EndGamePhaseForceReviveCall(ptrdiff_t IsDBNOOffset)
 {
     // 11.30 (CL-10708866): StartEndGamePhase (0x1547FF0, "%s won the match!") and the team win's check (0x15135C0, after
@@ -19499,25 +22917,9 @@ uint8_t* Finder::EndGamePhaseForceReviveCall(ptrdiff_t IsDBNOOffset)
     {
         return nullptr;
     }
-    TArray<uintptr_t> Seen;
     TArray<uintptr_t> Shared;
     TArray<uintptr_t> StubCalls;
-    for (const auto& [Site, Callee] : Finder::DecodedDirectCalls(StartEndGamePhase))
-    {
-        if (!IsInText(Callee) || Finder::FunctionStart(Callee) != Callee || Seen.Contains(Callee))
-        {
-            continue;
-        }
-        Seen.Add(Callee);
-        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Callee))
-        {
-            if (Finder::IsStubFunction(Target) && ChecksIsDBNOBefore(Call, IsDBNOOffset))
-            {
-                Shared.Add(Callee);
-                StubCalls.Add(Call);
-            }
-        }
-    }
+    GatherForceReviveCalls(StartEndGamePhase, IsDBNOOffset, Shared, StubCalls);
     if (StubCalls.Num() != 1)
     {
         // Builds before the win's revive have no such call.
@@ -19558,34 +22960,62 @@ uint8_t* Finder::ButterflyEventForceReviveCall(ptrdiff_t IsDBNOOffset)
         }
     }
 
-    const auto ComparesDBNO = [IsDBNOOffset](uintptr_t Call) { return ChecksIsDBNOBefore(Call, IsDBNOOffset); };
-    std::vector<uintptr_t> StubCalls;
-    std::vector<uintptr_t> Seen;
-    uintptr_t Readying = 0;
-    for (const auto& [Site, Callee] : Native ? Finder::DecodedDirectCalls(Native) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    TArray<uintptr_t> Readying;
+    TArray<uintptr_t> StubCalls;
+    if (Native)
     {
-        if (!IsInText(Callee) || Finder::FunctionStart(Callee) != Callee || std::find(Seen.begin(), Seen.end(), Callee) != Seen.end())
-        {
-            continue;
-        }
-        Seen.push_back(Callee);
-        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Callee))
-        {
-            if (Finder::IsStubFunction(Target) && ComparesDBNO(Call))
-            {
-                StubCalls.push_back(Call);
-                Readying = Callee;
-            }
-        }
+        GatherForceReviveCalls(Native, IsDBNOOffset, Readying, StubCalls);
     }
-    if (StubCalls.size() != 1)
+    if (StubCalls.Num() != 1)
     {
         Log::Error(L"Finder: AFortAthenaMutator_ButterflyEvent's stripped ForceReviveFromDBNO was not found (UpdatePawnBroadcasting {}, {} stub calls after a bIsDBNO (+0x{:X}) check), the Butterfly takes downed players to the In-Between still down",
-            Native ? std::format(L"0x{:X}", Native - Finder::ImageBase()) : std::wstring(L"not found"), StubCalls.size(), IsDBNOOffset);
+            Native ? std::format(L"0x{:X}", Native - Finder::ImageBase()) : std::wstring(L"not found"), StubCalls.Num(), IsDBNOOffset);
         return nullptr;
     }
     Log::Info(L"Finder: AFortAthenaMutator_ButterflyEvent::UpdatePawnBroadcasting (0x{:X}) readies each pawn at 0x{:X}, which revives a downed one with the stripped ForceReviveFromDBNO at 0x{:X}",
-        Native - Finder::ImageBase(), Readying - Finder::ImageBase(), StubCalls[0] - Finder::ImageBase());
+        Native - Finder::ImageBase(), Readying[0] - Finder::ImageBase(), StubCalls[0] - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(StubCalls[0]);
+}
+
+uint8_t* Finder::SpecialEventForceReviveCall(ptrdiff_t IsDBNOOffset)
+{
+    // The live events' mutator has a copy of the Butterfly's gathering. While RequestSanitizedPlayers(Count) (10.40
+    // 0x130D3C0) waits for its players, AFortAthenaMutator_SpecialEvent's Tick (0x12FB190) readies each controller's pawn
+    // (0x13141C0 -> 0x130E1B0): out of a remote-controlled pawn, a vehicle and ghost mode, and for a downed pawn
+    // ForceReviveFromDBNO, stripped (0x130E2A7). The same on 8.51 (0x1098515), 9.41, 11.21 and 11.31 (0x16C35D7). From
+    // 12.00 on both mutators share one readying function, so this is the Butterfly's call. 7.40 has no such gathering.
+    // Tick's slot isn't known by name: it is the one override that reaches such a call.
+    void** VTable = IsDBNOOffset > 0 ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_SpecialEvent") : nullptr;
+    void** BaseVTable = VTable ? CdoVTable(L"/Script/FortniteGame.FortAthenaMutator") : nullptr;
+    if (!BaseVTable)
+    {
+        return nullptr;
+    }
+    TArray<uintptr_t> Readying;
+    TArray<uintptr_t> StubCalls;
+    for (int32_t Index = 1; Index < 0x180 && VTableEntry(BaseVTable, Index); ++Index)
+    {
+        const uintptr_t Override = VTableEntry(VTable, Index);
+        if (!Override || Override == VTableEntry(BaseVTable, Index))
+        {
+            continue;
+        }
+        for (const auto& [Site, Callee] : Finder::DecodedDirectCalls(Override))
+        {
+            if (IsInText(Callee) && Finder::FunctionStart(Callee) == Callee)
+            {
+                GatherForceReviveCalls(Callee, IsDBNOOffset, Readying, StubCalls);
+            }
+        }
+    }
+    if (StubCalls.Num() != 1)
+    {
+        Log::Info(L"Finder: AFortAthenaMutator_SpecialEvent's overrides reach {} stripped calls after a bIsDBNO (+0x{:X}) check, its events revive no downed player in this build",
+            StubCalls.Num(), IsDBNOOffset);
+        return nullptr;
+    }
+    Log::Info(L"Finder: AFortAthenaMutator_SpecialEvent readies each pawn for its event at 0x{:X}, which revives a downed one with the stripped ForceReviveFromDBNO at 0x{:X}",
+        Readying[0] - Finder::ImageBase(), StubCalls[0] - Finder::ImageBase());
     return reinterpret_cast<uint8_t*>(StubCalls[0]);
 }
 
@@ -19651,6 +23081,73 @@ uint8_t* Finder::QuickBarChangedWorldManagerCall()
     }
     Log::Info(L"Finder: AFortQuickBars change handler's world manager call is at 0x{:X}", Found - Finder::ImageBase());
     return reinterpret_cast<uint8_t*>(Found);
+}
+
+// AFortAIDirector::BuildInfluenceMap has no strings either. It calls UFortTaggedActorsManager::FindPlacementActors twice in a
+// row with bRemoveOccupied set (mov r9b, 1), for the preferred and then the required tags. That function is stripped down to
+// the removal: it opens with test r9b, r9b / jz to its ret (an intact one doesn't, and is left alone). The manager comes from
+// the one call before them that returns null (xor eax, eax / ret). Found once each in 1.7.2, 5.41, 6.00, 7.40, 8.51, 9.41, 10.40,
+// 11.21, 11.31, 12.00, 12.21, 12.50, 12.61, 13.00 (0x1A423DC, 0x1A42690, 0x1A426CA), 13.20 (0x1AA1D9C, 0x1AA2050, 0x1AA208A)
+// and 13.30 (0x1AF52AC, 0x1AF5560, 0x1AF559A). 4.1's null return is behind a jump and isn't found.
+bool Finder::ResolveInfluenceMapPlacementLive(FInfluenceMapPlacementSites& OutSites)
+{
+    OutSites = {};
+    static const uint8_t RemoveOccupied[] = { 0x41, 0xB1, 0x01 };
+    static const uint8_t OnlyRemoval[] = { 0x45, 0x84, 0xC9, 0x0F, 0x84 };
+    const uint8_t* const TextFirst = reinterpret_cast<const uint8_t*>(Finder::TextBegin());
+    const uint8_t* const TextLast = reinterpret_cast<const uint8_t*>(Finder::TextEnd());
+    uintptr_t PreviousCall = 0;
+    uintptr_t PreviousTarget = 0;
+    uintptr_t First = 0;
+    uintptr_t Second = 0;
+    uintptr_t Find = 0;
+    int32_t Pairs = 0;
+    for (const uint8_t* At = std::search(TextFirst, TextLast, std::begin(RemoveOccupied), std::end(RemoveOccupied)); At != TextLast; At = std::search(At + 1, TextLast, std::begin(RemoveOccupied), std::end(RemoveOccupied)))
+    {
+        const uintptr_t Site = reinterpret_cast<uintptr_t>(At) + sizeof(RemoveOccupied);
+        for (const auto& [Call, Target] : Finder::DirectCalls(Site, FMath::Min(Site + 0x24, Finder::TextEnd())))
+        {
+            if (Target + sizeof(OnlyRemoval) > Finder::TextEnd() || std::memcmp(reinterpret_cast<const void*>(Target), OnlyRemoval, sizeof(OnlyRemoval)) != 0 || Call == PreviousCall)
+            {
+                continue;
+            }
+            if (Target == PreviousTarget && Call - PreviousCall < 0x90)
+            {
+                First = PreviousCall;
+                Second = Call;
+                Find = Target;
+                ++Pairs;
+            }
+            PreviousCall = Call;
+            PreviousTarget = Target;
+        }
+    }
+
+    uintptr_t GetCurrent = 0;
+    int32_t NullCalls = 0;
+    for (const auto& [Call, Target] : Pairs == 1 ? Finder::DirectCalls(First - 0x700, First) : decltype(Finder::DirectCalls(0, 0)){})
+    {
+        // The result is kept: mov r64, rax or mov [rbp+x], rax.
+        const uint8_t* const Next = reinterpret_cast<const uint8_t*>(Call + 5);
+        if ((Next[0] & 0xF8) == 0x48 && (Next[1] == 0x8B || Next[1] == 0x89) && (Finder::BodyIs(Target, { 0x33, 0xC0, 0xC3 }) || Finder::BodyIs(Target, { 0xC2, 0x00, 0x00 })))
+        {
+            GetCurrent = Call;
+            ++NullCalls;
+        }
+    }
+    if (NullCalls != 1)
+    {
+        Log::Info(L"Finder: AFortAIDirector::BuildInfluenceMap's stripped UFortTaggedActorsManager calls not found ({} pairs, {} null calls): the influence map stays empty", Pairs, NullCalls);
+        return false;
+    }
+
+    OutSites.GetCurrentCall = reinterpret_cast<uint8_t*>(GetCurrent);
+    OutSites.FindPlacementActorsCalls[0] = reinterpret_cast<uint8_t*>(First);
+    OutSites.FindPlacementActorsCalls[1] = reinterpret_cast<uint8_t*>(Second);
+    OutSites.FindPlacementActors = reinterpret_cast<void*>(Find);
+    Log::Info(L"Finder: AFortAIDirector::BuildInfluenceMap asks UFortTaggedActorsManager::GetCurrent at 0x{:X} and FindPlacementActors (0x{:X}) at 0x{:X} and 0x{:X}, both stripped, restored", GetCurrent - Finder::ImageBase(),
+        Find - Finder::ImageBase(), First - Finder::ImageBase(), Second - Finder::ImageBase());
+    return true;
 }
 
 // AFortWorldManager::SpawnExplorationActors has no strings. It opens by copying ExplorationActorDistanceRangeMin and Max into
@@ -19846,6 +23343,28 @@ bool Finder::ReachesVirtualSlot(uintptr_t Function, int32_t Slot)
     return false;
 }
 
+bool Finder::HasOutputDeviceLayout(const FOutputDeviceRedirector* Log)
+{
+    // FOutputDeviceRedirector is a device too, and passes what it gets on to the same virtual of each of its devices. The
+    // same on 1.7.2 (0x43DFC48), 4.1, 5.41, 6.00, 7.40, 8.51, 9.41, 10.40, 11.21, 11.31, 12.00 to 12.61 and 13.00 to 14.20
+    // (0x7295F00): 1 Serialize with the time, 2 without (it calls 1), 3 Flush, 4 TearDown, 7 CanBeUsedOnAnyThread, which
+    // PanicFlushThreadedLogs (9, from 6.00 on 10) asks before it flushes a device. 8 is CanBeUsedOnMultipleThreads from 6.00,
+    // where AddOutputDevice asks for it; the redirector's own functions follow on before, and nothing asks a device for them.
+    const uintptr_t* const Virtuals = IsReadable(Log, sizeof(void*)) ? *reinterpret_cast<const uintptr_t* const*>(Log) : nullptr;
+    if (!IsReadable(Virtuals, 11 * sizeof(uintptr_t)) || !ReachesVirtualSlot(Virtuals[2], 1) || !ReachesVirtualSlot(Virtuals[3], 3) || !ReachesVirtualSlot(Virtuals[4], 4))
+    {
+        return false;
+    }
+    for (int32_t Slot = 8; Slot <= 10; ++Slot)
+    {
+        if (ReachesVirtualSlot(Virtuals[Slot], 7) && ReachesVirtualSlot(Virtuals[Slot], 3))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 int32_t Finder::VehicleOnExitVehicleSlot(void** InterfaceVTable, int32_t SeatWeaponEnterSlot)
 {
     // OnEnterVehicle: 9.10 (CL-6573057) AFortAthenaVehicle's interface slot 11 (0x105A5E0) calls the seat's
@@ -19938,6 +23457,32 @@ int32_t Finder::VehicleOnExitVehicleSlot(void** InterfaceVTable, int32_t SeatWea
             }
         }
     }
+    // 13.40 (CL-14113327): OnExitVehicle (21, 0x1E7C8B0) reaches OnPawnEnterSeat's slot as well (its helper 0x257BD10 calls
+    // +0x3F8), so it is one of EnterIndices, and a new function (20, 0x258B320) sits between it and OnEnterVehicle (19,
+    // 0x1E49950, a jmp to 0x1E7C5C0). The two still share direct callees (0x1AD9E80, 0x1E8D530).
+    for (const int32_t EnterIndex : Packed::Changelist() >= 14113327 ? EnterIndices : TArray<int32_t>())
+    {
+        TSet<uintptr_t> EnterCallees;
+        DirectCallees(VTableEntry(InterfaceVTable, EnterIndex), EnterCallees);
+        for (int32_t Index = EnterIndex + 1; Index <= EnterIndex + 2; ++Index)
+        {
+            const uintptr_t Exit = VTableEntry(InterfaceVTable, Index);
+            if (!Exit || !EnterIndices.Contains(Index) || Finder::IsStubFunction(Exit))
+            {
+                continue;
+            }
+            TSet<uintptr_t> ExitCallees;
+            DirectCallees(Exit, ExitCallees);
+            for (const uintptr_t Callee : ExitCallees)
+            {
+                if (EnterCallees.Contains(Callee))
+                {
+                    Log::Info(L"Finder: IFortVehicleInterface::OnEnterVehicle is slot {}, OnExitVehicle slot {}", EnterIndex, Index);
+                    return Index;
+                }
+            }
+        }
+    }
     if (DeepExitIndex >= 0)
     {
         Log::Info(L"Finder: IFortVehicleInterface::OnEnterVehicle is slot {}, OnExitVehicle slot {}", DeepEnterIndex, DeepExitIndex);
@@ -19948,7 +23493,105 @@ int32_t Finder::VehicleOnExitVehicleSlot(void** InterfaceVTable, int32_t SeatWea
     return -1;
 }
 
-int32_t Finder::VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t ExitSlot)
+// Whether a function keeps its first parameter after this (rdx) in rbx, rbp, rsi or rdi and null-checks it there.
+static bool NullChecksKeptParameter(uintptr_t Function)
+{
+    const uintptr_t End = Function ? Finder::FunctionEnd(Function) : Function;
+    const uint8_t* const Code = reinterpret_cast<const uint8_t*>(Function);
+    const int32_t Size = static_cast<int32_t>(End - Function);
+    for (int32_t Copy = 0; Copy + 3 <= FMath::Min(Size, 0x40); ++Copy)
+    {
+        // mov reg, rdx, then test reg, reg.
+        const uint8_t Register = (Code[Copy + 2] >> 3) & 7;
+        if (Code[Copy] != 0x48 || Code[Copy + 1] != 0x8B || (Code[Copy + 2] & 0xC7) != 0xC2 || (Register != 3 && Register < 5))
+        {
+            continue;
+        }
+        const uint8_t Test = static_cast<uint8_t>(0xC0 | (Register << 3) | Register);
+        for (int32_t Site = Copy + 3; Site + 3 <= Size; ++Site)
+        {
+            if (Code[Site] == 0x48 && Code[Site + 1] == 0x85 && Code[Site + 2] == Test)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether a function keeps its first parameter after this (rdx) in a register and calls all these slots on it: mov rcx, reg
+// right before call [rax+slot].
+static bool CallsKeptParameter(uintptr_t Function, std::initializer_list<int32_t> Slots)
+{
+    const uintptr_t End = Finder::FunctionEnd(Function);
+    for (const int32_t Register : { 3, 5, 6, 7, 12, 13, 14, 15 })
+    {
+        // mov reg, rdx, at the start.
+        const uintptr_t Copy = FindInstruction(Function, FMath::Min(End, Function + 0x40), { 0x48 | (Register >> 3 << 2), 0x8B, 0xC2 | ((Register & 7) << 3) });
+        const auto IsCalled = [&](int32_t Slot)
+        {
+            const int32_t Displacement = Slot * static_cast<int32_t>(sizeof(void*));
+            return FindInstruction(Copy, End, { 0x48 | (Register >> 3), 0x8B, 0xC8 | (Register & 7), 0xFF, 0x90, Displacement & 0xFF, Displacement >> 8, 0x00, 0x00 }) != 0;
+        };
+        if (Copy && std::all_of(Slots.begin(), Slots.end(), IsCalled))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Finder::ResolveVehicleShareLive(void** InterfaceVTable)
+{
+    // 10.40 (CL-9380822): the B.R.U.T.E.'s AttemptSharePickupWithAllSeats (0x11B5CD0) counts the riders of the driver's
+    // team, leaves a rider's share of the pickup's primary item in it (GetNumOfItem and AttemptRemoveItem, two and three
+    // slots after GivePickupTo in AFortPickup's vtable, three and four from 13.40: 0x1E9D940) and gives it to each
+    // (GivePickupToOwner, the slot before GivePickupTo). AttemptShareInventoryWithAllSeats is the next slot (0x11B5A40; 21.40
+    // 0x13A and 0x13B): the same with an item entry, given by a building's stripped function (0x11B5C7B). The slot numbers
+    // alone aren't enough: 14.00's seat view limit (0x25D0C70) calls the first three on the vehicle and a controller.
+    const int32_t GiveIndex = Natives::AFortPickup_GivePickupToIndex;
+    if (GiveIndex <= 0 || !Natives::AFortPickup_GivePickupToTakesDestroyPickup)
+    {
+        return false;
+    }
+    int32_t ShareSlot = -1;
+    uint8_t* GiveCall = nullptr;
+    // To the table's end. AFortCharacterVehicle::HookVehicleInterfaceVTables has swapped two slots before these: they are
+    // stepped over. A subclass's table right behind this one repeats the same functions.
+    for (int32_t Slot = 0; VTableEntry(InterfaceVTable, Slot) || IsCoreFunction(reinterpret_cast<uintptr_t>(InterfaceVTable[Slot])); ++Slot)
+    {
+        const uintptr_t SharePickup = VTableEntry(InterfaceVTable, Slot);
+        if (!SharePickup || (!CallsKeptParameter(SharePickup, { GiveIndex - 1, GiveIndex + 2, GiveIndex + 3 })
+            && !CallsKeptParameter(SharePickup, { GiveIndex - 1, GiveIndex + 3, GiveIndex + 4 })))
+        {
+            continue;
+        }
+        uint8_t* const Call = StrippedCallIn(VTableEntry(InterfaceVTable, Slot + 1), &Finder::IsStubFunction);
+        if (!Call || (ShareSlot >= 0 && VTableEntry(InterfaceVTable, ShareSlot) == SharePickup))
+        {
+            continue;
+        }
+        if (ShareSlot >= 0)
+        {
+            Log::Info(L"Finder: two functions look like the B.R.U.T.E.'s AttemptSharePickupWithAllSeats: slots 0x{:X} and 0x{:X}", ShareSlot, Slot);
+            return false;
+        }
+        ShareSlot = Slot;
+        GiveCall = Call;
+    }
+    if (ShareSlot < 0)
+    {
+        return false;
+    }
+    Natives::IFortVehicleInterface_AttemptSharePickupWithAllSeatsIndex = ShareSlot;
+    Natives::IFortVehicleInterface_AttemptShareInventoryWithAllSeatsIndex = ShareSlot + 1;
+    Natives::AFortCharacterVehicle_Ostrich_GiveResourcesCall = GiveCall;
+    Log::Info(L"Finder: the B.R.U.T.E.'s AttemptSharePickupWithAllSeats is slot 0x{:X} (0x{:X}), AttemptShareInventoryWithAllSeats the next (0x{:X})", ShareSlot,
+        VTableEntry(InterfaceVTable, ShareSlot) - Finder::ImageBase(), VTableEntry(InterfaceVTable, ShareSlot + 1) - Finder::ImageBase());
+    return true;
+}
+
+int32_t Finder::VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t ExitSlot, bool bNeedsPawnCheck)
 {
     // The pawn's vehicle state update (10.00 CL-7658179 0x19BD670, 10.20 CL-8456527 0x19BB080) tells the vehicle through
     // its interface when the pawn leaves a seat: OnExitVehicle (slot 16, its pawn and seat) when it gets out,
@@ -20000,6 +23643,55 @@ int32_t Finder::VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t Exit
             Candidates.Add(Index);
         }
     }
+    const auto StartsWithPawnCheck = [InterfaceVTable](int32_t Index)
+    {
+        const uint8_t* const Entry = reinterpret_cast<const uint8_t*>(VTableEntry(InterfaceVTable, Index));
+        return Entry[0] == 0x48 && Entry[1] == 0x85 && Entry[2] == 0xD2;
+    };
+    // 13.40 (CL-14113327): the seat's transform no longer shares a helper with it, and AFortCharacterVehicle's OnExitVehicle
+    // (0x257BD10) calls the exit sound helper (0x2589A50) itself. HandleSeatChange (slot 59, 0x257E240) is the one short slot
+    // null-checking the pawn it keeps that calls a helper of theirs few others call (that one has three callers).
+    if (Packed::Changelist() >= 14113327 && (Candidates.Num() == 0 || (Candidates.Num() == 1 && !StartsWithPawnCheck(Candidates[0]))))
+    {
+        TSet<uintptr_t> Rare;
+        for (const TSet<uintptr_t>* Set : { &ExitCallees, &Helpers })
+        {
+            for (const uintptr_t Target : *Set)
+            {
+                if (IsInText(Target) && Finder::FunctionStart(Target) == Target && Finder::CallsTo(Target, false).size() <= 4)
+                {
+                    Rare.Add(Target);
+                }
+            }
+        }
+        TArray<int32_t> KeepsPawn;
+        for (int32_t Index = ExitSlot + 1; Index < ExitSlot + 0x40; ++Index)
+        {
+            const uintptr_t Entry = VTableEntry(InterfaceVTable, Index);
+            if (!Entry || Finder::IsStubFunction(Entry) || Finder::FunctionStart(Entry) != Entry || Finder::FunctionEnd(Entry) - Entry >= 0x100 || !NullChecksKeptParameter(Entry))
+            {
+                continue;
+            }
+            for (const auto& [Site, Target] : Finder::DecodedDirectBranches(Entry))
+            {
+                if (Rare.Contains(Target))
+                {
+                    KeepsPawn.AddUnique(Index);
+                }
+            }
+        }
+        if (KeepsPawn.Num() == 1)
+        {
+            Log::Info(L"Finder: IFortVehicleInterface::HandleSeatChange is slot {} (0x{:X})", KeepsPawn[0], VTableEntry(InterfaceVTable, KeepsPawn[0]) - Finder::ImageBase());
+            return KeepsPawn[0];
+        }
+        Log::Info(L"Finder: IFortVehicleInterface::HandleSeatChange not found after OnExitVehicle (slot {}, 0x{:X}): {} candidate(s), {} keep the pawn, {} callees, {} helpers, {} rare",
+            ExitSlot, Exit - Finder::ImageBase(), Candidates.Num(), KeepsPawn.Num(), ExitCallees.Num(), Helpers.Num(), Rare.Num());
+    }
+    if (bNeedsPawnCheck && Candidates.Num() == 1 && !StartsWithPawnCheck(Candidates[0]))
+    {
+        return -1;
+    }
     // 12.50 (CL-13137020) AFortAthenaVehicle's slot 59 (0x18EBE20, a seat's transform) shares a helper too; HandleSeatChange
     // (slot 53, 0x1F58CA0) is the one starting with its pawn's null check (test rdx, rdx).
     if (Candidates.Num() > 1)
@@ -20007,10 +23699,21 @@ int32_t Finder::VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t Exit
         TArray<int32_t> TestsPawn;
         for (const int32_t Index : Candidates)
         {
-            const uint8_t* const Entry = reinterpret_cast<const uint8_t*>(VTableEntry(InterfaceVTable, Index));
-            if (Entry[0] == 0x48 && Entry[1] == 0x85 && Entry[2] == 0xD2)
+            if (StartsWithPawnCheck(Index))
             {
                 TestsPawn.Add(Index);
+            }
+        }
+        // 13.30 (CL-13884634) slot 57 (0x24F00B0) broadcasts the seat change before it checks the pawn; slot 63 (0x1DEC190)
+        // is the seat's transform.
+        if (TestsPawn.Num() == 0)
+        {
+            for (const int32_t Index : Candidates)
+            {
+                if (NullChecksKeptParameter(VTableEntry(InterfaceVTable, Index)))
+                {
+                    TestsPawn.Add(Index);
+                }
             }
         }
         if (TestsPawn.Num() != 1)
@@ -20055,6 +23758,242 @@ int32_t Finder::VehicleForceSeatSinglePawnSlot()
         }
     }
     Log::Info(L"Finder: AFortAthenaVehicle::ForceSeatSinglePawn not found");
+    return -1;
+}
+
+bool Finder::ResolveVehicleDamageableParts(ptrdiff_t DamageablePartsOffset)
+{
+    // What the client builds leave of SetupToggleableShapeCollision (21.40 0x148F0E2E0) is the OnRep with the array itself:
+    // lea rdx, [rcx+DamageableParts]; jmp OnRep_DamageableParts (13.00 slot 0x17C 0x1D138E0; 13.20 0x1D8E3B0).
+    void** const VTable = CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle");
+    const int32_t SetupIndex = FirstVTableIndexWhere(VTable, [DamageablePartsOffset](uintptr_t Entry)
+    {
+        return Byte(Entry) == 0x48 && Byte(Entry + 1) == 0x8D && Byte(Entry + 2) == 0x91 && *reinterpret_cast<const int32_t*>(Entry + 3) == DamageablePartsOffset
+            && Byte(Entry + 7) == 0xE9;
+    });
+    const uintptr_t OnRep = SetupIndex >= 0 ? RelativeTarget(VTableEntry(VTable, SetupIndex) + 7, 1, 5) : 0;
+    // The OnRep starts with GetVehicleConfigs: add rcx, interface; mov rax, [rcx]; call [rax+18h].
+    uintptr_t Configs = IsInText(OnRep) ? FindInstruction(OnRep, OnRep + 0x40, { 0x48, 0x81, 0xC1, -1, -1, -1, -1, 0x48, 0x8B, 0x01, 0xFF, 0x50, -1 }) : 0;
+    uintptr_t ConfigsCall = Configs + 10;
+    if (!Configs && IsInText(OnRep))
+    {
+        // 14.60 (0x20163C0): mov rax, [rcx+interface]; add rcx, interface; call [rax+38h].
+        Configs = FindInstruction(OnRep, OnRep + 0x60, { 0x48, 0x8B, 0x81, -1, -1, -1, -1, 0x48, 0x81, 0xC1, -1, -1, -1, -1, 0xFF, 0x50, -1 });
+        if (Configs && *reinterpret_cast<const int32_t*>(Configs + 3) != *reinterpret_cast<const int32_t*>(Configs + 10))
+        {
+            Configs = 0;
+        }
+        ConfigsCall = Configs + 14;
+    }
+
+    // HandleDamaged (13.00 slot 0x198 0x1D0B760; 13.20 0x1D85850), with the hit it read from the effect context, unless
+    // bLeakingFuel is set: lea rdx, [rsp+Hit]; mov rcx, this; call [rax+E48h]; test al, al; je; mov rax, [this];
+    // mov rcx, this; call [rax+E50h].
+    int32_t LeakIndex = -1;
+    const int32_t DamagedIndex = Configs ? FirstVTableIndexWhere(VTable, [&LeakIndex](uintptr_t Entry)
+    {
+        const uintptr_t End = (std::min)(Finder::FunctionEnd(Entry), Entry + 0x400);
+        const uintptr_t Site = FindInstruction(Entry, End, { 0x48, 0x8D, 0x54, 0x24, -1, 0x48, 0x8B, -1, 0xFF, 0x90, -1, -1, -1, -1, 0x84, 0xC0, 0x74, -1,
+            0x48, 0x8B, -1, 0x48, 0x8B, -1, 0xFF, 0x90 });
+        const int32_t Check = Site ? VirtualSlot(Site + 8) : -1;
+        if (Check < 0 || VirtualSlot(Site + 24) != Check + 1)
+        {
+            return false;
+        }
+        LeakIndex = Check;
+        return true;
+    }) : -1;
+    const uintptr_t LeakCheck = VTableEntry(VTable, LeakIndex);
+    if (DamagedIndex < 0 || !LeakCheck || !BodyIs(LeakCheck, { 0x32, 0xC0, 0xC3 }))
+    {
+        Log::Error(L"Finder: AFortAthenaVehicle's damageable parts not found (setup slot {}, configs {}, damage slot {}, leak check slot {})", SetupIndex, Configs != 0, DamagedIndex, LeakIndex);
+        return false;
+    }
+    Natives::AFortAthenaVehicle_OnRep_DamageableParts = reinterpret_cast<decltype(Natives::AFortAthenaVehicle_OnRep_DamageableParts)>(OnRep);
+    Natives::AFortAthenaVehicle_SetupToggleableShapeCollisionIndex = SetupIndex;
+    Natives::AFortAthenaVehicle_FuelLeakCheckIndex = LeakIndex;
+    Natives::AFortAthenaVehicle_VehicleInterfaceOffset = *reinterpret_cast<const int32_t*>(Configs + 3);
+    Natives::IFortVehicleInterface_GetVehicleConfigsIndex = Byte(ConfigsCall + 2) / 8;
+    Log::Info(L"Finder: AFortAthenaVehicle::SetupToggleableShapeCollision is slot 0x{:X}, OnRep_DamageableParts 0x{:X}, HandleDamaged slot 0x{:X} with its leak check 0x{:X}, GetVehicleConfigs slot {} at +0x{:X}",
+        SetupIndex, OnRep - Finder::ImageBase(), DamagedIndex, LeakIndex, Natives::IFortVehicleInterface_GetVehicleConfigsIndex, Natives::AFortAthenaVehicle_VehicleInterfaceOffset);
+    return true;
+}
+
+uint8_t* Finder::VehiclePawnImpactCall(ptrdiff_t IgnoredForDamageOffset, ptrdiff_t IgnoredForCollisionOffset, bool& bOutDamageStripped)
+{
+    // mov rdx, pawn; mov rcx, this; call; cmp dword ptr [this+PawnsToIgnoreForCollision.Num], 10h
+    // 14.60 slot 0x1C5 0x200FF70: 0x201030A calls the launch 0x20136F0.
+    // 14.50 0x2020A40: 0x2020E14 calls the launch 0x2024200; before it, unless the pawn is in PawnsToIgnoreForDamge, the damage
+    // 0x200BBB0. The same on 13.40, 14.00, 14.30 and 14.40 (0x202C274).
+    uint8_t* Site = nullptr;
+    const int32_t Index = FirstVTableIndexWhere(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), [IgnoredForCollisionOffset, &Site](uintptr_t Entry)
+    {
+        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Entry))
+        {
+            if (Byte(Call - 6) == 0x48 && Byte(Call - 5) == 0x8B && Byte(Call - 3) == 0x48 && Byte(Call - 2) == 0x8B && Byte(Call + 5) == 0x83 && (Byte(Call + 6) & 0xF8) == 0xB8
+                && *reinterpret_cast<const int32_t*>(Call + 7) == IgnoredForCollisionOffset + 8 && Byte(Call + 11) == 0x10)
+            {
+                Site = reinterpret_cast<uint8_t*>(Call);
+                return true;
+            }
+        }
+        return false;
+    });
+    if (!Site)
+    {
+        return nullptr;
+    }
+    const uintptr_t Impact = VTableEntry(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), Index);
+    std::vector<std::pair<uintptr_t, uintptr_t>> Pieces = Finder::FunctionChunks(Impact);
+    if (Pieces.empty())
+    {
+        Pieces.emplace_back(Impact, Finder::FunctionEnd(Impact));
+    }
+    bOutDamageStripped = true;
+    for (const auto& [Begin, End] : Pieces)
+    {
+        for (uintptr_t Address = Begin; Address + sizeof(int32_t) <= End; ++Address)
+        {
+            if (*reinterpret_cast<const int32_t*>(Address) == IgnoredForDamageOffset + 8)
+            {
+                bOutDamageStripped = false;
+            }
+        }
+    }
+    Log::Info(L"Finder: AFortAthenaVehicle::HandleVehiclePawnImpact is slot 0x{:X} (0x{:X}), its last call at 0x{:X}, its damage is {}", Index, Impact - Finder::ImageBase(),
+        reinterpret_cast<uintptr_t>(Site) - Finder::ImageBase(), bOutDamageStripped ? L"stripped" : L"the build's own");
+    return Site;
+}
+
+int32_t Finder::VehicleGetImpactDamagePerImpulseSlot(ptrdiff_t ImpactDamagePerImpulseOffset)
+{
+    // mov rax, [rcx+FortPhysicsVehicleConfigs]; movss xmm0, [rax+ImpactDamagePerImpulse]; ret (13.00 slot 0x132 0x1D07720).
+    return FirstVTableIndexWhere(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), [ImpactDamagePerImpulseOffset](uintptr_t Entry)
+    {
+        return FindInstruction(Entry, Entry + 16, { 0x48, 0x8B, 0x81, -1, -1, -1, -1, 0xF3, 0x0F, 0x10, 0x80, -1, -1, -1, -1, 0xC3 }) == Entry
+            && *reinterpret_cast<const int32_t*>(Entry + 11) == ImpactDamagePerImpulseOffset;
+    });
+}
+
+int32_t Finder::VehicleApplyImpactDamageSlot(void** ClassVTable)
+{
+    // AFortHoagieVehicle's (13.00 slot 0x16C, 0xD34F90) calls the empty Super first, then, with its health critical, sets
+    // bImpactedWhileCritical: mov rbx, rcx; call Super; mov rdi, [rbx+Configs] ... mov byte ptr [rbx+disp32], 1.
+    const int32_t Index = FirstVTableIndexWhere(ClassVTable, [](uintptr_t Entry)
+    {
+        const uintptr_t Super = FindInstruction(Entry, Entry + 0x18, { 0x48, 0x8B, 0xD9, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xBB });
+        return Super && IsSharedEmptyBody(RelativeTarget(Super + 3, 1, 5)) && FindInstruction(Entry, Entry + 0x60, { 0xC6, 0x83, -1, -1, 0x00, 0x00, 0x01 });
+    });
+    const uintptr_t VehicleEntry = VTableEntry(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), Index);
+    return VehicleEntry && IsSharedEmptyBody(VehicleEntry) ? Index : -1;
+}
+
+int32_t Finder::VehiclePreviousLinearVelocityOffset()
+{
+    // PutToSleep (13.00 slot 0x126, 0x1D10EF0): or byte ptr [rbx+disp32], 40h (asleep), then, at its end, PreviousLinearVelocity =
+    // FVector::ZeroVector: movsd xmm0, [ZeroVector]; movsd [rbx+Offset], xmm0; mov eax, [ZeroVector.Z]; mov [rbx+Offset+8], eax.
+    // 13.30 (0x1DF3820) keeps the asleep flag in bit 01h.
+    int32_t Offset = -1;
+    void** const VTable = CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle");
+    for (const int AsleepBit : { 0x40, 0x01 })
+    {
+        FirstVTableIndexWhere(VTable, [&Offset, AsleepBit](uintptr_t Entry)
+        {
+            const uintptr_t Asleep = FindInstruction(Entry, Entry + 0xA0, { 0x80, 0x8B, -1, -1, 0x00, 0x00, AsleepBit });
+            const uintptr_t Zero = Asleep ? FindInstruction(Asleep, Entry + 0x140, { 0xF2, 0x0F, 0x10, 0x05, -1, -1, -1, -1, 0xF2, 0x0F, 0x11, 0x83, -1, -1, -1, -1, 0x8B, 0x05, -1, -1, -1, -1, 0x89, 0x83 }) : 0;
+            if (!Zero || *reinterpret_cast<const int32_t*>(Zero + 24) != *reinterpret_cast<const int32_t*>(Zero + 12) + 8)
+            {
+                return false;
+            }
+            Offset = *reinterpret_cast<const int32_t*>(Zero + 12);
+            return true;
+        });
+        if (Offset > 0)
+        {
+            break;
+        }
+    }
+    return Offset;
+}
+
+int32_t Finder::VehicleSpringHitResultOffset(int32_t SpringsOffset)
+{
+    // ComputeShocks hands each spring's hit on to its trace.
+    // 13.40+: in a function it calls (14.10 slot 0x186 0x1F4C4C0 -> 0x1F56870): mov rax, [r14+Springs]; add rax, HitResult
+    // (14.10 0x1F56975, 14.20 0x1FB0BB5).
+    // 11.21 to 12.61: in itself (11.21 slot 0x16B, 11.31 slot 0x16E 0x14E06A0, 12.61 slot 0x178 0x18FEE00): mov r8, [rdi+Springs]; lea r9, [..]; movsxd rax, esi;
+    // add r8, HitResult (12.61 0x18FEF00, 12.00 0x1759040).
+    // 7.40 to 10.40: the same code (10.40 0x118ED64), but ComputeShocks (7.40 0xCFF020, 8.51 0xF692D0, 9.41 0x10F90E0, 10.40
+    // 0x118EC70) isn't virtual: ParallelUpdate (10.40 slot 0x12E 0x119C510, 7.40 slot 0x13D 0xD1B0E0) calls it.
+    const int32_t Offset0 = SpringsOffset & 0xFF, Offset1 = (SpringsOffset >> 8) & 0xFF, Offset2 = (SpringsOffset >> 16) & 0xFF, Offset3 = (SpringsOffset >> 24) & 0xFF;
+    // ComputeShocks' own code of 7.40 to 12.61; the hit's offset is at +17.
+    const auto FindOwnHit = [&](uintptr_t Function)
+    {
+        return FindInstruction(Function, Function + 0x140, { 0x4C, 0x8B, -1, Offset0, Offset1, Offset2, Offset3, 0x4C, 0x8D, -1, -1, 0x48, 0x63, -1, 0x49, 0x81, 0xC0, -1, -1, 0x00, 0x00 });
+    };
+    int32_t Offset = -1;
+    FirstVTableIndexWhere(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), [&](uintptr_t Entry)
+    {
+        // Windows, not FunctionEnd: both functions are in several .pdata pieces, one after the other, and the first ends before
+        // the hit (14.10 0x1F56870 to 0x1F568CC, 12.61 0x18FEE00 to 0x18FEE2E).
+        if (!FindInstruction(Entry, Entry + 0x200, { Offset0, Offset1, Offset2, Offset3 }))
+        {
+            return false;
+        }
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Entry))
+        {
+            const uintptr_t Hit = IsInText(Target) ? FindInstruction(Target, Target + 0x140, { 0x49, 0x8B, -1, Offset0, Offset1, Offset2, Offset3, 0x48, 0x05, -1, -1, 0x00, 0x00 }) : 0;
+            if (Hit)
+            {
+                Offset = *reinterpret_cast<const int32_t*>(Hit + 9);
+                return true;
+            }
+        }
+        const uintptr_t Hit = FindOwnHit(Entry);
+        if (Hit)
+        {
+            Offset = *reinterpret_cast<const int32_t*>(Hit + 17);
+            return true;
+        }
+        return false;
+    });
+    if (Offset >= 0)
+    {
+        return Offset;
+    }
+
+    FirstVTableIndexWhere(CdoVTable(L"/Script/FortniteGame.FortAthenaVehicle"), [&](uintptr_t Entry)
+    {
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Entry))
+        {
+            const uintptr_t Hit = IsInText(Target) ? FindOwnHit(Target) : 0;
+            if (Hit)
+            {
+                Offset = *reinterpret_cast<const int32_t*>(Hit + 17);
+                return true;
+            }
+        }
+        return false;
+    });
+    return Offset;
+}
+
+int32_t Finder::VehicleMovementSetPreAttributeChangeSlot(void** SetVTable, void** ParentVTable)
+{
+    // jmp to the parent's function in the same slot (0x4B on 7.40, 0x4A on 8.51 to 10.40, 0x4B on 11.21, 0x4C on 11.31, 0x4F on 12.00 to 13.40, 0x50 on 14.00 to 14.20). The set overrides nothing else that is one.
+    // The limit is the end of UAttributeSet's own slots (0x55 on 12.00 to 13.40, 0x56 on 14.x).
+    for (int32_t Index = 0; SetVTable && ParentVTable && Index < 0x56; ++Index)
+    {
+        const uintptr_t Entry = reinterpret_cast<uintptr_t>(SetVTable[Index]);
+        if (!IsInText(Entry))
+        {
+            break;
+        }
+        if (SetVTable[Index] != ParentVTable[Index] && Byte(Entry) == 0xE9 && Finder::RelativeTarget(Entry, 1, 5) == reinterpret_cast<uintptr_t>(ParentVTable[Index]))
+        {
+            return Index;
+        }
+    }
     return -1;
 }
 
@@ -20539,7 +24478,9 @@ bool Finder::ResolveAbilityWeaponLive(ptrdiff_t CurrentWeaponListOffset, ptrdiff
         const ptrdiff_t GuidWords[] = { Guid, Guid + 4, Guid + 8, Guid + 12 };
         void** PawnVTable = CdoVTable(L"/Script/FortniteGame.FortPlayerPawn");
         uintptr_t FoundBody = 0;
-        for (int32_t Index = 0; PawnVTable && Index < 0x200; ++Index)
+        // 13.20 has it at slot 0x1F3 and 13.30 at 0x1F5, so past 0x200 too, only while nothing is found (13.30's table has
+        // 0x2A0 slots of its own).
+        for (int32_t Index = 0; PawnVTable && Index < (FoundBody ? 0x200 : 0x280); ++Index)
         {
             const uintptr_t Function = VTableEntry(PawnVTable, Index);
             const uintptr_t End = Function ? Finder::FunctionEnd(Function) : 0;
@@ -20599,11 +24540,102 @@ bool Finder::ResolveWeaponAmmoLive(ptrdiff_t AmmoCountOffset, ptrdiff_t ItemEntr
     return true;
 }
 
-bool Finder::ResolveDurabilityLive(UFunction* ServerModDurability, UObject* PlayerControllerDefault, ptrdiff_t EntryDurabilityOffset, ptrdiff_t PendingDestroyDueToDurabilityOffset, uint8_t PendingDestroyDueToDurabilityMask)
+bool Finder::ResolveTryReloadAmmo(UFunction* Reload, ptrdiff_t AmmoCountOffset)
 {
-    if (Natives::IFortInventoryOwnerInterface_ModDurabilityIndex >= 0 && Natives::UFortWorldItem_SetDurabilityIndex >= 0 && Natives::AFortWeapon_DestroyedDueToDurabilityIndex >= 0)
+    if (Natives::AFortWeapon_TryReloadAmmoIndex >= 0)
     {
         return true;
+    }
+
+    // AFortWeapon::TryReloadAmmo (13.00 CL-13649278 0x2AF4190, 13.20 CL-13777676 0x2B8E5E0, both slot 0x10A) follows
+    // Reload, the slot its exec tail-jumps to. It starts by putting LocalAmmoCount back to AmmoCount: mov r32,
+    // [rsi+AmmoCount]; mov rcx, rsi; mov [rsi+LocalAmmoCount], r32. LocalAmmoCount isn't reflected; it is AmmoCount's
+    // neighbour, 13.20's PhantomReserveAmmo between them (+4 on 13.00, +8 on 13.20). Reload's exec (13.00 0x2FAAA20) is
+    // P_FINISH and the jump, 0x20 bytes without an unwind entry.
+    const uintptr_t Exec = Reload ? reinterpret_cast<uintptr_t>(Reload->GetNativeFunc()) : 0;
+    const int32_t ReloadIndex = IsInText(Exec) ? VirtualSlot(FindVirtualCall(Exec, Exec + 0x20)) : -1;
+    const uintptr_t Function = ReloadIndex >= 0 ? VTableEntry(CdoVTable(L"/Script/FortniteGame.FortWeapon"), ReloadIndex + 1) : 0;
+    const auto IsMoveWithDisp32 = [](uintptr_t At, uint8_t Opcode)
+    {
+        return Byte(At) == Opcode && (Byte(At + 1) & 0xC0) == 0x80 && (Byte(At + 1) & 0x07) != 0x04;
+    };
+    for (uintptr_t Site = Function; Function && Site < Function + 0x60; ++Site)
+    {
+        if (!IsMoveWithDisp32(Site, 0x8B) || *reinterpret_cast<const int32_t*>(Site + 2) != AmmoCountOffset || !IsMoveWithDisp32(Site + 9, 0x89) || Byte(Site + 1) != Byte(Site + 10))
+        {
+            continue;
+        }
+        const ptrdiff_t LocalAmmoCount = *reinterpret_cast<const int32_t*>(Site + 11) - AmmoCountOffset;
+        if (LocalAmmoCount > 0 && LocalAmmoCount <= 0x10)
+        {
+            Natives::AFortWeapon_TryReloadAmmoIndex = ReloadIndex + 1;
+            Log::Info(L"Finder: AFortWeapon::TryReloadAmmo is slot 0x{:X} at 0x{:X}", ReloadIndex + 1, Function - Finder::ImageBase());
+            return true;
+        }
+    }
+    Log::Error(L"Finder: AFortWeapon::TryReloadAmmo not found (Reload is slot {})", ReloadIndex);
+    return false;
+}
+
+// AFortWeapon::UseWeaponDurability (10.40 0x1C66F30, 12.61 0x26AA6A0, 13.00 0x2AF7BE3, 13.20 0x2B92053) ends with the owner's
+// ModDurability(ItemEntryGuid, wear, false): movups xmm, [weapon+ItemEntryGuid]; xor r9d, r9d; movaps xmm2, xmm; call
+// [rax+disp8]. The only such call in 5.41 to 13.20: slot 0xC up to 7.40, 0xD from 8.51, 0xF on 13.00 and 13.20.
+static int32_t FindModDurabilityIndex(ptrdiff_t WeaponItemEntryGuidOffset, bool bLongCall = false)
+{
+    // 14.10 (CL-14312695 0x2DBD6A3) has one more virtual in front, so the slot (0x10) no longer fits a byte: call [rax+80h].
+    const uint8_t CallModRm = bLongCall ? 0x90 : 0x50;
+    int32_t ModIndex = -1;
+    for (const auto& [Begin, End] : Finder::ExecutableSections())
+    {
+        for (uintptr_t Site = FindInstruction(Begin + 0x20, End, { 0x45, 0x33, 0xC9 }); Site && Site + 0x28 <= End; Site = FindInstruction(Site + 1, End, { 0x45, 0x33, 0xC9 }))
+        {
+            bool bLoadsGuid = false;
+            for (uintptr_t At = Site - 0x20; At + 7 <= Site && !bLoadsGuid; ++At)
+            {
+                bLoadsGuid = Byte(At) == 0x0F && Byte(At + 1) == 0x10 && (Byte(At + 2) & 0xC0) == 0x80 && (Byte(At + 2) & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(At + 3) == WeaponItemEntryGuidOffset;
+            }
+            bool bPassesWear = false;
+            for (uintptr_t At = Site - 0x20; At < Site + 0x20 && bLoadsGuid && !bPassesWear; ++At)
+            {
+                bPassesWear = Byte(At) == 0x0F && Byte(At + 1) == 0x28 && (Byte(At + 2) & 0xF8) == 0xD0;
+            }
+            for (uintptr_t At = Site + 3; At < Site + 0x20 && bPassesWear; ++At)
+            {
+                const uint8_t ModRm = Byte(At + 1);
+                const int32_t Displacement = bLongCall ? *reinterpret_cast<const int32_t*>(At + 2) : Byte(At + 2);
+                if (Byte(At) == 0xFF && (ModRm & 0xF8) == CallModRm && (ModRm & 0x07) != 0x04 && Displacement % 8 == 0 && Displacement > 0 && Displacement < 0x400)
+                {
+                    const int32_t Index = Displacement / 8;
+                    if (ModIndex >= 0 && ModIndex != Index)
+                    {
+                        return -1;
+                    }
+                    ModIndex = Index;
+                    break;
+                }
+            }
+        }
+    }
+    return ModIndex >= 0 || bLongCall ? ModIndex : FindModDurabilityIndex(WeaponItemEntryGuidOffset, true);
+}
+
+bool Finder::ResolveDurabilityLive(UFunction* ServerModDurability, UObject* PlayerControllerDefault, ptrdiff_t EntryDurabilityOffset, ptrdiff_t PendingDestroyDueToDurabilityOffset, uint8_t PendingDestroyDueToDurabilityMask,
+    ptrdiff_t WeaponItemEntryGuidOffset)
+{
+    if (Natives::IFortInventoryOwnerInterface_ModDurabilityIndex >= 0 && (!ServerModDurability || (Natives::UFortWorldItem_SetDurabilityIndex >= 0 && Natives::AFortWeapon_DestroyedDueToDurabilityIndex >= 0)))
+    {
+        return true;
+    }
+    // 8.00 drops the ServerModDurability RPC, not the wear: the slot is found by its caller, and only a stub is replaced
+    // (xor al, al; ret on 10.40, 12.61 and 13.00). New items get their durability from the build itself there (10.40 0x1726830).
+    if (!ServerModDurability)
+    {
+        static bool bSearched = false;
+        if (bSearched)
+        {
+            return false;
+        }
+        bSearched = true;
     }
 
     void** PlayerControllerVTable = PlayerControllerDefault ? *reinterpret_cast<void***>(PlayerControllerDefault) : nullptr;
@@ -20619,6 +24651,17 @@ bool Finder::ResolveDurabilityLive(UFunction* ServerModDurability, UObject* Play
         else
         {
             ModIndex = VirtualSlot(FindVirtualCall(InterfaceAdjust, InterfaceAdjust + 0x20));
+        }
+    }
+
+    if (!ServerModDurability)
+    {
+        ModIndex = PlayerControllerDefault && Natives::AFortPlayerController_InventoryOwnerInterface > 0 && WeaponItemEntryGuidOffset > 0 ? FindModDurabilityIndex(WeaponItemEntryGuidOffset) : -1;
+        const uintptr_t ModDurability = ModIndex >= 0 ? VTableEntry(*reinterpret_cast<void***>(reinterpret_cast<uint8_t*>(PlayerControllerDefault) + Natives::AFortPlayerController_InventoryOwnerInterface), ModIndex) : 0;
+        if (!Finder::BodyIs(ModDurability, { 0x32, 0xC0, 0xC3 }) && !Finder::BodyIs(ModDurability, { 0x33, 0xC0, 0xC3 }))
+        {
+            Log::Info(L"Finder: IFortInventoryOwnerInterface::ModDurability (slot {}) not found or not stripped, left alone", ModIndex);
+            return false;
         }
     }
 
@@ -20744,6 +24787,15 @@ bool Finder::ResolveDurabilityLive(UFunction* ServerModDurability, UObject* Play
                 break;
             }
         }
+    }
+
+    if (!ServerModDurability)
+    {
+        // Without DestroyedDueToDurability the worn item still leaves the inventory, and with it the hands.
+        Natives::IFortInventoryOwnerInterface_ModDurabilityIndex = ModIndex;
+        Natives::AFortWeapon_DestroyedDueToDurabilityIndex = bDestroyedAmbiguous ? -1 : DestroyedIndex;
+        Log::Info(L"Finder: IFortInventoryOwnerInterface::ModDurability slot 0x{:X} (stripped), AFortWeapon::DestroyedDueToDurability slot {}", ModIndex, Natives::AFortWeapon_DestroyedDueToDurabilityIndex);
+        return true;
     }
 
     if (ModIndex < 0 || SetDurabilityIndex < 0 || bSetDurabilityAmbiguous || !bSetDurabilityStripped || DestroyedIndex < 0 || bDestroyedAmbiguous)
@@ -20953,6 +25005,63 @@ static bool DecodeMcpCommandRequest(uintptr_t Abort, uintptr_t AbortEnd, bool bF
     return true;
 }
 
+bool Finder::ResolveAccountInventoryChangedLive()
+{
+    if (Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate > 0)
+    {
+        return true;
+    }
+    // The player info binds the handler as it creates the account profile (12.61 0xFFFF80099AF892E0, 12.00
+    // 0xFFFF8008908C07C0): mov rbx, [rdi+0E8h] (the profile); add rbx, 0E8h (12.00 0F8h: the delegate); the 0x30-byte
+    // instance's allocation; then lea rax, OnAccountInventoryChanged; mov [instance+10h], rax. The add is the last
+    // add r64, imm32 before that lea, and the load of the same register just before it is the player info's member.
+    // Up to 6.00 the instance is made in a call, and the add comes right after the lea (4.1 0xCD7FCB: mov rcx, [rbx+0E8h];
+    // lea r9, OnAccountInventoryChanged; add rcx, 1C0h; 1.7.2 1B0h, 5.41 and 6.00 160h). The last add before the lea
+    // is there another delegate's, which the lines above it bind (4.1 +0x150, no arguments).
+    const uintptr_t Handler = reinterpret_cast<uintptr_t>(Natives::UFortRegisteredPlayerInfo_OnAccountInventoryChanged);
+    ptrdiff_t ProfileMember = -1;
+    for (const uintptr_t Lea : Handler ? Finder::AddressRefs(Handler) : std::vector<uintptr_t>())
+    {
+        const bool bAddFollows = (Byte(Lea + 7) == 0x48 || Byte(Lea + 7) == 0x49) && Byte(Lea + 8) == 0x81 && (Byte(Lea + 9) & 0xF8) == 0xC0;
+        for (uintptr_t Add = bAddFollows ? Lea + 7 : Lea - 7; Add + 0x60 >= Lea && IsInText(Add) && Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate < 0; --Add)
+        {
+            const uint8_t AddRex = Byte(Add);
+            const uint8_t AddModRM = Byte(Add + 2);
+            if ((AddRex != 0x48 && AddRex != 0x49) || Byte(Add + 1) != 0x81 || (AddModRM & 0xF8) != 0xC0 || (AddModRM & 7) == 4)
+            {
+                continue;
+            }
+            const int32_t Delegate = *reinterpret_cast<const int32_t*>(Add + 3);
+            const uint8_t Register = static_cast<uint8_t>(((AddRex & 1) << 3) | (AddModRM & 7));
+            for (uintptr_t Load = Add - 7; Load + 0x20 >= Add && IsInText(Load); --Load)
+            {
+                const uint8_t LoadRex = Byte(Load);
+                const uint8_t LoadModRM = Byte(Load + 2);
+                const bool bLoad = (LoadRex & 0xFA) == 0x48 && Byte(Load + 1) == 0x8B && (LoadModRM & 0xC0) == 0x80 && (LoadModRM & 7) != 4;
+                if (bLoad && static_cast<uint8_t>((((LoadRex >> 2) & 1) << 3) | ((LoadModRM >> 3) & 7)) == Register)
+                {
+                    ProfileMember = *reinterpret_cast<const int32_t*>(Load + 3);
+                    break;
+                }
+            }
+            if (Delegate >= 0x28 && Delegate < 0x1000 && ProfileMember >= 0x28 && ProfileMember < 0x1000)
+            {
+                Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedProfile = ProfileMember;
+                Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate = Delegate;
+            }
+            break;
+        }
+        if (Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate > 0)
+        {
+            Log::Info(L"Finder: UFortRegisteredPlayerInfo binds OnAccountInventoryChanged to +0x{:X} of its +0x{:X} (the account profile) at +0x{:X}",
+                Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate, ProfileMember, Lea - Finder::ImageBase());
+            return true;
+        }
+    }
+    Log::Info(L"Finder: UFortRegisteredPlayerInfo's binding of OnAccountInventoryChanged not decoded (handler +0x{:X}), its detour is used", Handler ? Handler - Finder::ImageBase() : 0);
+    return false;
+}
+
 bool Finder::ResolveOutpostMcpRequestLive()
 {
     // Set together on success (4.2 leaves FDelegateBase_Allocate null, see below).
@@ -20998,6 +25107,23 @@ bool Finder::IsStubFunction(uintptr_t Function)
         || Finder::BodyIs(Function, { 0x33, 0xC0, 0xC3 })
         || Finder::BodyIs(Function, { 0xB0, 0x01, 0xC3 })
         || Finder::BodyIs(Function, { 0x0F, 0x57, 0xC0, 0xC3 });
+}
+
+bool Finder::IsEmptyArrayReturn(uintptr_t Function)
+{
+    // xor eax, eax; mov [rcx], rax; mov [rcx+8], rax; mov rax, rcx; ret
+    return IsInText(Function) && Finder::BodyIs(Function, { 0x33, 0xC0, 0x48, 0x89, 0x01, 0x48, 0x89, 0x41, 0x08, 0x48, 0x8B, 0xC1, 0xC3 });
+}
+
+bool Finder::IsStrippedServerDropAllItems(uintptr_t Function)
+{
+    // The same 0x3B bytes from 7.40 to 13.30 (13.20 CL-13777676 0x287E700): sub rsp, 28h; test rdx, rdx; jz; ...
+    // lea rbx, [rdx+30h] (the item's IGameplayTagAssetInterface); mov rdi, [rbx]; call <the native tags>; mov rcx, rbx;
+    // mov rdx, [rax+tag]; call [rdi+18h] (HasMatchingGameplayTag), the frame's end and ret, its answer unused.
+    return IsInText(Function) && IsInText(Function + 0x3B) && FindInstruction(Function, Function + 0x3B, {
+        0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2, 0x74, -1, 0x48, 0x89, 0x5C, 0x24, 0x30, 0x48, 0x8D, 0x5A, -1, 0x48, 0x89, 0x7C, 0x24, 0x20,
+        0x48, 0x8B, 0x3B, 0xE8, -1, -1, -1, -1, 0x48, 0x8B, 0xCB, 0x48, 0x8B, 0x90, -1, -1, -1, -1, 0xFF, 0x57, 0x18,
+        0x48, 0x8B, 0x7C, 0x24, 0x20, 0x48, 0x8B, 0x5C, 0x24, 0x30, 0x48, 0x83, 0xC4, 0x28, 0xC3 }) == Function;
 }
 
 uint8_t* Finder::StrippedCallIn(uintptr_t Function, bool (*Stripped)(uintptr_t))
@@ -21393,6 +25519,18 @@ bool Finder::ResolveBuildingLootLive()
     }
     const int32_t ModifyLootDropsIndex = SpawnLootIndex >= 0 ? SpawnLootIndex + (bItemCacheSlot ? 2 : 1) : -1;
 
+    // ABuildingContainer::OnCeaseRelevant (21.40 slot 522, 0x1495352A0, a stub): SetContainerSearched, the slot after
+    // HideContainer, ends on it, five slots after HideContainer (21.40 0x149541930 [rax+1050h], 12.61 0xFFFF80099AC09FD0
+    // jmp [rax+0F40h], 12.00 0xFFFF8008905844D0 [rax+0F28h], 11.31 0xFFFF800891838930 [rax+0EF8h]). Only that slot, and
+    // only while it's a stub: builds without the virtual make no such call.
+    int32_t OnCeaseRelevantIndex = -1;
+    const uintptr_t SetContainerSearched = SearchedState ? VTableEntry(ContainerVTable, HideContainerIndex + 1) : 0;
+    const uintptr_t SetContainerSearchedEnd = SetContainerSearched ? Finder::FunctionEnd(SetContainerSearched) : 0;
+    for (uintptr_t Site = SetContainerSearchedEnd ? FindVirtualCall(SetContainerSearched, SetContainerSearchedEnd) : 0; Site && OnCeaseRelevantIndex < 0; Site = FindVirtualCall(Site + 1, SetContainerSearchedEnd))
+    {
+        OnCeaseRelevantIndex = VirtualSlot(Site) == HideContainerIndex + 5 && Finder::IsStubFunction(VTableEntry(ContainerVTable, HideContainerIndex + 5)) ? HideContainerIndex + 5 : -1;
+    }
+
     uintptr_t UpdateActorRecord = 0;
     for (uintptr_t Site = SearchedState ? SearchedState + 4 : 0; Site && !UpdateActorRecord && Site < SearchedState + 0x10 && Site + 5 <= HideContainerEnd; ++Site)
     {
@@ -21482,6 +25620,7 @@ bool Finder::ResolveBuildingLootLive()
     Natives::AFortWorldManager_UpdateActorRecord = reinterpret_cast<decltype(Natives::AFortWorldManager_UpdateActorRecord)>(UpdateActorRecord);
     Natives::AFortPlayerStateZone_ModifyStatIndex = ModifyStatIndex;
     Natives::ABuildingContainer_HideContainerIndex = HideContainerIndex;
+    Natives::ABuildingContainer_OnCeaseRelevantIndex = OnCeaseRelevantIndex;
     Natives::ABuildingContainer_InitializeTierGroupDataIndex = InitializeTierGroupDataIndex;
     Natives::ABuildingContainer_IsAlreadySearchedIndex = IsAlreadySearchedIndex;
     Natives::ABuildingContainer_SpawnLootIndex = SpawnLootIndex;
@@ -22070,10 +26209,9 @@ bool Finder::ResolvePushToTalk()
     // AFortPlayerController's input setup (1.7.2 0x44B150) binds the PushToTalk action, pressed then released, to two
     // virtuals through vcall thunks: lea rax, Thunk shortly before each lea rdx, "PushToTalk", and the thunk is
     // mov rax, [rcx]; jmp [rax+disp32]. 1.7.2: slots 0x324 and 0x325 (0x438810, 0x4389F0), which only reach Vivox.
-    std::vector<int32_t> Slots;
-    for (const uintptr_t Ref : Finder::StringRefs("PushToTalk"))
+    const auto ThunkSlotBefore = [](uintptr_t End) -> int32_t
     {
-        for (uintptr_t At = Ref - 7; At + 0x20 > Ref; --At)
+        for (uintptr_t At = End - 7; At + 0x20 > End; --At)
         {
             if (Byte(At) != 0x48 || Byte(At + 1) != 0x8D || Byte(At + 2) != 0x05)
             {
@@ -22082,20 +26220,449 @@ bool Finder::ResolvePushToTalk()
             const uintptr_t Thunk = Finder::RelativeTarget(At, 3, 7);
             if (IsInText(Thunk) && FindInstruction(Thunk, Thunk + 5, { 0x48, 0x8B, 0x01, 0xFF, 0xA0 }) == Thunk)
             {
-                Slots.push_back(*reinterpret_cast<const int32_t*>(Thunk + 5) / static_cast<int32_t>(sizeof(void*)));
-                break;
+                return *reinterpret_cast<const int32_t*>(Thunk + 5) / static_cast<int32_t>(sizeof(void*));
+            }
+        }
+        return -1;
+    };
+    std::vector<int32_t> Slots;
+    std::vector<uintptr_t> CutRefs;
+    for (const uintptr_t Ref : Finder::StringRefs("PushToTalk"))
+    {
+        const int32_t Slot = ThunkSlotBefore(Ref);
+        if (Slot >= 0)
+        {
+            // 5.41 and 6.00 bind the same two virtuals in two input setups (5.41 0x12FEF07 and 0x5BC4B15 -> slot 0x345).
+            if (std::find(Slots.begin(), Slots.end(), Slot) == Slots.end())
+            {
+                Slots.push_back(Slot);
+            }
+        }
+        // The binding goes on with the delegate it stored: movaps xmm0, [rbp+disp8].
+        else if (Byte(Ref + 7) == 0x0F && Byte(Ref + 8) == 0x28 && Byte(Ref + 9) == 0x45)
+        {
+            CutRefs.push_back(Ref);
+        }
+    }
+    // The packer can cut one of the bindings between its thunk and its name: the thunk is then before the jump to the piece
+    // the name is in. 13.00 and 13.40 (0x9CA1692, jumped to from 0x99AB341) cut right before the lea rdx, 12.00 and 12.61
+    // before the store ahead of it (mov [rbp-19h], rax), 13.30 before both stores (mov [rbp-11h], r15d first). The jump is in
+    // .text on 12.00 and 13.30, in the moved code on 12.61, 13.00 and 13.40, so Finder::CallsTo, which reads .text, isn't
+    // enough.
+    const bool bCut = Slots.size() < 2 && !CutRefs.empty();
+    for (const auto& [Begin, End] : Finder::ExecutableSections())
+    {
+        for (uintptr_t Jump = Begin + 0x20; bCut && Jump + 5 <= End; ++Jump)
+        {
+            if (Byte(Jump) != 0xE9)
+            {
+                continue;
+            }
+            const uintptr_t Piece = Finder::RelativeTarget(Jump, 1, 5);
+            const bool bToName = std::any_of(CutRefs.begin(), CutRefs.end(), [Piece](uintptr_t Ref) { return Piece == Ref || Piece == Ref - 4 || Piece == Ref - 8; });
+            const int32_t Slot = bToName ? ThunkSlotBefore(Jump) : -1;
+            if (Slot >= 0)
+            {
+                Slots.push_back(Slot);
             }
         }
     }
-    if (Slots.size() != 2 || Slots[0] == Slots[1])
+    // The two virtuals are declared one after the other; a pair put together over a jump has to be that.
+    if (Slots.size() != 2 || Slots[0] == Slots[1] || (bCut && std::abs(Slots[0] - Slots[1]) != 1))
     {
         Log::Warning(L"Finder: no PushToTalk bindings found ({} vcall thunks); push to talk stays with Vivox", Slots.size());
         return false;
     }
 
+    // Where the packer has cut the input setup into pieces, the released binding can lie first: 10.40, 11.31, 13.20 and 14.00
+    // (0x9F2289C, IE_Released -> slot 0x3AC, whose 0x29E5050 clears the talking bit; 0xA12021D, IE_Pressed -> 0x3AB, whose
+    // 0x29E4750 sets it). The pressed virtual is declared first: it has the lower slot there and on 1.7.2, 4.1, 7.40, 8.51, 9.41,
+    // 11.21, 12.00, 12.61, 13.00, 13.30 and 13.40, read from each binding's event.
+    if (Slots[0] > Slots[1])
+    {
+        std::swap(Slots[0], Slots[1]);
+    }
+
     Natives::AFortPlayerController_PushToTalkPressedIndex = Slots[0];
     Natives::AFortPlayerController_PushToTalkReleasedIndex = Slots[1];
     Log::Info(L"Finder: AFortPlayerController push to talk is slot 0x{:X} pressed, 0x{:X} released", Slots[0], Slots[1]);
+    return true;
+}
+
+// One of SetupInputComponent's EditModeInputComponent->BindAction(Name, Event, this, &Method) calls, from the lea of the
+// action's name: lea r64, Method shortly before it, and after it the event (xor r8d, r8d for IE_Pressed, mov r8d, 1 for
+// IE_Released), mov rcx, [this+EditModeInputComponent]; mov rdx, [rax]; call BindAction.
+struct FEditActionBinding
+{
+    uintptr_t Method = 0;
+    int32_t ComponentOffset = -1;
+    uintptr_t BindAction = 0;
+    bool bPressed = false;
+};
+
+static FEditActionBinding ReadEditActionBinding(uintptr_t NameLea)
+{
+    FEditActionBinding Binding;
+    for (uintptr_t At = NameLea - 7; At + 0x30 > NameLea; --At)
+    {
+        if ((Byte(At) == 0x48 || Byte(At) == 0x4C) && Byte(At + 1) == 0x8D && (Byte(At + 2) & 0xC7) == 0x05 && IsInText(Finder::RelativeTarget(At, 3, 7)))
+        {
+            Binding.Method = Finder::RelativeTarget(At, 3, 7);
+            break;
+        }
+    }
+    for (uintptr_t At = NameLea + 7; At < NameLea + 0x60; ++At)
+    {
+        if (Byte(At) == 0x48 && Byte(At + 1) == 0x8B && (Byte(At + 2) & 0xF8) == 0x88 && Byte(At + 2) != 0x8C
+            && Byte(At + 7) == 0x48 && Byte(At + 8) == 0x8B && Byte(At + 9) == 0x10 && Byte(At + 10) == 0xE8)
+        {
+            Binding.ComponentOffset = *reinterpret_cast<const int32_t*>(At + 3);
+            Binding.BindAction = Finder::RelativeTarget(At + 10, 1, 5);
+            Binding.bPressed = FindInstruction(NameLea + 7, At, { 0x45, 0x33, 0xC0 }) != 0;
+            break;
+        }
+    }
+    return Binding;
+}
+
+bool Finder::ResolveEditActions(void** PlayerControllerVTable)
+{
+    if (Natives::AFortPlayerController_SetupInputComponentIndex >= 0)
+    {
+        return true;
+    }
+
+    // AFortPlayerController::SetupInputComponent (21.40 0x14ABA2070; 1.7.2 0x829EF0, 4.1 0xF92010, 7.40 0x142D0F0, 10.40
+    // 0x19CBD90, 12.61 0x23A0090, 13.00 0x27EF3B0, 13.20 0x2884810, 13.30 0x28F8810) makes EditModeInputComponent0 and
+    // binds, in this order: the select action pressed (LocalOnEditActionStart) and released (LocalOnEditActionEnd),
+    // BuildingEditReset pressed (LocalOnEditActionReset), CompleteBuildingEditInteraction pressed
+    // (OnExitEditModeKeyPressed). The select action is EditSelect, on 1.7.2 Fire.
+    const std::vector<uintptr_t> ComponentRefs = Finder::StringRefs(L"EditModeInputComponent0");
+    if (ComponentRefs.size() != 1)
+    {
+        Log::Warning(L"Finder: the building edit's input component not found ({} references)", ComponentRefs.size());
+        return false;
+    }
+    const uintptr_t Begin = ComponentRefs[0];
+    const auto BindingsOf = [Begin](const char* Name)
+    {
+        std::vector<FEditActionBinding> Bindings;
+        for (const uintptr_t Ref : Finder::StringRefs(Name))
+        {
+            if (Ref > Begin && Ref < Begin + 0x400)
+            {
+                Bindings.push_back(ReadEditActionBinding(Ref));
+            }
+        }
+        return Bindings;
+    };
+
+    const std::vector<FEditActionBinding> Reset = BindingsOf("BuildingEditReset");
+    const std::vector<FEditActionBinding> Exit = BindingsOf("CompleteBuildingEditInteraction");
+    const wchar_t* SelectAction = L"EditSelect";
+    std::vector<FEditActionBinding> Select = BindingsOf("EditSelect");
+    if (Select.empty())
+    {
+        SelectAction = L"Fire";
+        Select = BindingsOf("Fire");
+    }
+    if (Select.size() != 2 || Reset.size() != 1 || Exit.size() != 1)
+    {
+        Log::Warning(L"Finder: the building edit's bindings not found ({} select, {} reset, {} exit)", Select.size(), Reset.size(), Exit.size());
+        return false;
+    }
+
+    // All four go to the same component through the same BindAction.
+    for (const FEditActionBinding& Binding : { Select[0], Select[1], Reset[0], Exit[0] })
+    {
+        if (!Binding.Method || Binding.ComponentOffset <= 0 || Binding.ComponentOffset != Exit[0].ComponentOffset || !IsInText(Binding.BindAction) || Binding.BindAction != Exit[0].BindAction)
+        {
+            Log::Warning(L"Finder: the building edit's bindings aren't laid out as expected");
+            return false;
+        }
+    }
+
+    if (Select[0].bPressed == Select[1].bPressed || !Reset[0].bPressed || !Exit[0].bPressed)
+    {
+        Log::Warning(L"Finder: the building edit's bindings aren't pressed and released as expected");
+        return false;
+    }
+
+    // From 11.21 at the latest LocalOnEditActionEnd confirms the edit itself with the game's own Confirm Edit on Release
+    // on (13.00 0x27D0370 calls OnExitEditModeKeyPressed). 10.40 has the setting, but only its touch button (HUDEditSelect,
+    // 0x1241400) reads it: 0x19B1320 doesn't.
+    const uintptr_t Released = Select[Select[0].bPressed ? 1 : 0].Method;
+    bool bGameConfirms = false;
+    for (const auto& [Site, Target] : Finder::DecodedDirectBranches(Released))
+    {
+        bGameConfirms = bGameConfirms || Target == Exit[0].Method;
+    }
+
+    const uintptr_t Setup = Finder::FunctionStart(Begin);
+    // APlayerController::Hook has swapped ConsoleKey and SendToConsole in this vtable by now, ahead of this slot (13.40 0x16B
+    // and 0x16C, this one 0x191; 14.00 0x16C, 0x16D and 0x192), and VTableIndex stops at a swapped slot.
+    const int32_t Index = FirstVTableIndex(PlayerControllerVTable, Setup, 0x300);
+    if (Index < 0)
+    {
+        Log::Warning(L"Finder: AFortPlayerController::SetupInputComponent isn't in its class's vtable");
+        return false;
+    }
+
+    Natives::UInputComponent_BindAction = reinterpret_cast<decltype(Natives::UInputComponent_BindAction)>(Exit[0].BindAction);
+    Natives::AFortPlayerController_SetupInputComponent = reinterpret_cast<decltype(Natives::AFortPlayerController_SetupInputComponent)>(Setup);
+    Natives::AFortPlayerController_OnExitEditModeKeyPressed = reinterpret_cast<void*>(Exit[0].Method);
+    Natives::AFortPlayerController_EditModeInputComponentOffset = Exit[0].ComponentOffset;
+    Natives::AFortPlayerController_EditSelectAction = SelectAction;
+    Natives::AFortPlayerController_bEditActionEndConfirms = bGameConfirms;
+    Natives::AFortPlayerController_SetupInputComponentIndex = Index;
+    Log::Info(L"Finder: AFortPlayerController::SetupInputComponent at 0x{:X} (slot 0x{:X}), OnExitEditModeKeyPressed 0x{:X}, EditModeInputComponent +0x{:X}, BindAction 0x{:X}, select action {}, released at 0x{:X} ({})",
+        Setup - Finder::ImageBase(), Index, Exit[0].Method - Finder::ImageBase(), Exit[0].ComponentOffset, Exit[0].BindAction - Finder::ImageBase(), SelectAction, Released - Finder::ImageBase(),
+        bGameConfirms ? L"confirms by the game's own setting" : L"doesn't confirm");
+    return true;
+}
+
+// UOnlineHotfixManager::HotfixIniFile (1.9.1 0x3C68890, which logs how long the update took): GetConfigFile, then
+// ConfigFile->CombineFromBuffer(IniData) (0x1310D80) as its third call. CombineFromBuffer reads the buffer a line at a
+// time, skipping CR and LF first. 4.2 asks FileName.Find(TEXT("Engine.ini")) first (0x626650), which makes
+// CombineFromBuffer (0x130B040) the fourth call there; so does 12.60 (CL-13315662, HotfixIniFile 0x7FF61697B230,
+// CombineFromBuffer 0x7FF618609A00). 13.20 (CL-13777676, 0x135ECD0) looks the file up in the manager's own array first,
+// so it is further on (0x318D240, called at 0x135EE94): the first later call whose target reads lines.
+// OutCombine is the last candidate looked at; true when it reads lines.
+static bool FindConfigFileCombineFromBuffer(uintptr_t& OutCombine)
+{
+    const auto ReadsLines = [](uintptr_t Function)
+    {
+        return Function
+            && Finder::TraceFind(Function, 48, [](uintptr_t Instruction) { return Byte(Instruction) == 0x66 && Byte(Instruction + 1) == 0x83 && Byte(Instruction + 3) == 0x0D; })
+            && Finder::TraceFind(Function, 48, [](uintptr_t Instruction) { return Byte(Instruction) == 0x66 && Byte(Instruction + 1) == 0x83 && Byte(Instruction + 3) == 0x0A; });
+    };
+    uintptr_t Combine = 0;
+    int32_t Calls = 0;
+    const uintptr_t HotfixIniFile = FunctionOf(L"Updating config from %s took %f seconds and reloaded %d objects");
+    Finder::TraceFind(HotfixIniFile, 64, [&](uintptr_t Instruction)
+    {
+        if (Byte(Instruction) != 0xE8 || ++Calls < 3)
+        {
+            return false;
+        }
+        Combine = Finder::RelativeTarget(Instruction, 1, 5);
+        return ReadsLines(Combine) || Calls >= 4;
+    });
+    if (HotfixIniFile && !ReadsLines(Combine))
+    {
+        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(HotfixIniFile))
+        {
+            if (Call < HotfixIniFile + 0x400 && ReadsLines(Target))
+            {
+                Combine = Target;
+                break;
+            }
+        }
+    }
+    OutCombine = Combine;
+    return ReadsLines(Combine);
+}
+
+// FConfigCacheIni::Find(Filename, false): GetString's first call after an xor r8d, r8d (1.9.1 GetString 0x131D1A0 ->
+// Find 0x1316B30; 12.60 0x7FF618613C20 -> 0x7FF61860DD10, after a config-read tracker call).
+static uintptr_t FindConfigCacheFindFromGetString(uintptr_t GetString)
+{
+    bool bNoCreate = false;
+    uintptr_t Find = 0;
+    Finder::TraceFind(GetString, 48, [&](uintptr_t Instruction)
+    {
+        if (Byte(Instruction) == 0x45 && Byte(Instruction + 1) == 0x33 && Byte(Instruction + 2) == 0xC0)
+        {
+            bNoCreate = true;
+            return false;
+        }
+        Find = bNoCreate && Byte(Instruction) == 0xE8 ? Finder::RelativeTarget(Instruction, 1, 5) : 0;
+        return Find != 0;
+    });
+    return Find;
+}
+
+// A global the code writes: an FString like GGameIni lives in .data, the string literals beside it in .rdata. Read from
+// the image's section headers, not the pages' protection, which a packer may have widened.
+static bool IsWritableData(uintptr_t Address)
+{
+    const uintptr_t Base = Finder::ImageBase();
+    const auto* DosHeader = reinterpret_cast<const IMAGE_DOS_HEADER*>(Base);
+    const auto* NtHeaders = reinterpret_cast<const IMAGE_NT_HEADERS64*>(Base + DosHeader->e_lfanew);
+    const IMAGE_SECTION_HEADER* Section = IMAGE_FIRST_SECTION(NtHeaders);
+    for (WORD Index = 0; Address >= Base && Index < NtHeaders->FileHeader.NumberOfSections; ++Index, ++Section)
+    {
+        const uintptr_t Begin = Base + Section->VirtualAddress;
+        if (Address >= Begin && Address < Begin + Section->Misc.VirtualSize)
+        {
+            return (Section->Characteristics & IMAGE_SCN_MEM_WRITE) && !(Section->Characteristics & IMAGE_SCN_MEM_EXECUTE);
+        }
+    }
+    return false;
+}
+
+static bool IsWideString(uintptr_t Address, const wchar_t* Text)
+{
+    const size_t Size = (wcslen(Text) + 1) * sizeof(wchar_t);
+    return Address && Finder::IsReadable(reinterpret_cast<const void*>(Address), Size) && memcmp(reinterpret_cast<const void*>(Address), Text, Size) == 0;
+}
+
+// The global FConfigCacheIni::InitializeConfigSystem passes as LoadGlobalIniFile's FinalIniFilename for BaseIniName:
+// lea rdx, [L"Engine"]; ...; lea rcx, [GEngineIni]; ...; call (12.60 0x7FF618615E00 / 0x7FF618615E0C, GEngineIni
+// 0x7FF61DBE7648; L"Game" 0x7FF61861627C / 0x7FF618616288, GGameIni 0x7FF61DBE76F8). 0 when not in that shape.
+static uintptr_t GlobalIniFilenameFor(const std::vector<std::pair<uintptr_t, uintptr_t>>& AddressesTaken, const wchar_t* BaseIniName)
+{
+    for (size_t Index = 0; Index + 1 < AddressesTaken.size(); ++Index)
+    {
+        if (IsWideString(AddressesTaken[Index].second, BaseIniName))
+        {
+            const std::pair<uintptr_t, uintptr_t>& Next = AddressesTaken[Index + 1];
+            return Next.first - AddressesTaken[Index].first <= 0x20 && IsWritableData(Next.second) ? Next.second : 0;
+        }
+    }
+    return 0;
+}
+
+bool Finder::ResolvePurchaseFlowConfig()
+{
+    if (Natives::FConfigCacheIni_GetString && Natives::FConfigFile_CombineFromBuffer && Natives::GEngineIni)
+    {
+        return true;
+    }
+
+    // The purchase flow's registration (12.60 0x7FF617B914F0, behind the RegisterForEpicPurchasingDisplay exec
+    // 0x7FF6183371A0) reads GConfig->GetStr(TEXT("EpicPurchaseFlow"), Key, GGameIni): mov rcx, [GConfig]; lea rdi,
+    // [GGameIni]; mov [rsp+20h], rdi; lea r8, [L"EpicPurchaseFlow"]; call GetStr (0x7FF618613BE0), which only calls
+    // GetString (0x7FF618613C20). The "%sAltDomains" key it formats next names the function.
+    const uintptr_t Registration = FunctionOf(L"%sAltDomains");
+    uintptr_t Config = 0;
+    uintptr_t GameIni = 0;
+    uintptr_t SectionLea = 0;
+    for (const std::pair<uintptr_t, uintptr_t>& Reference : Registration ? Finder::DecodedRipReferences(Registration) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        const uint8_t Rex = Byte(Reference.first);
+        if ((Rex == 0x48 || Rex == 0x4C) && Byte(Reference.first + 1) == 0x8B && Byte(Reference.first + 2) == 0x0D)
+        {
+            Config = Reference.second;  // mov rcx, [rip+X]
+            GameIni = 0;
+        }
+        else if (Config && (Rex == 0x48 || Rex == 0x4C) && Byte(Reference.first + 1) == 0x8D && IsWritableData(Reference.second) && Reference.second != Config)
+        {
+            GameIni = GameIni ? GameIni : Reference.second;
+        }
+        else if (Config && IsWideString(Reference.second, L"EpicPurchaseFlow"))
+        {
+            SectionLea = Reference.first;
+            break;
+        }
+    }
+    // 15.00 (CL-14835335 0x29E89C5) loads the section's name first: lea r8, [L"EpicPurchaseFlow"]; lea rsi, [GGameIni];
+    // ...; call GetStr.
+    for (const std::pair<uintptr_t, uintptr_t>& Reference : SectionLea && !GameIni ? Finder::DecodedRipReferences(Registration) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (Reference.first > SectionLea && Reference.first - SectionLea <= 0x10 && (Byte(Reference.first) == 0x48 || Byte(Reference.first) == 0x4C) && Byte(Reference.first + 1) == 0x8D
+            && IsWritableData(Reference.second) && Reference.second != Config)
+        {
+            GameIni = Reference.second;
+            break;
+        }
+    }
+    uintptr_t GetStr = 0;
+    for (const std::pair<uintptr_t, uintptr_t>& Call : SectionLea ? Finder::DecodedDirectCalls(Registration) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (Call.first > SectionLea)
+        {
+            GetStr = Call.first - SectionLea <= 0x20 ? Call.second : 0;
+            break;
+        }
+    }
+    const uintptr_t GetString = Finder::TraceFind(GetStr, 24, [](uintptr_t Instruction) { return Byte(Instruction) == 0xE8; });
+    const uintptr_t GetStringTarget = GetString ? Finder::RelativeTarget(GetString, 1, 5) : 0;
+    const uintptr_t Find = FindConfigCacheFindFromGetString(GetStringTarget);
+
+    const uintptr_t InitializeConfigSystem = FunctionOf(L"IniBootstrap=");
+    const std::vector<std::pair<uintptr_t, uintptr_t>> InitTaken = InitializeConfigSystem ? Finder::DecodedAddressesTaken(InitializeConfigSystem) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    const uintptr_t EngineIni = GlobalIniFilenameFor(InitTaken, L"Engine");
+    const uintptr_t InitGameIni = GlobalIniFilenameFor(InitTaken, L"Game");
+
+    uintptr_t Combine = 0;
+    const bool bCombineReadsLines = FindConfigFileCombineFromBuffer(Combine);
+
+    const auto Rva = [](uintptr_t Address) { return Address ? Address - Finder::ImageBase() : 0; };
+    if (!Config || !GameIni || !GetStringTarget || !Find || !EngineIni || InitGameIni != GameIni || !bCombineReadsLines
+        || (Natives::GConfig && reinterpret_cast<uintptr_t>(Natives::GConfig) != Config)
+        || (Natives::GGameIni && reinterpret_cast<uintptr_t>(Natives::GGameIni) != GameIni)
+        || (Natives::GEngineIni && reinterpret_cast<uintptr_t>(Natives::GEngineIni) != EngineIni))
+    {
+        Log::Info(L"Finder: purchase flow config not found (registration +0x{:X}, GConfig +0x{:X}, GGameIni +0x{:X}/+0x{:X}, GetString +0x{:X}, Find +0x{:X}, GEngineIni +0x{:X}, CombineFromBuffer +0x{:X})",
+            Rva(Registration), Rva(Config), Rva(GameIni), Rva(InitGameIni), Rva(GetStringTarget), Rva(Find), Rva(EngineIni), bCombineReadsLines ? Rva(Combine) : 0);
+        return false;
+    }
+
+    Natives::GConfig = reinterpret_cast<void**>(Config);
+    Natives::GGameIni = reinterpret_cast<const FString*>(GameIni);
+    Natives::GEngineIni = reinterpret_cast<const FString*>(EngineIni);
+    Natives::FConfigCacheIni_Find = reinterpret_cast<decltype(Natives::FConfigCacheIni_Find)>(Find);
+    Natives::FConfigFile_CombineFromBuffer = reinterpret_cast<decltype(Natives::FConfigFile_CombineFromBuffer)>(Combine);
+    Natives::FConfigCacheIni_GetString = reinterpret_cast<decltype(Natives::FConfigCacheIni_GetString)>(GetStringTarget);
+    Log::Info(L"Finder: purchase flow config: GConfig +0x{:X}, GGameIni +0x{:X}, GEngineIni +0x{:X}, FConfigCacheIni::GetString +0x{:X}, Find +0x{:X}, FConfigFile::CombineFromBuffer +0x{:X}",
+        Rva(Config), Rva(GameIni), Rva(EngineIni), Rva(GetStringTarget), Rva(Find), Rva(Combine));
+    return true;
+}
+
+bool Finder::ResolveConfigReadyForUse()
+{
+    if (Natives::FCoreDelegates_ConfigReadyForUse)
+    {
+        return true;
+    }
+
+    // FConfigCacheIni::InitializeConfigSystem ends, on its IniBootstrap path and its normal one, with
+    //   GConfig->bIsReadyForUse = true;
+    //   FCoreDelegates::ConfigReadyForUse.Broadcast();
+    // mov rax, [GConfig]; lea rcx, Delegate; mov byte ptr [rax+59h], 1; call Broadcast (12.50 0x2C2E0EE and 0x2C2E963, 12.61
+    // 0x2C66313, 13.00 0x30EFDE2, 13.40 0x32B0912, 14.20 0x34423E3: delegate 0x8A68940, broadcast 0x9A4C60).
+    if (!Finder::ResolvePurchaseFlowConfig())
+    {
+        return false;
+    }
+    const uintptr_t InitializeConfigSystem = FunctionOf(L"IniBootstrap=");
+    const std::vector<std::pair<uintptr_t, uintptr_t>> References = InitializeConfigSystem ? Finder::DecodedRipReferences(InitializeConfigSystem) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    uintptr_t Delegate = 0;
+    uintptr_t Broadcast = 0;
+    int32_t ReadyOffset = -1;
+    bool bAgree = true;
+    for (size_t Index = 0; Index + 1 < References.size(); ++Index)
+    {
+        const uintptr_t Load = References[Index].first;
+        const uintptr_t Lea = References[Index + 1].first;
+        if (References[Index].second != reinterpret_cast<uintptr_t>(Natives::GConfig) || Byte(Load) != 0x48 || Byte(Load + 1) != 0x8B || Byte(Load + 2) != 0x05
+            || Lea != Load + 7 || Byte(Lea) != 0x48 || Byte(Lea + 1) != 0x8D || Byte(Lea + 2) != 0x0D
+            || Byte(Lea + 7) != 0xC6 || Byte(Lea + 8) != 0x40 || Byte(Lea + 10) != 1 || Byte(Lea + 11) != 0xE8)
+        {
+            continue;
+        }
+        const uintptr_t Target = Finder::RelativeTarget(Lea + 11, 1, 5);
+        if (!IsWritableData(References[Index + 1].second) || !IsInText(Target) || BroadcastLockOffset(Target) != 0x14)
+        {
+            continue;
+        }
+        bAgree &= !Delegate || (Delegate == References[Index + 1].second && Broadcast == Target && ReadyOffset == Byte(Lea + 9));
+        Delegate = References[Index + 1].second;
+        Broadcast = Target;
+        ReadyOffset = Byte(Lea + 9);
+    }
+    if (!Delegate || !bAgree)
+    {
+        Log::Error(L"Finder: FCoreDelegates::ConfigReadyForUse not found (InitializeConfigSystem +0x{:X})", InitializeConfigSystem ? InitializeConfigSystem - Finder::ImageBase() : 0);
+        return false;
+    }
+
+    ReadDelegateLayoutFromBroadcast(Broadcast, L"FCoreDelegates::ConfigReadyForUse");
+    Natives::FConfigCacheIni_bIsReadyForUse = ReadyOffset;
+    Natives::FCoreDelegates_ConfigReadyForUse = reinterpret_cast<void*>(Delegate);
+    Log::Info(L"Finder: FCoreDelegates::ConfigReadyForUse is at 0x{:X} (InitializeConfigSystem's broadcast 0x{:X}), FConfigCacheIni::bIsReadyForUse +0x{:X}",
+        Delegate - Finder::ImageBase(), Broadcast - Finder::ImageBase(), ReadyOffset);
     return true;
 }
 
@@ -22126,18 +26693,7 @@ bool Finder::ResolveConfigCombine()
         GetString = Byte(Instruction) == 0xE8 ? Finder::RelativeTarget(Instruction, 1, 5) : 0;
         return GetString != 0;
     });
-    bool bNoCreate = false;
-    uintptr_t Find = 0;
-    Finder::TraceFind(GetString, 48, [&](uintptr_t Instruction)
-    {
-        if (Byte(Instruction) == 0x45 && Byte(Instruction + 1) == 0x33 && Byte(Instruction + 2) == 0xC0)
-        {
-            bNoCreate = true;
-            return false;
-        }
-        Find = bNoCreate && Byte(Instruction) == 0xE8 ? Finder::RelativeTarget(Instruction, 1, 5) : 0;
-        return Find != 0;
-    });
+    const uintptr_t Find = FindConfigCacheFindFromGetString(GetString);
 
     // FOnlineVoiceImpl::Init (1.9.1 0x3A5BAE0) opens with GConfig->GetInt(L"OnlineSubsystem", L"MaxLocalTalkers", ...,
     // GEngineIni): mov rcx, [GConfig]; lea rsi, [GEngineIni]; ...; mov [rsp+20h], rsi; call.
@@ -22165,28 +26721,8 @@ bool Finder::ResolveConfigCombine()
         return Byte(Instruction) == 0xE8;
     });
 
-    // UOnlineHotfixManager::HotfixIniFile (1.9.1 0x3C68890, which logs how long the update took): GetConfigFile,
-    // then ConfigFile->CombineFromBuffer(IniData) (0x1310D80) as its third call. CombineFromBuffer reads the buffer a
-    // line at a time, skipping CR and LF first. 4.2 asks FileName.Find(TEXT("Engine.ini")) first (0x626650), which makes
-    // CombineFromBuffer (0x130B040) the fourth call there.
-    const auto ReadsLines = [](uintptr_t Function)
-    {
-        return Function
-            && Finder::TraceFind(Function, 48, [](uintptr_t Instruction) { return Byte(Instruction) == 0x66 && Byte(Instruction + 1) == 0x83 && Byte(Instruction + 3) == 0x0D; })
-            && Finder::TraceFind(Function, 48, [](uintptr_t Instruction) { return Byte(Instruction) == 0x66 && Byte(Instruction + 1) == 0x83 && Byte(Instruction + 3) == 0x0A; });
-    };
     uintptr_t Combine = 0;
-    int32_t Calls = 0;
-    Finder::TraceFind(FunctionOf(L"Updating config from %s took %f seconds and reloaded %d objects"), 64, [&](uintptr_t Instruction)
-    {
-        if (Byte(Instruction) != 0xE8 || ++Calls < 3)
-        {
-            return false;
-        }
-        Combine = Finder::RelativeTarget(Instruction, 1, 5);
-        return ReadsLines(Combine) || Calls >= 4;
-    });
-    const bool bCombineReadsLines = ReadsLines(Combine);
+    const bool bCombineReadsLines = FindConfigFileCombineFromBuffer(Combine);
 
     if (!Find || !Config || !EngineIni || !bCombineReadsLines)
     {
@@ -22283,6 +26819,43 @@ bool Finder::ResolveHotfixedEncryptionKeys()
     return true;
 }
 
+bool Finder::ResolveUncompressMemory()
+{
+    static const bool bResolved = []
+    {
+        const auto Refs = Finder::StringRefs(L"FCompression::UncompressMemory - Failed to uncompress memory (%d/%d) from address %p using format %s, this may indicate the asset is corrupt!");
+        const uintptr_t Function = Refs.size() == 1 ? Finder::FunctionStart(Refs[0]) : 0;
+        if (!Function)
+        {
+            Log::Error(L"IoStore: FCompression::UncompressMemory isn't found, so no file can be read out of a container");
+            return false;
+        }
+        Natives::FCompression_UncompressMemory = reinterpret_cast<decltype(Natives::FCompression_UncompressMemory)>(Function);
+        return true;
+    }();
+    return bResolved;
+}
+
+bool Finder::ResolvePakSigningKeysDelegate()
+{
+    static const bool bResolved = []
+    {
+        // 14.40 CL-14550713 FIoStoreTocResource::Read (0x34B77C0) at 0x34B80AF: call FCoreDelegates::GetPakSigningKeysDelegate;
+        // cmp [rax+8], esi; jz (not bound), just before the refusal.
+        const auto Refs = Finder::StringRefs(L"Missing signature");
+        const uintptr_t Site = Refs.size() == 1 ? FindInstruction(Refs[0] - 0x60, Refs[0], { 0xE8, -1, -1, -1, -1, 0x39, -1, 0x08, 0x74 }) : 0;
+        const uintptr_t Function = Site ? Finder::RelativeTarget(Site, 1, 5) : 0;
+        if (!IsInText(Function))
+        {
+            Log::Warning(L"IoStore: FCoreDelegates::GetPakSigningKeysDelegate isn't found, so the engine refuses Core's unsigned containers");
+            return false;
+        }
+        Natives::FCoreDelegates_GetPakSigningKeysDelegate = reinterpret_cast<decltype(Natives::FCoreDelegates_GetPakSigningKeysDelegate)>(Function);
+        return true;
+    }();
+    return bResolved;
+}
+
 bool Finder::ResolvePakPlatformFileMount()
 {
     static const bool bResolved = []
@@ -22338,6 +26911,40 @@ bool Finder::ResolvePakPlatformFileMount()
             SignedOffset = static_cast<int8_t>(Byte(Instruction + (bSib ? 5 : 4)));
             return true;
         });
+        // 13.00 (CL-13649278, UE 4.26) opens Mount (0x44A1710) with a stack cookie and more saved registers, so its
+        // movzx r9d, byte ptr [r13+30h] (0x44A17DA) is the 50th instruction, past the trace above. Only when that finds
+        // nothing, a longer trace takes the movzx that FPakFile's construction follows with mov rdx, [same base+8]
+        // (LowerLevel, 0x44A17E2), the same call as 8.40's.
+        if (bMountLogsFailure && SignedOffset <= 0)
+        {
+            Finder::TraceFind(Mount, 96, [&](uintptr_t Instruction)
+            {
+                const uint8_t Rex = Byte(Instruction);
+                const uint8_t ModRM = Byte(Instruction + 3);
+                if ((Rex != 0x44 && Rex != 0x45) || Byte(Instruction + 1) != 0x0F || Byte(Instruction + 2) != 0xB6 || (ModRM & 0xF8) != 0x48)
+                {
+                    return false;
+                }
+                const bool bSib = (ModRM & 7) == 4;
+                const uint8_t Base = static_cast<uint8_t>((bSib ? Byte(Instruction + 4) : ModRM) & 7);
+                if (bSib && (Byte(Instruction + 4) & 0xF8) != 0x20)
+                {
+                    return false;  // [base+index*scale+disp8]: not a member read
+                }
+                const uint8_t LoadRex = Rex == 0x45 ? 0x49 : 0x48;
+                const bool bLoadsLowerLevel = Finder::TraceFind(Instruction + (bSib ? 6 : 5), 4, [&](uintptr_t Next)
+                {
+                    return Byte(Next) == LoadRex && Byte(Next + 1) == 0x8B && Byte(Next + 2) == (0x50 | Base)
+                        && (Base == 4 ? Byte(Next + 3) == 0x24 && Byte(Next + 4) == 0x08 : Byte(Next + 3) == 0x08);
+                }) != 0;
+                if (!bLoadsLowerLevel)
+                {
+                    return false;
+                }
+                SignedOffset = static_cast<int8_t>(Byte(Instruction + (bSib ? 5 : 4)));
+                return true;
+            });
+        }
 
         if (!Get || !FindPlatformFile || Disagreeing > Most || !bMountLogsFailure || SignedOffset <= 0)
         {
@@ -22595,6 +27202,36 @@ bool Finder::ResolveMcpBasicAuth()
     return true;
 }
 
+bool Finder::ResolveOnlineGetSubsystem()
+{
+    if (Natives::Online_GetSubsystem)
+    {
+        return true;
+    }
+
+    // The matchmaking service plugin's ObtainTicket (12.61 +0x105EF60, 13.00 +0x13DCFC0) opens with its world, then
+    // lea rdx, L"MCP"; ...; call FName::FName; mov rdx, rax; mov rcx, rbx; call Online::GetSubsystem (12.61 +0xF67870,
+    // 13.00 +0x12D4B90). Builds before the plugin have no such function.
+    const uintptr_t ObtainTicket = FunctionOf(L"ObtainTicket - ServicePerms == NULL");
+    const uintptr_t End = ObtainTicket ? ObtainTicket + 0x80 : 0;
+    for (uintptr_t Lea = FindInstruction(ObtainTicket, End, { 0x48, 0x8D, 0x15 }); Lea; Lea = FindInstruction(Lea + 1, End, { 0x48, 0x8D, 0x15 }))
+    {
+        if (memcmp(reinterpret_cast<const void*>(Finder::RelativeTarget(Lea, 3, 7)), L"MCP", sizeof(L"MCP")) != 0)
+        {
+            continue;
+        }
+        const uintptr_t NameCall = FindRawCall(Lea + 7, Lea + 0x20);
+        const uintptr_t Call = NameCall && FindInstruction(NameCall + 5, NameCall + 12, { 0x48, 0x8B, 0xD0, 0x48, 0x8B, -1, 0xE8 }) == NameCall + 5 ? NameCall + 11 : 0;
+        if (Call)
+        {
+            Natives::Online_GetSubsystem = reinterpret_cast<decltype(Natives::Online_GetSubsystem)>(Finder::RelativeTarget(Call, 1, 5));
+            Log::Info(L"Finder: Online::GetSubsystem +0x{:X} (the matchmaking service's ObtainTicket +0x{:X})", Finder::RelativeTarget(Call, 1, 5) - Finder::ImageBase(), ObtainTicket - Finder::ImageBase());
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Finder::ResolveOnlineVoice()
 {
     if (Natives::FOnlineVoiceImpl_VTable)
@@ -22641,7 +27278,15 @@ bool Finder::ResolveOnlineVoice()
         RegisterLocalIndex = reinterpret_cast<uintptr_t>(VTable[Index]) == RegisterLocal ? Index : -1;
     }
 
+    // StartNetworkedVoice and StopNetworkedVoice (1.7.2 slots 3 and 4, 14.00 0xBFF3D0 and 0xBFFB50) are the two slots
+    // before it and log too.
+    const uintptr_t Start = FunctionOf(L"Starting networked voice for user: %d");
+    const uintptr_t Stop = FunctionOf(L"Stopping networked voice for user: %d");
+    const bool bStartsAndStops = Start && Stop && RegisterLocalIndex > 1 && reinterpret_cast<uintptr_t>(VTable[RegisterLocalIndex - 2]) == Start && reinterpret_cast<uintptr_t>(VTable[RegisterLocalIndex - 1]) == Stop;
+
     Natives::FOnlineVoiceImpl_VTable = VTable;
+    Natives::FOnlineVoiceImpl_StartNetworkedVoiceIndex = bStartsAndStops ? RegisterLocalIndex - 2 : -1;
+    Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex = bStartsAndStops ? RegisterLocalIndex - 1 : -1;
     Natives::FOnlineVoiceImpl_InitIndex = 0;
     Natives::FOnlineVoiceImpl_SerializeRemotePacketIndex = UnmuteIndex + 1;
     Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex = RegisterLocalIndex;
@@ -22681,7 +27326,48 @@ bool Finder::ResolveOnlineVoice()
     {
         Log::Warning(L"Finder: FVoicePacket::GetSender slot {} or FOnlineVoiceImpl::Tick slot {} not found; the HUD won't show who's talking", Natives::FVoicePacket_GetSenderIndex, TickIndex);
     }
-    Log::Info(L"Finder: FOnlineVoiceImpl vtable at 0x{:X}, SerializeRemotePacket slot 0x{:X}, RegisterLocalTalker slot 0x{:X}, Tick slot 0x{:X}, packet GetSender slot {}", reinterpret_cast<uintptr_t>(VTable) - Finder::ImageBase(), UnmuteIndex + 1, RegisterLocalIndex, TickIndex, Natives::FVoicePacket_GetSenderIndex);
+    Log::Info(L"Finder: FOnlineVoiceImpl vtable at 0x{:X}, SerializeRemotePacket slot 0x{:X}, RegisterLocalTalker slot 0x{:X}, StopNetworkedVoice slot {}, Tick slot 0x{:X}, packet GetSender slot {}", reinterpret_cast<uintptr_t>(VTable) - Finder::ImageBase(), UnmuteIndex + 1, RegisterLocalIndex, Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex, TickIndex, Natives::FVoicePacket_GetSenderIndex);
+    return true;
+}
+
+bool Finder::ResolveVoiceEngineSubsystem()
+{
+    static bool bSearched = false;
+    if (bSearched || !Natives::FOnlineVoiceImpl_VTable)
+    {
+        return Natives::FVoiceEngineImpl_VTable != nullptr;
+    }
+    bSearched = true;
+
+    // FVoiceEngineImpl::Init (14.00 0xBE49B0, slot 0 of the vtable at 0x6402AD0; 11.31 0x8EE1E0) starts with its own
+    // GetOnlineSubSystem: mov rax, [rcx]; ...; call [rax+118h]; mov rcx, rax; test rax, rax (11.31 +100h). Where Init asks
+    // the subsystem it was made with instead, there is no such call and nothing to do.
+    const uintptr_t Init = FunctionOf(L"Voice capture initialization failed!");
+    void** const VTable = Init ? Finder::VTableContaining(Init, 0, 1) : nullptr;
+    const uintptr_t This = VTable ? FindInstruction(Init, Init + 0x18, { 0x48, 0x8B, 0x01 }) : 0;
+    const uintptr_t Call = This ? FindInstruction(This, This + 0x20, { 0xFF, 0x90, -1, -1, 0x00, 0x00, 0x48, 0x8B, 0xC8, 0x48, 0x85, 0xC0 }) : 0;
+    const int32_t Offset = Call ? *reinterpret_cast<const int32_t*>(Call + 2) : 0;
+    if (Offset <= 0 || Offset % 8 != 0 || !VTableEntry(VTable, Offset / 8))
+    {
+        Log::Info(L"Finder: the voice engine's Init (0x{:X}) doesn't ask GetOnlineSubSystem", Init ? Init - Finder::ImageBase() : 0);
+        return false;
+    }
+
+    // FOnlineVoiceImpl::Tick (14.00 0xC01AB0) asks its OnlineSubsystem first: mov rcx, [rcx+20h]; ...; mov rax, [rcx].
+    const uintptr_t Tick = Natives::FOnlineVoiceImpl_TickIndex >= 0 ? VTableEntry(Natives::FOnlineVoiceImpl_VTable, Natives::FOnlineVoiceImpl_TickIndex) : 0;
+    const uintptr_t Subsystem = Tick ? FindInstruction(Tick, Tick + 0x20, { 0x48, 0x8B, 0x49, -1 }) : 0;
+    if (!Subsystem || Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex < 0)
+    {
+        Log::Warning(L"Finder: FOnlineVoiceImpl's OnlineSubsystem (tick 0x{:X}) or StopNetworkedVoice (slot {}) not found, voice chat stays off", Tick ? Tick - Finder::ImageBase() : 0,
+            Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex);
+        return false;
+    }
+
+    Natives::FOnlineVoiceImpl_OnlineSubsystemOffset = Byte(Subsystem + 3);
+    Natives::FVoiceEngineImpl_GetOnlineSubSystemIndex = Offset / 8;
+    Natives::FVoiceEngineImpl_VTable = VTable;
+    Log::Info(L"Finder: FVoiceEngineImpl vtable at 0x{:X}, GetOnlineSubSystem slot 0x{:X}, FOnlineVoiceImpl::OnlineSubsystem +0x{:X}",
+        reinterpret_cast<uintptr_t>(VTable) - Finder::ImageBase(), Offset / 8, Natives::FOnlineVoiceImpl_OnlineSubsystemOffset);
     return true;
 }
 
@@ -22733,6 +27419,71 @@ bool Finder::ResolveFortAssetManagerGameFeatures()
         }
     }
     Log::Error(L"Finder: UFortAssetManager's game feature state setter not found, so a dedicated server never loads its map");
+    return false;
+}
+
+// The first member a function takes the address of: lea reg, [rcx+disp32] or add rcx, imm32.
+static ptrdiff_t FirstMemberAddressTaken(uintptr_t Function)
+{
+    const uintptr_t Lea = FindInstruction(Function, Function + 0x40, { -1, 0x8D, -1, -1, -1, 0x00, 0x00 });
+    if (Lea && (Byte(Lea) & 0xFB) == 0x48 && (Byte(Lea + 2) & 0xC7) == 0x81)
+    {
+        return *reinterpret_cast<const int32_t*>(Lea + 3);
+    }
+    const uintptr_t Add = FindInstruction(Function, Function + 0x40, { 0x48, 0x81, 0xC1, -1, -1, 0x00, 0x00 });
+    return Add ? *reinterpret_cast<const int32_t*>(Add + 3) : 0;
+}
+
+bool Finder::ResolveFortAssetManagerItemMapsLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::UFortAssetManager_InitializeItemToSchematicMaps && Natives::UFortAssetManager_InitializeItemToParentItemMaps;
+    }
+    bSearched = true;
+
+    // 13.20 (CL-13777676): PostInitialAssetScan (0x22E1D10, slot 0x8F) calls both, and each names itself in the text it
+    // hands to the adder (0x22B7660). Only the slots the class overrides are read, with the functions they call.
+    void** const VTable = CdoVTable(L"/Script/FortniteGame.FortAssetManager");
+    void** const BaseVTable = CdoVTable(L"/Script/Engine.AssetManager");
+    const auto Names = [](uintptr_t Function, const wchar_t* Text)
+    {
+        const std::vector<std::pair<uintptr_t, uintptr_t>> Taken = Finder::DecodedAddressesTaken(Function);
+        return std::any_of(Taken.begin(), Taken.end(), [Text](const auto& Lea) { return IsWideString(Lea.second, Text); });
+    };
+    for (int32_t Index = 0; VTable && BaseVTable && Index < 0x100; ++Index)
+    {
+        const uintptr_t Entry = VTableEntry(VTable, Index);
+        if (!Entry || Entry == VTableEntry(BaseVTable, Index) || Finder::FunctionStart(Entry) != Entry)
+        {
+            continue;
+        }
+        uintptr_t Schematics = 0;
+        uintptr_t Parents = 0;
+        for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Entry))
+        {
+            if (!Schematics && Names(Target, L"UFortAssetManager::InitializeItemToSchematicMaps"))
+            {
+                Schematics = Target;
+            }
+            else if (!Parents && Names(Target, L"UFortAssetManager::InitializeItemToParentItemMaps - ItemToConversionParentItemMap"))
+            {
+                Parents = Target;
+            }
+        }
+        if (Schematics && Parents)
+        {
+            Natives::UFortAssetManager_InitializeItemToSchematicMaps = reinterpret_cast<decltype(Natives::UFortAssetManager_InitializeItemToSchematicMaps)>(Schematics);
+            Natives::UFortAssetManager_InitializeItemToParentItemMaps = reinterpret_cast<decltype(Natives::UFortAssetManager_InitializeItemToParentItemMaps)>(Parents);
+            Natives::UFortAssetManager_ItemToSchematicMap = FirstMemberAddressTaken(Schematics);
+            Natives::UFortAssetManager_ItemToConversionParentItemMap = FirstMemberAddressTaken(Parents);
+            Log::Info(L"Finder: UFortAssetManager::PostInitialAssetScan is slot 0x{:X}, InitializeItemToSchematicMaps +0x{:X} (map +0x{:X}), InitializeItemToParentItemMaps +0x{:X} (map +0x{:X})",
+                Index, Schematics - Finder::ImageBase(), Natives::UFortAssetManager_ItemToSchematicMap, Parents - Finder::ImageBase(), Natives::UFortAssetManager_ItemToConversionParentItemMap);
+            return true;
+        }
+    }
+    Log::Info(L"Finder: UFortAssetManager::PostInitialAssetScan fills no item maps here, they are left to the build");
     return false;
 }
 
@@ -23140,7 +27891,15 @@ bool Finder::ResolveBuildingRestorationLive(ptrdiff_t EditingPlayerOffset)
     const uintptr_t ReplaceEnd = ReplaceEntry && Finder::FunctionStart(ReplaceEntry) == ReplaceEntry ? Finder::FunctionEnd(ReplaceEntry) : 0;
     const bool bReplaceSpawns = ReplaceEnd > ReplaceEntry && CallsSpawnActor(ReplaceEntry, ReplaceEnd) != 0;
     const uintptr_t SetEditingEntry = VTableEntry(BuildingVTable, SetEditing);
-    const bool bSetEditingStores = SetEditingEntry && FindInstruction(SetEditingEntry, SetEditingEntry + 0x60, { 0x48, 0x89, -1, O0, O1, O2, O3 });
+    bool bSetEditingStores = SetEditingEntry && FindInstruction(SetEditingEntry, SetEditingEntry + 0x60, { 0x48, 0x89, -1, O0, O1, O2, O3 });
+    // 12.60 (CL-13315662, 0x1C1B840; 12.41 CL-12905909 stores within 0x60, 12.50 unchecked) first updates the editing
+    // player's weak pointer at +0xA18, so the store
+    // (mov [rbx+0A10h], rdi) comes at +0x6C: where the first 0x60 bytes don't store, the rest of the function counts.
+    const uintptr_t SetEditingEnd = !bSetEditingStores && SetEditingEntry && Finder::FunctionStart(SetEditingEntry) == SetEditingEntry ? Finder::FunctionEnd(SetEditingEntry) : 0;
+    if (SetEditingEnd > SetEditingEntry + 0x60)
+    {
+        bSetEditingStores = FindInstruction(SetEditingEntry, std::min(SetEditingEnd, SetEditingEntry + 0x100), { 0x48, 0x89, -1, O0, O1, O2, O3 }) != 0;
+    }
     const bool bUpgradeReplaces = Has(Slots(VTableEntry(BuildingVTable, Upgrade)), Replace);
 
     // AFortAIController::CreateBuildingActor (1.8.1 0x2C1470, 1.8 0x2C1120) spawns its piece and makes three virtual calls
@@ -23236,7 +27995,7 @@ bool Finder::ResolveAbilitySpecLive()
 
     // The emote play body (1.8.2's) gives the pawn's ability system the emote ability with GiveAbilityAndActivateOnce
     // (1.8.1 0x3E4FC90, 1.8.2 0x3E58D50, 1.9 0x3E882C0, 1.9.1 0x3EA93F0), which the engine keeps.
-    Require(L"UAbilitySystemComponent::GiveAbilityAndActivateOnce", Natives::UAbilitySystemComponent_GiveAbilityAndActivateOnce, FunctionOf(L"GiveAbilityAndActivateOnce called on ability %s on the client, not allowed!"));
+    Require(L"UAbilitySystemComponent::GiveAbilityAndActivateOnce", Natives::UAbilitySystemComponent_GiveAbilityAndActivateOnce, GiveAbilityAndActivateOnceFunction());
 
     // The spec it builds takes a new handle inline (FGameplayAbilitySpecHandle::GenerateNewHandle: Handle = GHandleID++).
     // The constructor from a spec def does the same: mov eax, [GHandleID] ... inc [GHandleID] (1.8.1 0x3D814D6 and
@@ -23379,7 +28138,12 @@ bool Finder::ResolvePickupCanInteractLive(ptrdiff_t PickedUpOffset)
     int32_t CanInteractIndex = -1;
     // 12.21 (CL-12353830, slot 4 0x1EF9500) starts with a stat scope and a cache refresh, so its checks are 0x73 and
     // 0x82 bytes in: the wider window is tried only where the first finds nothing.
-    for (const uintptr_t Window : { uintptr_t(0x60), uintptr_t(0xA0) })
+    // 13.20 (CL-13777676, slot 4 0x2522620) keeps rdx in rbp, whose compare takes a displacement and no REX (0x2522699:
+    // 80 7D 00 01): only tried where neither window finds the slot, as [rbp] is a frame's elsewhere.
+    // 13.40 (CL-14113327, slot 4 0x26199E0) lets the game state change the wanted type first, so it compares with a local:
+    // movzx ecx, byte ptr [rsi]; mov r12, rax; cmp ecx, [rsp+24h] (0x2619AD8), 0x100 bytes in.
+    // 15.10 (CL-15014719, slot 4 0x28ABA20) does so from rbp: movzx ecx, byte ptr [rbp+0]; mov r12, rax; cmp ecx, [rsp+38h].
+    for (const auto& [Window, bFromRbp] : { std::pair{ uintptr_t(0x60), false }, std::pair{ uintptr_t(0xA0), false }, std::pair{ uintptr_t(0xA0), true }, std::pair{ uintptr_t(0x140), true } })
     for (int32_t Index = 2; InterfaceVTable && PickedUpDisplacement > 0 && Index < 0x10 && CanInteractIndex < 0; ++Index)
     {
         const uintptr_t Entry = VTableEntry(InterfaceVTable, Index);
@@ -23401,6 +28165,11 @@ bool Finder::ResolvePickupCanInteractLive(ptrdiff_t PickedUpOffset)
             bChecksType |= Opcode == 0x80 && ModRm == 0x7D && Byte(Site - 1) == 0x41 && Byte(Site + 2) == 0x00 && Byte(Site + 3) == 0x01;
             // from r12 it takes a SIB byte (12.00 CL-11556442 slot 4, 0x1DF8509: 41 80 3C 24 01)
             bChecksType |= Opcode == 0x80 && ModRm == 0x3C && Byte(Site - 1) == 0x41 && Byte(Site + 2) == 0x24 && Byte(Site + 3) == 0x01;
+            bChecksType |= bFromRbp && Opcode == 0x80 && ModRm == 0x7D && Byte(Site + 2) == 0x00 && Byte(Site + 3) == 0x01;
+            bChecksType |= Window > 0xA0 && Opcode == 0x0F && ModRm == 0xB6 && (Byte(Site + 2) & 0xF8) == 0x08 && (Byte(Site + 2) & 0x07) != 0x04 && (Byte(Site + 2) & 0x07) != 0x05
+                && FindInstruction(Site + 3, Site + 0x0C, { 0x3B, 0x4C, 0x24 });
+            bChecksType |= Window > 0xA0 && Opcode == 0x0F && ModRm == 0xB6 && Byte(Site + 2) == 0x4D && Byte(Site + 3) == 0x00
+                && FindInstruction(Site + 4, Site + 0x0D, { 0x3B, 0x4C, 0x24 });
             // cmp [reg + disp32], reg8 (or an imm8)
             bChecksPickedUp |= (Opcode == 0x38 || Opcode == 0x80) && (ModRm & 0xC0) == 0x80 && Base != 0x04 && *reinterpret_cast<const int32_t*>(Site + 2) == static_cast<int32_t>(PickedUpDisplacement);
         }
@@ -23514,6 +28283,93 @@ bool Finder::ResolveServerOnAttemptInteractLive()
     }
     Natives::IFortInteractInterface_ServerOnAttemptInteractIndex = Slot;
     Log::Info(L"Finder: IFortInteractInterface::ServerOnAttemptInteract is slot {}", Slot);
+    return true;
+}
+
+bool Finder::ResolveServerNotifyLongUseLive(UObject* SupplyDrop, ptrdiff_t RoleOffset, ptrdiff_t NumPlayersInteractingOffset)
+{
+    if (Natives::IFortInteractInterface_ServerNotifyStartLongUseIndex >= 0 && Natives::IFortInteractInterface_ServerNotifyEndLongUseIndex >= 0)
+    {
+        return true;
+    }
+    static bool bTried = false;
+    if (bTried)
+    {
+        return false;
+    }
+    bTried = true;
+
+    if (!Natives::UObject_GetInterfaceAddress)
+    {
+        ResolveSpottingLive(FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortSpottableActorInterface"));
+    }
+    UClass* InteractInterface = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortInteractInterface");
+    uint8_t* Interface = SupplyDrop && InteractInterface && Natives::UObject_GetInterfaceAddress
+        ? static_cast<uint8_t*>(Natives::UObject_GetInterfaceAddress(SupplyDrop, InteractInterface)) : nullptr;
+    if (!Interface || RoleOffset <= 0 || NumPlayersInteractingOffset <= 0)
+    {
+        Log::Info(L"Finder: IFortInteractInterface's long-use notifies not looked for (supply drop interface {}, Role +0x{:X}, NumPlayersInteracting +0x{:X})", Interface != nullptr,
+            RoleOffset, NumPlayersInteractingOffset);
+        return false;
+    }
+    // The interface has no exec for them, and every other class's slots hold the shared empty function. The supply drop's
+    // (12.50 CL-13137020, interface vtable 0x5D76680) are leaves on the interface pointer:
+    //   slot 10, 0x18F3A70: cmp byte ptr [rcx+Role], 3; jnz; cmp byte ptr [rcx+bReplicateLongUseNotifies], 0; jz;
+    //                       inc dword ptr [rcx+NumPlayersInteracting]; ret
+    //   slot 9, 0x18F3A40:  the same checks; mov edx, [rcx+Num]; mov eax, 0; sub edx, 1; cmovns eax, edx; mov [rcx+Num], eax; ret
+    // LocalBeginLongUse and LocalOnEndLongUse (slots 7 and 8) count too, but off the authority (jz) and through rbx or a dec.
+    const int32_t Role = static_cast<int32_t>(RoleOffset - (Interface - reinterpret_cast<uint8_t*>(SupplyDrop)));
+    const int32_t Count = static_cast<int32_t>(NumPlayersInteractingOffset - (Interface - reinterpret_cast<uint8_t*>(SupplyDrop)));
+    void** InterfaceVTable = *reinterpret_cast<void***>(Interface);
+    int32_t Start = -1;
+    int32_t End = -1;
+    int32_t Starts = 0;
+    int32_t Ends = 0;
+    for (int32_t Slot = 2; Slot < 0x40; ++Slot)
+    {
+        const uintptr_t Entry = reinterpret_cast<uintptr_t>(InterfaceVTable[Slot]);
+        if (!IsInText(Entry))
+        {
+            if (IsCoreFunction(Entry))
+            {
+                continue;
+            }
+            break;
+        }
+        if (Byte(Entry) != 0x80 || Byte(Entry + 1) != 0xB9 || *reinterpret_cast<const int32_t*>(Entry + 2) != Role || Byte(Entry + 6) != 0x03 || Byte(Entry + 7) != 0x75)
+        {
+            continue;
+        }
+        for (uintptr_t Site = Entry + 9; Site < Entry + 0x40 && !(Byte(Site) == 0xC3 && Byte(Site + 1) == 0xCC); ++Site)
+        {
+            if (Byte(Site + 1) != 0x81 || *reinterpret_cast<const int32_t*>(Site + 2) != Count)
+            {
+                continue;
+            }
+            if (Byte(Site) == 0xFF)
+            {
+                Start = Slot;
+                ++Starts;
+                break;
+            }
+            if (Byte(Site) == 0x89)
+            {
+                End = Slot;
+                ++Ends;
+                break;
+            }
+        }
+    }
+    if (Starts != 1 || Ends != 1)
+    {
+        // The RPCs are 12.40's, whose supply drop has neither the counter nor an override: nothing to forward to there.
+        Log::Info(L"Finder: IFortInteractInterface::ServerNotifyStartLongUse / ServerNotifyEndLongUse not found in AFortAthenaSupplyDrop's interface ({} / {} candidates)", Starts, Ends);
+        return false;
+    }
+    Natives::IFortInteractInterface_ServerNotifyStartLongUseIndex = Start;
+    Natives::IFortInteractInterface_ServerNotifyEndLongUseIndex = End;
+    Log::Info(L"Finder: IFortInteractInterface::ServerNotifyStartLongUse is slot {} (0x{:X}), ServerNotifyEndLongUse slot {} (0x{:X})", Start,
+        VTableEntry(InterfaceVTable, Start) - Finder::ImageBase(), End, VTableEntry(InterfaceVTable, End) - Finder::ImageBase());
     return true;
 }
 
@@ -23745,10 +28601,36 @@ bool Finder::ResolveItemCollectorGrantOutputLive(UObject* CollectorDefault, UCla
     }
     Natives::ABuildingItemCollectorActor_GrantOutputDelegateVTable = reinterpret_cast<void**>(DelegateVTable);
     Natives::ABuildingItemCollectorActor_GrantOutputDelegateExecuteIndex = ExecuteIndex;
+    Natives::ABuildingItemCollectorActor_CheckDepositGoalReached = CheckGoal;
     Natives::ABuildingItemCollectorActor_bGrantOutputDelegateIsWeakLambda = bWeakLambda;
     Log::Info(L"Finder: ABuildingItemCollectorActor: interact 0x{:X}, deposit 0x{:X}, CheckDepositGoalReached 0x{:X}, output timer delegate vtable 0x{:X} (Execute slot {} 0x{:X})",
         Rva(Interact), Rva(Deposit), Rva(CheckGoal), Rva(DelegateVTable), ExecuteIndex, Rva(VTableEntry(reinterpret_cast<void**>(DelegateVTable), ExecuteIndex)));
     return true;
+}
+
+uint8_t* Finder::FindItemCollectorReachedDepositGoalCall(int32_t DespensingDelayTimeOffset)
+{
+    // CheckDepositGoalReached (5.41 0xCBB8E0, 7.40 0xE632C0, 10.40 0x1395D10) sends the OnReachedDepositGoal event (its
+    // 0x42 byte thunk: 5.41 0x137DED0, 7.40 0x160D060, 10.40 0x1CD14C0), then compares DespensingDelayTime with 0
+    // (comiss xmm0, [rbx+offset]: 5.41 +0x7C0 at 0xCBBB27, 7.40 +0x870 at 0xE6344B, 10.40 +0x878 at 0x1395E97).
+    const uintptr_t CheckGoal = Natives::ABuildingItemCollectorActor_CheckDepositGoalReached;
+    const uintptr_t CheckGoalEnd = CheckGoal && DespensingDelayTimeOffset > 0 ? Finder::FunctionEnd(CheckGoal) : 0;
+    uintptr_t Compare = CheckGoalEnd ? FindInstruction(CheckGoal, CheckGoalEnd, { 0x0F, 0x2F }) : 0;
+    while (Compare && *reinterpret_cast<const int32_t*>(Compare + 3) != DespensingDelayTimeOffset)
+    {
+        Compare = FindInstruction(Compare + 1, CheckGoalEnd, { 0x0F, 0x2F });
+    }
+    const std::vector<std::pair<uintptr_t, uintptr_t>> Calls = Compare ? Finder::DirectCalls(CheckGoal, Compare) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    // The arguments' registers are set up right before it, so nothing but xmm0's xor lies between the call and the compare.
+    if (Calls.empty() || Compare - Calls.back().first > 0x10)
+    {
+        Log::Error(L"Finder: ABuildingItemCollectorActor::CheckDepositGoalReached's OnReachedDepositGoal call not found (0x{:X}, DespensingDelayTime +0x{:X}, {} calls)",
+            CheckGoal ? CheckGoal - Finder::ImageBase() : 0, DespensingDelayTimeOffset, Calls.size());
+        return nullptr;
+    }
+    Log::Info(L"Finder: ABuildingItemCollectorActor::CheckDepositGoalReached calls OnReachedDepositGoal (0x{:X}) at 0x{:X}", Calls.back().second - Finder::ImageBase(),
+        Calls.back().first - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(Calls.back().first);
 }
 
 uint8_t* Finder::ResolveItemCollectorSelectionSetupLive(void** CollectorVTable, int32_t ItemSelectionHandleOffset)
@@ -24322,6 +29204,59 @@ bool Finder::ResolveMatchStatsLive()
         }
         Natives::UStatManager_GetStatValue = reinterpret_cast<decltype(Natives::UStatManager_GetStatValue)>(Start);
     }
+    // 13.00 (UE 4.26, CL-13649278) moves the lookup out of line (UStatManager::FindStat 0x...CAF294F0, the setter's first
+    // call) but GetStatValue (0x...CAF295A0) inlines it, so it calls no lookup, and the restore of a saved register sits
+    // between its read of the period's value and the rounding: movsd xmm1, [rax+rsi*8]; mov rsi, [rsp+40h]; cvtpd2ps;
+    // addss; subss; cvtss2si eax; sar eax, 1; neg eax. The other copies of that rounding read a fixed period ([rax+18h])
+    // or switch on it; GetStatValue is the one function whose read is indexed by the period (SIB scale 8), as on 12.00
+    // and 12.61, where it is the function the setter's lookup finds. The search only runs where the setter exists and
+    // only looks within 0x2000 bytes of its lookup (13.00: FindStat and GetStatValue are 0xB0 apart, both in
+    // UStatManager's code), so a build without this StatManager (Season 1) or one the forms above miss for another
+    // reason can't pick up an unrelated function with the same rounding elsewhere in .text.
+    const uintptr_t ModifyStat = Natives::UStatManager_GetStatValue ? 0 : FunctionOf(L"Attempt to modify stat '%s' failed as it cannot be found!");
+    const uintptr_t ModifyStatEnd = ModifyStat ? Finder::FunctionEnd(ModifyStat) : 0;
+    const std::vector<std::pair<uintptr_t, uintptr_t>> ModifyCalls = ModifyStatEnd ? Finder::DirectCalls(ModifyStat, ModifyStatEnd) : std::vector<std::pair<uintptr_t, uintptr_t>>();
+    const uintptr_t FindStat = ModifyCalls.empty() || Finder::IsStubFunction(ModifyCalls.front().second) ? 0 : ModifyCalls.front().second;
+    if (!Natives::UStatManager_GetStatValue && FindStat)
+    {
+        constexpr uintptr_t Neighbourhood = 0x2000;
+        const uintptr_t Begin = FindStat - Neighbourhood > Finder::TextBegin() ? FindStat - Neighbourhood : Finder::TextBegin();
+        const uintptr_t End = FindStat + Neighbourhood < Finder::TextEnd() ? FindStat + Neighbourhood : Finder::TextEnd();
+        const std::initializer_list<int32_t> Rounding = { 0x66, 0x0F, 0x5A, -1, 0xF3, 0x0F, 0x58, -1, 0xF3, 0x0F, 0x5C, -1, 0xF3, 0x0F, 0x2D, -1, 0xD1, 0xF8, 0xF7, 0xD8 };
+        const auto ReadsIndexedPeriod = [](uintptr_t Site)
+        {
+            for (uintptr_t Back = 5; Back <= 0x10; ++Back)
+            {
+                uintptr_t Op = Site - Back;
+                if (Byte(Op) != 0xF2)
+                {
+                    continue;
+                }
+                Op += (Byte(Op + 1) & 0xF0) == 0x40 ? 2 : 1;
+                // movsd xmm, [base + index*8]: ModRM mod 00 rm 100 (SIB), SIB scale 11.
+                if (Op + 4 <= Site && Byte(Op) == 0x0F && Byte(Op + 1) == 0x10 && (Byte(Op + 2) & 0xC7) == 0x04 && (Byte(Op + 3) & 0xC0) == 0xC0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        uintptr_t GetStatValue = 0;
+        bool bAmbiguous = false;
+        for (uintptr_t Site = FindInstruction(Begin, End, Rounding); Site; Site = FindInstruction(Site + 1, End, Rounding))
+        {
+            const uintptr_t Function = ReadsIndexedPeriod(Site) ? Finder::FunctionStart(Site) : 0;
+            if (Function && Function != ModifyStat)
+            {
+                bAmbiguous = bAmbiguous || (GetStatValue && GetStatValue != Function);
+                GetStatValue = Function;
+            }
+        }
+        if (GetStatValue && !bAmbiguous)
+        {
+            Natives::UStatManager_GetStatValue = reinterpret_cast<decltype(Natives::UStatManager_GetStatValue)>(GetStatValue);
+        }
+    }
     if (!Natives::UStatManager_GetStatValue)
     {
         Log::Error(L"Finder: UStatManager::GetStatValue not found, the end-of-match screen gets no stats from the StatManager");
@@ -24660,6 +29595,24 @@ int32_t Finder::StrippedAthenaPawnDiedIndex(ptrdiff_t MarkerComponentOffset, ptr
                 Calls.pop_back();
             }
         }
+        // 13.30 (CL-13884634, 0x1EBFAC0, 0x154 bytes) is 13.20's body (0x1E54820, 0x136 bytes) with one more step after the
+        // marker's removal, still on the authority: "mov rcx, [rsi + MarkerComponent] (0x3700); call 0x1F535E0 (the
+        // player's own marker, null without one); test rax, rax; lea rcx, [rsi + 3340h]; setnz dl; call 0x922050", a
+        // broadcast of whether the player still has a marker. Every use of the delegate seen in the build is a broadcast
+        // for the player's own map (0x1EAE630, 0x1EAEA20, 0x1EAECC0, 0x1EAEDF0), so Core's handler leaves it out. Read
+        // without it.
+        ptrdiff_t MarkerBroadcastSize = 0;
+        for (size_t Marker = 1; Marker + 1 < Calls.size() && !MarkerBroadcastSize; ++Marker)
+        {
+            const uintptr_t Site = Calls[Marker].first;
+            const uintptr_t Load = FindInstruction(Site - 7, Site + 19, { 0x48, 0x8B, -1, -1, -1, -1, -1, 0xE8, -1, -1, -1, -1, 0x48, 0x85, 0xC0, 0x48, 0x8D, -1, -1, -1, -1, -1, 0x0F, 0x95, 0xC2, 0xE8 });
+            if (Load == Site - 7 && (Byte(Load + 2) & 0xF8) == 0x88 && (Byte(Load + 2) & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(Load + 3) == static_cast<int32_t>(MarkerComponentOffset)
+                && Calls[Marker + 1].first == Site + 18)
+            {
+                MarkerBroadcastSize = 7 + 18 + 5;
+                Calls.erase(Calls.begin() + Marker, Calls.begin() + Marker + 2);
+            }
+        }
         if (!Calls.empty() && Calls[0].second == Zone)
         {
             const uintptr_t WorldCall = FindInstruction(Athena, Calls[0].first, { 0xFF, 0x90 });
@@ -24717,7 +29670,7 @@ int32_t Finder::StrippedAthenaPawnDiedIndex(ptrdiff_t MarkerComponentOffset, ptr
         }
         // 9.20 (CL-6822798, slot 0x3C5, 0x113FD00, 0x12D bytes) drops 9.00's pawn timer and 9.10's stand-in tail again:
         // the 8.40 body, longer only by its prologue and the four stack arguments it passes on to Zone's handler.
-        if (PawnTimerHandleOffset < 0 && AthenaEnd - Athena > 0x140)
+        if (PawnTimerHandleOffset < 0 && AthenaEnd - Athena - MarkerBroadcastSize > 0x140)
         {
             Calls.clear();
         }
@@ -24824,30 +29777,38 @@ uintptr_t Finder::AthenaMarkerComponentCreateMarkerInstance(ptrdiff_t MarkerInst
 {
     static const uintptr_t Function = [MarkerInstanceOffset]() -> uintptr_t
     {
-        const uintptr_t LocalAdd = MarkerInstanceOffset > 0 ? FunctionOf(L"Marker: Received a marker for a player we don't know about yet, ignored.") : 0;
+        uintptr_t LocalAdd = MarkerInstanceOffset > 0 ? FunctionOf(L"Marker: Received a marker for a player we don't know about yet, ignored.") : 0;
+        // 13.00 (CL-13649278) drops the "Marker: " prefix (0x1E7B83F in the local add 0x1E7B7D0).
+        LocalAdd = LocalAdd || MarkerInstanceOffset <= 0 ? LocalAdd : FunctionOf(L"Received a marker for a player we don't know about yet, ignored.");
         if (!LocalAdd)
         {
             return 0;
         }
-        for (const auto& [Call, Target] : Finder::DecodedDirectCalls(LocalAdd))
+        const std::vector<std::pair<uintptr_t, uintptr_t>> Calls = Finder::DecodedDirectCalls(LocalAdd);
+        // 13.00 keeps the result without testing it: call 0x1E6CEC0; mov r13, rax; call (0x1E7B918). So a call whose
+        // result is only moved is taken when no tested one stores MarkerInstance.
+        for (const bool bRequireTest : { true, false })
         {
-            // mov r64, rax (REX.W 8B /r, register form), then test rax, rax.
-            const bool bResultTested = (Byte(Call + 5) & 0xFB) == 0x48 && Byte(Call + 6) == 0x8B && (Byte(Call + 7) & 0xC7) == 0xC0
-                && FindInstruction(Call + 8, Call + 11, { 0x48, 0x85, 0xC0 }) == Call + 8;
-            const uintptr_t End = bResultTested ? Finder::FunctionEnd(Target) : 0;
-            if (!End || End <= Target || End - Target > 0x600)
+            for (const auto& [Call, Target] : Calls)
             {
-                continue;
-            }
-            for (uintptr_t Address = Target; Address + 7 <= End; ++Address)
-            {
-                // mov [reg+disp32], r64 (REX.W 89 /r, mod 10, no SIB) to MarkerInstance.
-                const uint8_t ModRm = Byte(Address + 2);
-                if ((Byte(Address) & 0xF8) == 0x48 && Byte(Address + 1) == 0x89 && (ModRm & 0xC0) == 0x80 && (ModRm & 0x07) != 0x04
-                    && *reinterpret_cast<const int32_t*>(Address + 3) == static_cast<int32_t>(MarkerInstanceOffset))
+                // mov r64, rax (REX.W 8B /r, register form), then test rax, rax.
+                const bool bResultMoved = (Byte(Call + 5) & 0xFB) == 0x48 && Byte(Call + 6) == 0x8B && (Byte(Call + 7) & 0xC7) == 0xC0;
+                const bool bResultTested = bResultMoved && FindInstruction(Call + 8, Call + 11, { 0x48, 0x85, 0xC0 }) == Call + 8;
+                const uintptr_t End = (bRequireTest ? bResultTested : bResultMoved) ? Finder::FunctionEnd(Target) : 0;
+                if (!End || End <= Target || End - Target > 0x600)
                 {
-                    Log::Info(L"Finder: UAthenaMarkerComponent's marker instance step 0x{:X} (called at 0x{:X})", Target - Finder::ImageBase(), Call - Finder::ImageBase());
-                    return Target;
+                    continue;
+                }
+                for (uintptr_t Address = Target; Address + 7 <= End; ++Address)
+                {
+                    // mov [reg+disp32], r64 (REX.W 89 /r, mod 10, no SIB) to MarkerInstance.
+                    const uint8_t ModRm = Byte(Address + 2);
+                    if ((Byte(Address) & 0xF8) == 0x48 && Byte(Address + 1) == 0x89 && (ModRm & 0xC0) == 0x80 && (ModRm & 0x07) != 0x04
+                        && *reinterpret_cast<const int32_t*>(Address + 3) == static_cast<int32_t>(MarkerInstanceOffset))
+                    {
+                        Log::Info(L"Finder: UAthenaMarkerComponent's marker instance step 0x{:X} (called at 0x{:X})", Target - Finder::ImageBase(), Call - Finder::ImageBase());
+                        return Target;
+                    }
                 }
             }
         }
@@ -24855,6 +29816,91 @@ uintptr_t Finder::AthenaMarkerComponentCreateMarkerInstance(ptrdiff_t MarkerInst
         return 0;
     }();
     return Function;
+}
+
+// 12.50 (CL-13137020): UAthenaMarkerComponent::BuildMarkerDataForActor (0x1A42630; 21.40 0x14921D5F0), the owner's client's
+// marker data for an actor: the actor's IFortMarkableActorInterface (UObject::GetInterfaceAddress 0x2E82030), its
+// CanBeMarkedBy ([vtable+0x10], 0x1A4271E), MarkerType Item (`mov byte ptr [r15+20h], 3`), position, MarkedActor and its
+// class, then its SetupMarkerFor (`call [rax+18h]`, 0x1A42806; 21.40 +0x20, after SetCanBeMarked_Implementation), the
+// interface's last call. Reached from its caller UAthenaMarkerComponent::PerformWorldTrace (0x1A5A2D0), the function of the
+// FName "MarkItemTrace" (11.21 has the string too); MarkActorOnClient, its other caller, is only a UFunction from 12.x.
+int32_t Finder::FortMarkableActorInterfaceSetupMarkerForIndex(UClass* MarkableActorInterface, ptrdiff_t MarkerTypeOffset)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::IFortMarkableActorInterface_SetupMarkerForIndex;
+    }
+    bSearched = true;
+
+    const uintptr_t PerformWorldTrace = MarkableActorInterface && MarkerTypeOffset > 0 ? Finder::FunctionStart(First(Finder::StringRefs("MarkItemTrace"))) : 0;
+    std::vector<uintptr_t> Checked;
+    for (const auto& [TraceCall, Build] : PerformWorldTrace ? Finder::DecodedDirectCalls(PerformWorldTrace) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        if (std::find(Checked.begin(), Checked.end(), Build) != Checked.end())
+        {
+            continue;
+        }
+        Checked.push_back(Build);
+        const uintptr_t End = Finder::FunctionEnd(Build);
+        if (!End || End <= Build || End - Build > 0x400)
+        {
+            continue;
+        }
+        // mov byte ptr [reg+MarkerType], 3 (C6 /0, disp8 or disp32, no SIB).
+        bool bSetsItemType = false;
+        for (uintptr_t Address = Build; Address + 7 <= End && !bSetsItemType; ++Address)
+        {
+            const uint8_t ModRm = Byte(Address + 1);
+            const bool bDisp8 = MarkerTypeOffset < 0x80 && (ModRm & 0xF8) == 0x40 && ModRm != 0x44 && Byte(Address + 2) == MarkerTypeOffset && Byte(Address + 3) == 3;
+            const bool bDisp32 = (ModRm & 0xF8) == 0x80 && ModRm != 0x84 && *reinterpret_cast<const int32_t*>(Address + 2) == MarkerTypeOffset && Byte(Address + 6) == 3;
+            bSetsItemType = Byte(Address) == 0xC6 && (bDisp8 || bDisp32);
+        }
+        if (!bSetsItemType)
+        {
+            continue;
+        }
+        // call <the interface's StaticClass>; mov rdx, rax; mov rcx, r64; call GetInterfaceAddress.
+        uintptr_t GetInterfaceAddress = 0;
+        uintptr_t Lookup = 0;
+        for (const auto& [Site, Getter] : Finder::DecodedDirectCalls(Build))
+        {
+            const bool bLookupShape = Byte(Site + 5) == 0x48 && Byte(Site + 6) == 0x8B && Byte(Site + 7) == 0xD0 && (Byte(Site + 8) & 0xFE) == 0x48 && Byte(Site + 9) == 0x8B
+                && (Byte(Site + 10) & 0xF8) == 0xC8 && Byte(Site + 11) == 0xE8 && IsInText(Getter);
+            if (bLookupShape && reinterpret_cast<UClass* (*)()>(Getter)() == MarkableActorInterface)
+            {
+                Lookup = Site + 11;
+                GetInterfaceAddress = Finder::RelativeTarget(Lookup, 1, 5);
+                break;
+            }
+        }
+        // The interface's calls after it: call [reg+disp8] (FF /2, mod 01, no SIB), CanBeMarkedBy first, SetupMarkerFor last.
+        int32_t FirstIndex = -1;
+        int32_t LastIndex = -1;
+        for (uintptr_t Address = Lookup ? Lookup + 5 : End; Address + 3 <= End; ++Address)
+        {
+            const uint8_t ModRm = Byte(Address + 1);
+            if (Byte(Address) == 0xFF && (ModRm & 0xF8) == 0x50 && ModRm != 0x54 && Byte(Address + 2) % 8 == 0)
+            {
+                LastIndex = Byte(Address + 2) / 8;
+                FirstIndex = FirstIndex < 0 ? LastIndex : FirstIndex;
+            }
+        }
+        if (!IsInText(GetInterfaceAddress) || FirstIndex < 0 || LastIndex <= FirstIndex)
+        {
+            continue;
+        }
+        if (!Natives::UObject_GetInterfaceAddress)
+        {
+            Natives::UObject_GetInterfaceAddress = reinterpret_cast<decltype(Natives::UObject_GetInterfaceAddress)>(GetInterfaceAddress);
+        }
+        Natives::IFortMarkableActorInterface_SetupMarkerForIndex = LastIndex;
+        Log::Info(L"Finder: IFortMarkableActorInterface::SetupMarkerFor is slot {} (UAthenaMarkerComponent::BuildMarkerDataForActor 0x{:X}, CanBeMarkedBy slot {})", LastIndex,
+            Build - Finder::ImageBase(), FirstIndex);
+        return LastIndex;
+    }
+    Log::Warning(L"Finder: IFortMarkableActorInterface::SetupMarkerFor not found (PerformWorldTrace {}): squadmates see a marked prop or container by its type's name only", PerformWorldTrace != 0);
+    return -1;
 }
 
 int32_t Finder::StrippedAthenaPrepareDeathReportIndex(ptrdiff_t KillerPlayerStateOffset)
@@ -24992,6 +30038,44 @@ int32_t Finder::StrippedAthenaAddDelayedQuickBarActionIndex(ptrdiff_t DelayedQui
     return StrippedIndex;
 }
 
+bool Finder::ResolveAddDelayedQuickBarActionLive(ptrdiff_t DelayedQuickBarActionsOffset)
+{
+    static bool bSearched = false;
+    if (bSearched || DelayedQuickBarActionsOffset <= 0)
+    {
+        return Natives::AFortPlayerController_AddDelayedQuickBarAction != nullptr;
+    }
+    bSearched = true;
+
+    // AFortPlayerController::AddItemToQuickBars(ItemDefinition, QuickBar, Slot) (7.40 CL-5046157 0x13EB9F0, the exec's
+    // implementation) finds the item through the inventory owner interface and calls the item overload of
+    // AddDelayedQuickBarAction directly (0x13EB8B0; not virtual yet in 7.40), which is the call whose target loads the
+    // queue's address (lea rcx, [rdi+1448h]) for the add. Its other call is the "could not find specified item" log.
+    const uintptr_t AddItemToQuickBars = ExecImplementation(L"/Script/FortniteGame.FortPlayerController:AddItemToQuickBars");
+    const uintptr_t AddItemToQuickBarsEnd = AddItemToQuickBars && Finder::FunctionStart(AddItemToQuickBars) == AddItemToQuickBars ? Finder::FunctionEnd(AddItemToQuickBars) : 0;
+    uintptr_t Found = 0;
+    for (uintptr_t Call = AddItemToQuickBarsEnd ? FindRawCall(AddItemToQuickBars, AddItemToQuickBarsEnd) : 0; Call && !Found; Call = FindRawCall(Call + 1, AddItemToQuickBarsEnd))
+    {
+        const uintptr_t Target = Finder::RelativeTarget(Call, 1, 5);
+        const uintptr_t TargetEnd = IsInText(Target) && Finder::FunctionStart(Target) == Target ? Finder::FunctionEnd(Target) : 0;
+        for (uintptr_t Site = Target; TargetEnd > Target && TargetEnd - Target <= 0x200 && Site + 7 <= TargetEnd && !Found; ++Site)
+        {
+            if ((Byte(Site) == 0x48 || Byte(Site) == 0x49) && IsDisp32Access(Site + 1, 0x8D, -1, DelayedQuickBarActionsOffset))
+            {
+                Found = Target;
+            }
+        }
+    }
+    if (!Found)
+    {
+        Log::Info(L"Finder: AFortPlayerController::AddItemToQuickBars has no direct call to AddDelayedQuickBarAction in this build");
+        return false;
+    }
+    Natives::AFortPlayerController_AddDelayedQuickBarAction = reinterpret_cast<decltype(Natives::AFortPlayerController_AddDelayedQuickBarAction)>(Found);
+    Log::Info(L"Finder: AFortPlayerController::AddDelayedQuickBarAction (item overload) at 0x{:X}, called by AddItemToQuickBars 0x{:X}", Found - Finder::ImageBase(), AddItemToQuickBars - Finder::ImageBase());
+    return true;
+}
+
 int32_t Finder::StrippedAthenaReadyToStartMatchIndex(int32_t ImplementationIndex, ptrdiff_t WorldIsReadyOffset, ptrdiff_t MatchStateOffset)
 {
     static bool bSearched = false;
@@ -25014,9 +30098,17 @@ int32_t Finder::StrippedAthenaReadyToStartMatchIndex(int32_t ImplementationIndex
     const auto Disp = [](uintptr_t Address) { return static_cast<ptrdiff_t>(*reinterpret_cast<const int32_t*>(Address)); };
     const uintptr_t End = Finder::FunctionEnd(Athena);
     const uintptr_t Tail = End > Athena && End - Athena <= 0x48 ? FindInstruction(Athena, End, { 0xE8, -1, -1, -1, -1, 0x32, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3 }) : 0;
-    const bool bRemnant = FindInstruction(Athena, Athena + 13, { 0x48, 0x83, 0xEC, 0x28, 0xF6, 0x81, -1, -1, -1, -1, 0x01, 0x74, -1 }) == Athena
-        && Disp(Athena + 6) == WorldIsReadyOffset && FindInstruction(Athena + 13, Athena + 20, { 0x4C, 0x8B, 0x81, -1, -1, -1, -1 }) == Athena + 13
+    const bool bHead = FindInstruction(Athena, Athena + 13, { 0x48, 0x83, 0xEC, 0x28, 0xF6, 0x81, -1, -1, -1, -1, 0x01, 0x74, -1 }) == Athena
+        && Disp(Athena + 6) == WorldIsReadyOffset;
+    bool bRemnant = bHead && FindInstruction(Athena + 13, Athena + 20, { 0x4C, 0x8B, 0x81, -1, -1, -1, -1 }) == Athena + 13
         && Disp(Athena + 16) == MatchStateOffset && Tail;
+    // UE 4.26 compares the FName as one qword (13.00 CL-13649278 0x1D53950): mov rax, [NAME_WaitingToStart];
+    // cmp [rcx+MatchState], rax; jnz; then the same ready count call and tail.
+    if (!bRemnant && bHead && Tail)
+    {
+        bRemnant = FindInstruction(Athena + 13, Athena + 27, { 0x48, 0x8B, 0x05, -1, -1, -1, -1, 0x48, 0x39, 0x81, -1, -1, -1, -1 }) == Athena + 13
+            && Disp(Athena + 23) == MatchStateOffset;
+    }
     if (!bRemnant)
     {
         Log::Info(L"Finder: AFortGameModeAthena::ReadyToStartMatch_Implementation (slot 0x{:X}, 0x{:X}) has the build's own body", ImplementationIndex, Athena - Finder::ImageBase());
@@ -25102,26 +30194,49 @@ bool Finder::ResolveAircraftJumpLive()
     const std::initializer_list<int32_t> Pattern = { 0x48, 0x85, 0xC0, 0x0F, 0x84, -1, -1, -1, -1, -1, 0x38, -1, -1, -1, -1, -1, 0x74, -1, 0xF2, 0x0F, 0x10, -1, -1, -1, -1, -1 };
     const uintptr_t Site = End > Finish ? FindInstruction(Finish, End, Pattern) : 0;
     const bool bShape = Site && (Byte(Site + 9) & 0xF0) == 0x40 && (Byte(Site + 11) & 0xC7) == 0x80 && (Byte(Site + 21) & 0xC0) == 0x80;
-    if (!bShape)
+    // Where the flag's and the rotation's offsets are read.
+    uintptr_t FlagOffsetAt = bShape ? Site + 12 : 0;
+    uintptr_t RotationOffsetAt = bShape ? Site + 22 : 0;
+    if (!FlagOffsetAt)
     {
         // 11.10 CL-9901083 (0x12FAF3C) keeps the controller in r14, and the flag's jump is a near one: test rax,rax; jz;
         // cmp [rax+0F2h],r15b; jz near; movsd xmm1,[r14+608h].
         const uintptr_t Near = End > Finish ? FindInstruction(Finish, End, { 0x48, 0x85, 0xC0, 0x0F, 0x84, -1, -1, -1, -1, 0x44, 0x38, -1, -1, -1, -1, -1, 0x0F, 0x84, -1, -1, -1, -1, 0xF2, -1, 0x0F, 0x10 }) : 0;
         if (Near && (Byte(Near + 11) & 0xC7) == 0x80 && (Byte(Near + 23) & 0xFE) == 0x40 && (Byte(Near + 26) & 0xC0) == 0x80 && (Byte(Near + 26) & 0x07) != 0x04)
         {
-            Natives::UFortControllerComponent_Aircraft_JumpedOffset = *reinterpret_cast<const int32_t*>(Near + 12);
-            Natives::AFortPlayerController_AircraftJumpRotationOffset = *reinterpret_cast<const int32_t*>(Near + 27);
-            Log::Info(L"Finder: AFortGameModeAthena::FinishRestartPlayer (0x{:X}) reads the aircraft component's jump flag +0x{:X} and the controller's jump rotation +0x{:X}",
-                Finish - Finder::ImageBase(), Natives::UFortControllerComponent_Aircraft_JumpedOffset, Natives::AFortPlayerController_AircraftJumpRotationOffset);
-            bResolved = true;
-            return true;
+            FlagOffsetAt = Near + 12;
+            RotationOffsetAt = Near + 27;
         }
+    }
+    if (!FlagOffsetAt)
+    {
+        // 14.00 CL-14211474 (0x1F00AAD): both jumps are short: test rax,rax; jz; cmp [rax+0FAh],sil; jz; movsd
+        // xmm1,[rdi+670h].
+        const uintptr_t Short = End > Finish ? FindInstruction(Finish, End, { 0x48, 0x85, 0xC0, 0x74, -1, -1, 0x38, -1, -1, -1, -1, -1, 0x74, -1, 0xF2, 0x0F, 0x10, -1, -1, -1, -1, -1 }) : 0;
+        if (Short && (Byte(Short + 5) & 0xF0) == 0x40 && (Byte(Short + 7) & 0xC7) == 0x80 && (Byte(Short + 17) & 0xC0) == 0x80 && (Byte(Short + 17) & 0x07) != 0x04)
+        {
+            FlagOffsetAt = Short + 8;
+            RotationOffsetAt = Short + 18;
+        }
+    }
+    if (!FlagOffsetAt)
+    {
+        // 14.40 CL-14550713 (0x2068957): the same with the zero in ebx, so without a prefix: cmp [rax+0FAh],bl.
+        const uintptr_t Short = End > Finish ? FindInstruction(Finish, End, { 0x48, 0x85, 0xC0, 0x74, -1, 0x38, -1, -1, -1, -1, -1, 0x74, -1, 0xF2, 0x0F, 0x10, -1, -1, -1, -1, -1 }) : 0;
+        if (Short && (Byte(Short + 6) & 0xC7) == 0x80 && (Byte(Short + 16) & 0xC0) == 0x80 && (Byte(Short + 16) & 0x07) != 0x04)
+        {
+            FlagOffsetAt = Short + 7;
+            RotationOffsetAt = Short + 17;
+        }
+    }
+    if (!FlagOffsetAt)
+    {
         Log::Warning(L"Finder: AFortGameModeAthena::FinishRestartPlayer's aircraft jump check not found (FinishRestartPlayer 0x{:X}), a jump keeps the spawn's rotation",
             Finish ? Finish - Finder::ImageBase() : 0);
         return false;
     }
-    Natives::UFortControllerComponent_Aircraft_JumpedOffset = *reinterpret_cast<const int32_t*>(Site + 12);
-    Natives::AFortPlayerController_AircraftJumpRotationOffset = *reinterpret_cast<const int32_t*>(Site + 22);
+    Natives::UFortControllerComponent_Aircraft_JumpedOffset = *reinterpret_cast<const int32_t*>(FlagOffsetAt);
+    Natives::AFortPlayerController_AircraftJumpRotationOffset = *reinterpret_cast<const int32_t*>(RotationOffsetAt);
     Log::Info(L"Finder: AFortGameModeAthena::FinishRestartPlayer (0x{:X}) reads the aircraft component's jump flag +0x{:X} and the controller's jump rotation +0x{:X}",
         Finish - Finder::ImageBase(), Natives::UFortControllerComponent_Aircraft_JumpedOffset, Natives::AFortPlayerController_AircraftJumpRotationOffset);
     bResolved = true;
@@ -25244,6 +30359,181 @@ uint8_t* Finder::EvaluatorServerBotManagerCall(const wchar_t* EvaluatorName, voi
     Log::Info(L"Finder: {} (0x{:X}) takes its CachedServerManager from the stripped getter call at 0x{:X}", EvaluatorName, Finder::FunctionStart(Found) - Finder::ImageBase(),
         Found - Finder::ImageBase());
     return reinterpret_cast<uint8_t*>(Found);
+}
+
+static void AddTestedNullGetterCalls(uintptr_t Function, std::vector<uintptr_t>& OutCalls)
+{
+    for (const auto& [Call, Target] : Finder::DecodedDirectCalls(Function))
+    {
+        if (!IsInText(Target) || Byte(Target) != 0x33 || Byte(Target + 1) != 0xC0 || Byte(Target + 2) != 0xC3)
+        {
+            continue;
+        }
+        // test rax, rax within the next instructions.
+        for (uintptr_t At = Call + 5; At + 3 <= Call + 5 + 0x8; ++At)
+        {
+            if (Byte(At) == 0x48 && Byte(At + 1) == 0x85 && Byte(At + 2) == 0xC0)
+            {
+                OutCalls.push_back(Call);
+                break;
+            }
+        }
+    }
+}
+
+uint8_t* Finder::AISpawnerServerBotManagerCall()
+{
+    // 13.20 CL-13777676 UAthenaAISpawner::ProcessPendingSpawnRequests 0x1D37980: call [vtable GetWorld]; mov rcx, rax;
+    // call 0x9069F0 (`xor eax, eax; ret`) at 0x1D381E9; mov rbx, rax; test rax, rax; jz. 13.00 has no UAthenaAISpawner.
+    const uintptr_t Function = FunctionOf(L"Can't process spawn request as the AthenaAISpawner's UWorld is invalid!");
+    if (!Function)
+    {
+        return nullptr;
+    }
+    std::vector<uintptr_t> Calls;
+    AddTestedNullGetterCalls(Function, Calls);
+    if (Calls.size() != 1)
+    {
+        Log::Info(L"Finder: UAthenaAISpawner::ProcessPendingSpawnRequests (0x{:X})'s server bot manager call not found ({} candidates)", Function - Finder::ImageBase(), Calls.size());
+        return nullptr;
+    }
+    Log::Info(L"Finder: UAthenaAISpawner::ProcessPendingSpawnRequests (0x{:X}) asks the stripped server bot manager getter at 0x{:X}", Function - Finder::ImageBase(),
+        Calls[0] - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(Calls[0]);
+}
+
+uint8_t* Finder::SpawnerComponentServerBotManagerCall(const wchar_t* ComponentName, void** ComponentVTable, void** ParentVTable, int32_t Slots)
+{
+    // AIBotAffiliation::OnSpawned, CL-13649278 0x1C95AB0 (slot 0x4C): mov rcx, r15 (the pawn's world); call 0x902850
+    // (`xor eax, eax; ret`); mov r12, rax; test rax, rax; jz (the "no UFortServerBotManagerAthena found!" log).
+    std::vector<uintptr_t> Calls;
+    for (int32_t Slot = 0; ComponentVTable && Slot < Slots; ++Slot)
+    {
+        const uintptr_t Function = reinterpret_cast<uintptr_t>(ComponentVTable[Slot]);
+        if (!IsInText(Function) || (ParentVTable && reinterpret_cast<uintptr_t>(ParentVTable[Slot]) == Function) || Finder::FunctionStart(Function) != Function)
+        {
+            continue;
+        }
+        AddTestedNullGetterCalls(Function, Calls);
+    }
+    if (Calls.size() != 1)
+    {
+        Log::Info(L"Finder: {}'s server bot manager call not found ({} candidates)", ComponentName, Calls.size());
+        return nullptr;
+    }
+    Log::Info(L"Finder: {} (0x{:X}) asks the stripped server bot manager getter at 0x{:X}", ComponentName, Finder::FunctionStart(Calls[0]) - Finder::ImageBase(),
+        Calls[0] - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(Calls[0]);
+}
+
+uint8_t* Finder::LootGoalsServerBotManagerCall(uintptr_t GenerateItems, int32_t QueryOwnerOffset)
+{
+    // 13.00 CL-13649278 UFortQueryGenerator_LootGoalsAthena::GenerateItems 0x1AB7BC0 (slot 0x4F):
+    //   lea rcx, [rdx+34h]; call FWeakObjectPtr::Get (the query owner); mov rcx, rax; mov rsi, rax;
+    //   call 0x902850 (`xor eax, eax; ret`) = UFortServerBotManagerAthena::GetServerBotManager(owner), whose loot octree
+    //   (+0x610) it queries; mov rcx, rsi; mov r13, rax; call 0x902850 = AFortAIGoalManager::GetCurrent(owner).
+    // 21.40 asks UAthenaAIServiceManager::GetCurrent(GetWorld()) first instead: the virtual GetWorld call between the owner
+    // and the stub keeps that shape out (only register moves may sit between them).
+    if (!GenerateItems || QueryOwnerOffset < 0 || QueryOwnerOffset > 0x7F)
+    {
+        return nullptr;
+    }
+    uintptr_t OwnerLea = 0;
+    for (uintptr_t Site = GenerateItems; Site + 4 <= GenerateItems + 0x40 && !OwnerLea; ++Site)
+    {
+        if (Byte(Site) == 0x48 && Byte(Site + 1) == 0x8D && Byte(Site + 2) == 0x4A && Byte(Site + 3) == QueryOwnerOffset)
+        {
+            OwnerLea = Site;
+        }
+    }
+    uintptr_t OwnerGet = 0;
+    uintptr_t Found = 0;
+    for (const auto& [Call, Target] : Finder::DecodedDirectCalls(GenerateItems))
+    {
+        if (!OwnerLea || Call < OwnerLea)
+        {
+            continue;
+        }
+        if (!OwnerGet)
+        {
+            OwnerGet = Call;
+            continue;
+        }
+        // mov rcx, rax (48 8B C8 / 48 89 C1) and other 3-byte register moves only, between the owner's Get and the stub.
+        bool bOwnerInRcx = false;
+        bool bMovesOnly = Call - (OwnerGet + 5) <= 9 && (Call - (OwnerGet + 5)) % 3 == 0;
+        for (uintptr_t At = OwnerGet + 5; bMovesOnly && At < Call; At += 3)
+        {
+            bMovesOnly = (Byte(At) & 0xF8) == 0x48 && (Byte(At + 1) == 0x8B || Byte(At + 1) == 0x89) && (Byte(At + 2) & 0xC0) == 0xC0;
+            bOwnerInRcx |= Byte(At) == 0x48 && ((Byte(At + 1) == 0x8B && Byte(At + 2) == 0xC8) || (Byte(At + 1) == 0x89 && Byte(At + 2) == 0xC1));
+        }
+        if (bMovesOnly && bOwnerInRcx && IsInText(Target) && Byte(Target) == 0x33 && Byte(Target + 1) == 0xC0 && Byte(Target + 2) == 0xC3)
+        {
+            Found = Call;
+        }
+        break;
+    }
+    if (!Found)
+    {
+        Log::Info(L"Finder: UFortQueryGenerator_LootGoalsAthena::GenerateItems (0x{:X}) has no stripped server bot manager call on its query owner",
+            GenerateItems - Finder::ImageBase());
+        return nullptr;
+    }
+    Log::Info(L"Finder: UFortQueryGenerator_LootGoalsAthena::GenerateItems (0x{:X}) asks the stripped server bot manager getter at 0x{:X}",
+        GenerateItems - Finder::ImageBase(), Found - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(Found);
+}
+
+bool Finder::ResolveGetOrCreateAIEvaluatorLive(void** ServiceVTable, void** ParentVTable, int32_t Slots, int32_t AIEvaluatorsOffset)
+{
+    // As the server starts, and after a miss there once more at the first use.
+    static int32_t Searches = 0;
+    if (Natives::AFortAthenaAIBotController_GetOrCreateAIEvaluator || Searches >= 2)
+    {
+        return Natives::AFortAthenaAIBotController_GetOrCreateAIEvaluator != nullptr;
+    }
+    ++Searches;
+    // 13.00 CL-13649278: the service's OnBecomeRelevant 0x1C8E5A0 calls its GetAIEvaluator 0x1C89BD0, which calls the bot
+    // controller's 0x1C72480, which starts by walking AIEvaluators (`lea r14, [rcx+558h]`). 14.00 CL-14211474: the array is
+    // UFortAthenaAIEvaluatorComponent's (`lea r15, [rcx+0B0h]`, 0x1E28D50 called by 0x1E410B0).
+    const auto ReadsEvaluators = [AIEvaluatorsOffset](uintptr_t Function)
+    {
+        const uintptr_t Site = FindInstruction(Function + 2, Function + 0x30, { AIEvaluatorsOffset & 0xFF, (AIEvaluatorsOffset >> 8) & 0xFF, 0x00, 0x00 });
+        return Site && (Byte(Site - 1) & 0xC7) == 0x81 && (Byte(Site - 2) == 0x8D || Byte(Site - 2) == 0x8B);
+    };
+    const auto CallsOf = [](uintptr_t Function)
+    {
+        const bool bReadable = IsInText(Function) && Finder::FunctionStart(Function) == Function && Finder::FunctionEnd(Function) > Function;
+        return bReadable ? Finder::DecodedDirectCalls(Function) : std::vector<std::pair<uintptr_t, uintptr_t>>{};
+    };
+    uintptr_t Found = 0;
+    for (int32_t Slot = 0; ServiceVTable && AIEvaluatorsOffset > 0x7F && Slot < Slots; ++Slot)
+    {
+        const uintptr_t Function = VTableEntry(ServiceVTable, Slot);
+        if (!Function || (ParentVTable && reinterpret_cast<uintptr_t>(ParentVTable[Slot]) == Function))
+        {
+            continue;
+        }
+        for (const auto& [GetterCall, Getter] : CallsOf(Function))
+        {
+            for (const auto& [Call, Target] : CallsOf(Getter))
+            {
+                if (Target == Found || !IsInText(Target) || !ReadsEvaluators(Target))
+                {
+                    continue;
+                }
+                if (Found)
+                {
+                    Log::Error(L"Finder: AFortAthenaAIBotController's GetOrCreateAIEvaluator is ambiguous (0x{:X}, 0x{:X})", Found - Finder::ImageBase(), Target - Finder::ImageBase());
+                    return false;
+                }
+                Found = Target;
+            }
+        }
+    }
+    Natives::AFortAthenaAIBotController_GetOrCreateAIEvaluator = reinterpret_cast<decltype(Natives::AFortAthenaAIBotController_GetOrCreateAIEvaluator)>(Found);
+    Log::Info(L"Finder: AFortAthenaAIBotController's GetOrCreateAIEvaluator {}", Found ? std::format(L"0x{:X}", Found - Finder::ImageBase()) : L"not found");
+    return Found != 0;
 }
 
 bool Finder::ResolveLootEvaluatorControllerDelegatesLive(void** LootVTable, void** ParentVTable, int32_t Slots, int32_t CachedBotControllerOffset, int32_t LootSize, int32_t ControllerSize)
@@ -25595,6 +30885,17 @@ bool Finder::ResolveAthenaNavSystemRemoveNavigationLocks()
                 Remove = Target;
             }
         }
+        // 13.00 (CL-13649278 0x1B36120) clears the lock in a function of its own (0x4E888A0, SetNavigationOctreeLock):
+        // `movzx eax, byte ptr [rcx+318h]; mov rdi, rcx; and al, 1; jz; ...; xor edx, edx; ...; call; mov rax, [rdi]`,
+        // then the same two virtual calls.
+        const uintptr_t Load = OctreeLockOffset < 0 ? FindInstruction(Target, Target + 0x10, { 0x0F, 0xB6, 0x81, -1, -1, -1, -1 }) : 0;
+        const uintptr_t Test = Load ? FindInstruction(Load + 7, Load + 0x10, { 0x24, 0x01 }) : 0;
+        const uintptr_t NoLock = Test ? FindInstruction(Test + 2, Test + 0x20, { 0x33, 0xD2 }) : 0;
+        if (NoLock && FindInstruction(NoLock + 2, NoLock + 0x10, { 0xE8, -1, -1, -1, -1, 0x48, 0x8B }))
+        {
+            OctreeLockOffset = *reinterpret_cast<const int32_t*>(Load + 3);
+            Remove = Target;
+        }
         if (Remove)
         {
             break;
@@ -25621,6 +30922,118 @@ bool Finder::ResolveAthenaNavSystemRemoveNavigationLocks()
     return true;
 }
 
+bool Finder::ResolveAthenaAIServiceLootLive()
+{
+    static bool bSearched = false;
+    static bool bResolved = false;
+    if (bSearched)
+    {
+        return bResolved;
+    }
+    UClass* const Class = FindObject<UClass>(nullptr, L"/Script/FortniteGame.AthenaAIServiceLoot");
+    if (!Class || !Natives::FAILootOctree_AddLootActor)
+    {
+        // ResolvePhoebeLootLive has to come first.
+        return false;
+    }
+    bSearched = true;
+    // 13.40 (CL-14113327): the two events' code, from their execs (0x2D03330 to 0x1E30890).
+    const auto Implementation = [](UFunction* Function)
+    {
+        return Function ? Finder::ParameterlessExecTarget(reinterpret_cast<uintptr_t>(Function->GetNativeFunc())) : 0;
+    };
+    const uintptr_t UpdateMovingLoots = Implementation(Class->FindFunctionByName(FName(L"UpdateMovingLoots", FNAME_Find)));
+    const uintptr_t UpdateSupplyDropStatus = Implementation(Class->FindFunctionByName(FName(L"UpdateSupplyDropStatus", FNAME_Find)));
+    // RegisterPickupLoot (0x1E27800) starts UpdateMovingLoots' timer (0x1E27B5F, as the function itself does again) and
+    // RegisterSupplyDrop (0x1E27CB0) UpdateSupplyDropStatus' (0x1E27E54).
+    const auto OtherBinder = [](uintptr_t Callback) -> uintptr_t
+    {
+        TArray<uintptr_t> Found;
+        for (const uintptr_t Ref : Callback ? Finder::AddressRefs(Callback) : std::vector<uintptr_t>())
+        {
+            const uintptr_t Function = Finder::FunctionStart(Ref);
+            if (Function && Function != Callback)
+            {
+                Found.AddUnique(Function);
+            }
+        }
+        return Found.Num() == 1 ? Found[0] : 0;
+    };
+    const uintptr_t Pickup = OtherBinder(UpdateMovingLoots);
+    const uintptr_t SupplyDrop = OtherBinder(UpdateSupplyDropStatus);
+    // RegisterChestLoot (0x1E27540): AddLootActor's one other caller that LookForExistingLootActors (0x1E1E4F0) calls, as it
+    // does both of the above.
+    TArray<uintptr_t> Chests;
+    for (const uintptr_t Site : Pickup && SupplyDrop ? Finder::CallsTo(reinterpret_cast<uintptr_t>(Natives::FAILootOctree_AddLootActor), false) : std::vector<uintptr_t>())
+    {
+        const uintptr_t Function = Finder::FunctionStart(Site);
+        if (!Function || Function == Pickup || Function == SupplyDrop || Function == UpdateSupplyDropStatus || Function == UpdateMovingLoots)
+        {
+            continue;
+        }
+        for (const uintptr_t Call : Finder::CallsTo(Function, false))
+        {
+            const uintptr_t Caller = Finder::FunctionStart(Call);
+            const uintptr_t CallerEnd = Caller ? Finder::FunctionEnd(Caller) : 0;
+            if (CallerEnd > Caller && CallWithin(Caller, CallerEnd - Caller, Pickup) && CallWithin(Caller, CallerEnd - Caller, SupplyDrop))
+            {
+                Chests.AddUnique(Function);
+            }
+        }
+    }
+    bResolved = Chests.Num() == 1 && Natives::UAthenaAIServiceLoot_LootOctreeOffset > 0;
+    if (!bResolved)
+    {
+        Log::Error(L"Finder: UAthenaAIServiceLoot's register functions not found (UpdateMovingLoots 0x{:X}, UpdateSupplyDropStatus 0x{:X}, RegisterPickupLoot 0x{:X}, RegisterSupplyDrop 0x{:X}, {} for RegisterChestLoot, octree +0x{:X}), so Epic's bots find no loot",
+            UpdateMovingLoots ? UpdateMovingLoots - Finder::ImageBase() : 0, UpdateSupplyDropStatus ? UpdateSupplyDropStatus - Finder::ImageBase() : 0,
+            Pickup ? Pickup - Finder::ImageBase() : 0, SupplyDrop ? SupplyDrop - Finder::ImageBase() : 0, Chests.Num(), Natives::UAthenaAIServiceLoot_LootOctreeOffset);
+        return false;
+    }
+    Natives::UAthenaAIServiceLoot_RegisterPickupLoot = reinterpret_cast<decltype(Natives::UAthenaAIServiceLoot_RegisterPickupLoot)>(Pickup);
+    Natives::UAthenaAIServiceLoot_RegisterChestLoot = reinterpret_cast<decltype(Natives::UAthenaAIServiceLoot_RegisterChestLoot)>(Chests[0]);
+    Natives::UAthenaAIServiceLoot_RegisterSupplyDrop = reinterpret_cast<decltype(Natives::UAthenaAIServiceLoot_RegisterSupplyDrop)>(SupplyDrop);
+    Log::Info(L"Finder: UAthenaAIServiceLoot::RegisterPickupLoot at 0x{:X}, RegisterChestLoot at 0x{:X}, RegisterSupplyDrop at 0x{:X}, its loot octree at +0x{:X}", Pickup - Finder::ImageBase(),
+        Chests[0] - Finder::ImageBase(), SupplyDrop - Finder::ImageBase(), Natives::UAthenaAIServiceLoot_LootOctreeOffset);
+    return true;
+}
+
+bool Finder::ResolveAthenaAIServiceManagerLive()
+{
+    static bool bSearched = false;
+    static bool bResolved = false;
+    if (bSearched || !FindObject<UClass>(nullptr, L"/Script/FortniteGame.AthenaAIServiceManager"))
+    {
+        return bResolved;
+    }
+    bSearched = true;
+    // Each logs its count first (14.20 CL-14384759 0x1F52170 and 0x1F5B390), the string's only use.
+    const auto Owner = [](const wchar_t* Text) -> uintptr_t
+    {
+        TArray<uintptr_t> Found;
+        for (const uintptr_t Ref : Finder::StringRefs(Text))
+        {
+            if (const uintptr_t Function = Finder::FunctionStart(Ref))
+            {
+                Found.AddUnique(Function);
+            }
+        }
+        return Found.Num() == 1 ? Found[0] : 0;
+    };
+    const uintptr_t Create = Owner(L"Creating %d AI Services.");
+    const uintptr_t Initialize = Owner(L"Initializing %d AI Services.");
+    bResolved = Create && Initialize;
+    if (!bResolved)
+    {
+        Log::Error(L"Finder: UAthenaAIServiceManager's create (0x{:X}) and initialize (0x{:X}) steps not found", Create ? Create - Finder::ImageBase() : 0,
+            Initialize ? Initialize - Finder::ImageBase() : 0);
+        return false;
+    }
+    Natives::UAthenaAIServiceManager_CreateServices = reinterpret_cast<decltype(Natives::UAthenaAIServiceManager_CreateServices)>(Create);
+    Natives::UAthenaAIServiceManager_InitializeServices = reinterpret_cast<decltype(Natives::UAthenaAIServiceManager_InitializeServices)>(Initialize);
+    Log::Info(L"Finder: UAthenaAIServiceManager creates its services at 0x{:X} and initializes them at 0x{:X}", Create - Finder::ImageBase(), Initialize - Finder::ImageBase());
+    return true;
+}
+
 bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable, int32_t Slots, int32_t PlayerBotPawnOffset, int32_t InventoryOffset)
 {
     static bool bSearched = false;
@@ -25631,6 +31044,7 @@ bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable
     }
     bSearched = true;
     const auto Disp32 = [](uintptr_t Address) { return *reinterpret_cast<const int32_t*>(Address); };
+    const bool bLootService = FindObject<UClass>(nullptr, L"/Script/FortniteGame.AthenaAIServiceLoot") != nullptr;
 
     // FAILootOctree::AddLootActor: of the functions with the "AILootOctree" scope (Add, Remove, the loot evaluator's
     // gather), the one UFortServerBotManagerAthena::UpdateSupplyDropStatus (CL-9562734 0x13D3E60) calls as
@@ -25676,8 +31090,9 @@ bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable
         if (Matches == 1)
         {
             Natives::FAILootOctree_AddLootActor = reinterpret_cast<decltype(Natives::FAILootOctree_AddLootActor)>(Found);
-            Natives::UFortServerBotManagerAthena_LootOctreeOffset = FoundOffset;
-            Log::Info(L"Finder: FAILootOctree::AddLootActor at 0x{:X}, the bot manager's loot octree at +0x{:X}", Found - Finder::ImageBase(), FoundOffset);
+            // 13.40 (CL-14113327) moved the octree and LastNewPickupLootTime to UAthenaAIServiceLoot.
+            (bLootService ? Natives::UAthenaAIServiceLoot_LootOctreeOffset : Natives::UFortServerBotManagerAthena_LootOctreeOffset) = FoundOffset;
+            Log::Info(L"Finder: FAILootOctree::AddLootActor at 0x{:X}, the {}'s loot octree at +0x{:X}", Found - Finder::ImageBase(), bLootService ? L"loot service" : L"bot manager", FoundOffset);
         }
         else
         {
@@ -25765,12 +31180,16 @@ bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable
                 }
             }
         }
-        if (Matches == 1)
+        if (Matches == 1 && bLootService)
+        {
+            Log::Info(L"Finder: the loot service's LastNewPickupLootTime at +0x{:X}", Found);
+        }
+        else if (Matches == 1)
         {
             Natives::UFortServerBotManagerAthena_LastNewPickupLootTimeOffset = Found;
             Log::Info(L"Finder: the bot manager's LastNewPickupLootTime at +0x{:X}", Found);
         }
-        else
+        else if (!bLootService)  // the service's is only the engine's to use; 14.40's observer keeps it in a virtual (0x1FA28B9)
         {
             Log::Info(L"Finder: the bot manager's LastNewPickupLootTime not found ({} candidates), bots leave a searched chest's drops behind", Matches);
         }
@@ -25911,17 +31330,21 @@ bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable
                 }
                 bool bInventory = false;
                 bool bPawnFromFrame = false;
-                for (uintptr_t At = Call - 0x20; At + 7 <= Call; ++At)
+                // 13.30 (CL-13884634 0x1B34320, call 0x1B3451A) passes two more ints, both -1, on the stack: mov dword ptr
+                // [rsp+28h], -1; xor r9d, r9d; mov dword ptr [rsp+20h], -1; call. The rest comes before them.
+                const uintptr_t StackInts = FindInstruction(Call - 0x13, Call, { 0xC7, 0x44, 0x24, 0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0x45, 0x33, 0xC9, 0xC7, 0x44, 0x24, 0x20, 0xFF, 0xFF, 0xFF, 0xFF });
+                const uintptr_t Arguments = StackInts ? StackInts : Call;
+                for (uintptr_t At = Arguments - 0x20; At + 7 <= Arguments; ++At)
                 {
                     bInventory = bInventory || ((Byte(At) & 0xFE) == 0x4C && Byte(At + 1) == 0x8B && (Byte(At + 2) & 0xF8) == 0x80 && Disp32(At + 3) == InventoryOffset);
                 }
-                for (uintptr_t At = Call - 0x14; At + 4 <= Call; ++At)
+                for (uintptr_t At = Arguments - 0x14; At + 4 <= Arguments; ++At)
                 {
                     // mov rdx, [rbp+disp8] / mov rdx, [rsp+disp8].
                     bPawnFromFrame = bPawnFromFrame || (Byte(At) == 0x48 && Byte(At + 1) == 0x8B && Byte(At + 2) == 0x55)
                         || (Byte(At) == 0x48 && Byte(At + 1) == 0x8B && Byte(At + 2) == 0x54 && Byte(At + 3) == 0x24);
                 }
-                if (bInventory && bPawnFromFrame && FindInstruction(Call - 0x8, Call, { 0x45, 0x33, 0xC9 }))
+                if (bInventory && bPawnFromFrame && (StackInts || FindInstruction(Call - 0x8, Call, { 0x45, 0x33, 0xC9 })))
                 {
                     ++Matches;
                     Found = Call;
@@ -25973,6 +31396,59 @@ bool Finder::ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable
                 {
                     ++Matches;
                     Found = Finder::RelativeTarget(AfterLea + 3, 1, 5);
+                }
+            }
+        }
+        // 13.00 (CL-13649278) passes a fourth argument, a bool it writes (0x1C875DC in 0x1C871C0 -> 0x1AA4730): mov rcx,
+        // [rbx+50h]; lea r9, [rbp+38h]; lea r8, [rbp+30h]; mov byte ptr [rbp+38h], 0; mov rdx, rax; call; test al, al.
+        const auto FrameLea = [](uintptr_t At, uint8_t Rex, uint8_t Reg) -> uintptr_t
+        {
+            // lea Reg, [rbp+disp8] or [rsp+disp8]: the address right after it, 0 if it isn't one.
+            if (Byte(At) != Rex || Byte(At + 1) != 0x8D)
+            {
+                return 0;
+            }
+            return Byte(At + 2) == (0x45 | (Reg << 3)) ? At + 4 : (Byte(At + 2) == (0x44 | (Reg << 3)) && Byte(At + 3) == 0x24 ? At + 5 : 0);
+        };
+        // 14.00 (CL-14211474) no longer inlines AddLootElementToBlacklist (0x1E33D40), so the log is in it alone and the
+        // check is asked in one of its callers (0x1E3EF40 in 0x1E3EBA0 -> 0x1C351B0).
+        if (Matches == 0 && Owners.size() == 1)
+        {
+            for (const uintptr_t Site : Finder::CallsTo(Owners[0], false))
+            {
+                const uintptr_t Caller = Finder::FunctionStart(Site);
+                if (Caller && std::find(Owners.begin(), Owners.end(), Caller) == Owners.end())
+                {
+                    Owners.push_back(Caller);
+                }
+            }
+        }
+        for (const uintptr_t Owner : Matches == 0 ? Owners : std::vector<uintptr_t>{})
+        {
+            const uintptr_t End = Finder::FunctionEnd(Owner);
+            for (uintptr_t At = Owner; At + 0x20 <= End; ++At)
+            {
+                // mov rcx, [reg+disp8] (not rsp).
+                if (Byte(At) != 0x48 || Byte(At + 1) != 0x8B || (Byte(At + 2) & 0xF8) != 0x48 || Byte(At + 2) == 0x4C)
+                {
+                    continue;
+                }
+                const uintptr_t AfterFlag = FrameLea(At + 4, 0x4C, 1);
+                uintptr_t Next = AfterFlag ? FrameLea(AfterFlag, 0x4C, 0) : 0;
+                // mov byte ptr [rbp+disp8], 0 or [rsp+disp8], 0 (the bool cleared) may come before the mov rdx, rax.
+                if (Next && Byte(Next) == 0xC6 && Byte(Next + 1) == 0x45 && Byte(Next + 3) == 0x00)
+                {
+                    Next += 4;
+                }
+                else if (Next && Byte(Next) == 0xC6 && Byte(Next + 1) == 0x44 && Byte(Next + 2) == 0x24 && Byte(Next + 4) == 0x00)
+                {
+                    Next += 5;
+                }
+                if (Next && Next + 10 <= End && Byte(Next) == 0x48 && Byte(Next + 1) == 0x8B && Byte(Next + 2) == 0xD0 && Byte(Next + 3) == 0xE8
+                    && Byte(Next + 8) == 0x84 && Byte(Next + 9) == 0xC0)
+                {
+                    ++Matches;
+                    Found = Finder::RelativeTarget(Next + 3, 1, 5);
                 }
             }
         }
@@ -26076,7 +31552,18 @@ uint8_t* Finder::BotPlayerNameCall(ptrdiff_t CachedBotManagerOffset, ptrdiff_t B
                 At = At ? At + 1 : 0;
             }
         }
-        const uintptr_t PickWithId = WithId ? Finder::RelativeTarget(WithId + 7, 1, 5) : 0;
+        uintptr_t PickCall = WithId ? WithId + 7 : 0;
+        // 13.30 (CL-13884634 0x1B2E7F0) keeps the name's address in rbx: lea rbx, [rsi+BotPlayerName]; mov rdx, rbx; lea r8,
+        // [rbp+disp8] (the account id); call 0x1F1DD60 (at 0x1B2EB41).
+        for (uintptr_t At = End && !WithId ? Step : 0; !WithId && At;)
+        {
+            At = FindInstruction(At, End, { 0x48, 0x8D, -1, Name & 0xFF, (Name >> 8) & 0xFF, (Name >> 16) & 0xFF, (Name >> 24) & 0xFF, 0x48, 0x8B, -1, 0x4C, 0x8D, 0x45, -1, 0xE8 });
+            const bool bNameInRdx = At && (Byte(At + 2) & 0xC0) == 0x80 && (Byte(At + 2) & 0x07) != 0x04 && Byte(At + 9) == (0xD0 | ((Byte(At + 2) >> 3) & 0x07));
+            WithId = bNameInRdx ? At : 0;
+            PickCall = bNameInRdx ? At + 14 : 0;
+            At = At ? At + 1 : 0;
+        }
+        const uintptr_t PickWithId = PickCall ? Finder::RelativeTarget(PickCall, 1, 5) : 0;
         const bool bManagerLoad = WithId && (FindInstruction(Step, WithId, { 0x48, 0x8B, -1, Manager & 0xFF, (Manager >> 8) & 0xFF, (Manager >> 16) & 0xFF, (Manager >> 24) & 0xFF })
             || FindInstruction(Step, WithId, { 0x49, 0x8B, -1, Manager & 0xFF, (Manager >> 8) & 0xFF, (Manager >> 16) & 0xFF, (Manager >> 24) & 0xFF }));
         if (bManagerLoad && IsInText(PickWithId)
@@ -26084,8 +31571,8 @@ uint8_t* Finder::BotPlayerNameCall(ptrdiff_t CachedBotManagerOffset, ptrdiff_t B
         {
             bOutTakesAccountId = true;
             Log::Info(L"Finder: the bot controller's name step 0x{:X} (UFortBotNameSettings) calls the bot manager's name pick 0x{:X} (stripped: it only empties the name and the account id) at 0x{:X}",
-                Step - Finder::ImageBase(), PickWithId - Finder::ImageBase(), WithId + 7 - Finder::ImageBase());
-            return reinterpret_cast<uint8_t*>(WithId + 7);
+                Step - Finder::ImageBase(), PickWithId - Finder::ImageBase(), PickCall - Finder::ImageBase());
+            return reinterpret_cast<uint8_t*>(PickCall);
         }
         Log::Info(L"Finder: the bot controller's UFortBotNameSettings name step not found ({} candidate(s), 0x{:X}, pick 0x{:X})", Steps, Step ? Step - Finder::ImageBase() : 0,
             PickWithId ? PickWithId - Finder::ImageBase() : 0);
@@ -26167,6 +31654,15 @@ bool Finder::ResolveBotRestartInAirLive(void** SpawnInAirVTable, void** ParentVT
             PlayerBots = static_cast<ptrdiff_t>(Byte(Counts24 + 13)) - 8;
         }
     }
+    // 14.30 (CL-14456520 0x214C3E0) keeps PlayerBots in UAthenaAIPopulationTracker (the manager's CachedAIPopulationTracker,
+    // r15): mov eax, [rsi+48h]; test eax, eax; jle; cmp eax, [r15+48h]; jg, with the 24-byte entries.
+    const bool bTracker = !bCounts && RestartLeft < 0 && Counts && BotInfoSize == 0x18 && Byte(Counts - 1) != 0x41 && (Byte(Counts + 1) & 0xF8) == 0x40 && (Byte(Counts + 13) & 0xF8) == 0x40
+        && FindInFunction(AroundPlayer, { 0x48, 0xC1, -1, 0x03 });
+    if (bTracker)
+    {
+        RestartLeft = static_cast<ptrdiff_t>(Byte(Counts + 2)) - 8;
+        PlayerBots = static_cast<ptrdiff_t>(Byte(Counts + 14)) - 8;
+    }
 
     // The bot's restart it calls (0x10A7200): mov rdx, [rbx+3F0h] (PlayerBotPawn); mov rcx, rsi; call the empty function.
     uintptr_t Penalty = 0;
@@ -26183,7 +31679,7 @@ bool Finder::ResolveBotRestartInAirLive(void** SpawnInAirVTable, void** ParentVT
             }
         }
     }
-    if (Matches != 1 || RestartLeft <= 0 || PlayerBots <= 0 || RestartLeft == PlayerBots)
+    if (Matches != 1 || RestartLeft <= 0 || PlayerBots <= 0 || (RestartLeft == PlayerBots && !bTracker))
     {
         Log::Info(L"Finder: the player bots' restart in the air not found (around a player 0x{:X}, PlayerBots {}, PlayerBotsRestartLeft {}, {} stripped calls), bots stay on the warmup island where a playlist skips the aircraft",
             AroundPlayer ? AroundPlayer - Finder::ImageBase() : 0, PlayerBots, RestartLeft, Matches);
@@ -26260,6 +31756,65 @@ bool Finder::ResolvePlaceBotOnTeamLive()
     }
     Natives::AFortGameModeAthena_PlaceBotOnTeam = reinterpret_cast<decltype(Natives::AFortGameModeAthena_PlaceBotOnTeam)>(Function);
     Log::Info(L"Finder: AFortGameModeAthena::PlaceBotOnTeam at 0x{:X}", Function - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveBotOverrideSkillLive(int32_t SkillOffset)
+{
+    // As the server starts, and after a miss there once more at the first use.
+    static int32_t Searches = 0;
+    if (Natives::AFortAthenaAIBotController_OverrideSkill || Searches >= 2)
+    {
+        return Natives::AFortAthenaAIBotController_OverrideSkill != nullptr;
+    }
+    ++Searches;
+
+    // 13.00 CL-13649278 0x1A93CC0, 13.20 CL-13777676 0x1AF5190: push...; movss [rcx+568h], xmm1 (Skill); mov rdi, rcx;
+    // mov dword ptr [rcx+...], 0. The one function in .text that opens so.
+    const std::initializer_list<int32_t> Opening = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20,
+        0xF3, 0x0F, 0x11, 0x89, SkillOffset & 0xFF, (SkillOffset >> 8) & 0xFF, (SkillOffset >> 16) & 0xFF, 0x00, 0x48, 0x8B, 0xF9, 0xC7, 0x81 };
+    // 14.30 (CL-14456520 0x1D4E4D0) has the skill sets go through the AI runtime parameters component first.
+    const std::initializer_list<int32_t> OpeningWithParameters = { 0x48, 0x89, 0x5C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x40, 0xF3, 0x0F, 0x11, 0x89, SkillOffset & 0xFF, (SkillOffset >> 8) & 0xFF,
+        (SkillOffset >> 16) & 0xFF, 0x00, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0x89 };
+    uintptr_t Found = SkillOffset > 0 ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), Opening) : 0;
+    const bool bWithParameters = !Found && SkillOffset > 0;
+    Found = bWithParameters ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), OpeningWithParameters) : Found;
+    if (!Found || FindInstruction(Found + 1, Finder::TextEnd(), bWithParameters ? OpeningWithParameters : Opening))
+    {
+        Log::Info(L"Finder: AFortAthenaAIBotController::OverrideSkill {}", Found ? L"has several candidates" : L"not found");
+        return false;
+    }
+    Natives::AFortAthenaAIBotController_OverrideSkill = reinterpret_cast<decltype(Natives::AFortAthenaAIBotController_OverrideSkill)>(Found);
+    Log::Info(L"Finder: AFortAthenaAIBotController::OverrideSkill at 0x{:X}", Found - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveBotInitializeSkillsLive(int32_t SkillOffset)
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortAthenaAIBotController_InitializeSkills != nullptr;
+    }
+    bSearched = true;
+
+    // 13.40 CL-14113327 0x1BC5770, 14.00 CL-14211474 0x1C1D120: push...; mov r14, rcx; test rdx, rdx; jz; mov eax, [rdx];
+    // mov [rcx+558h], eax (Skill); test r8, r8. The one function in .text that opens so.
+    const std::initializer_list<int32_t> Opening = { 0x40, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xF1, 0x48, 0x85, 0xD2, 0x74, 0x08, 0x8B, 0x02,
+        0x89, 0x81, SkillOffset & 0xFF, (SkillOffset >> 8) & 0xFF, (SkillOffset >> 16) & 0xFF, 0x00, 0x4D, 0x85, 0xC0 };
+    // 14.30 (CL-14456520 0x1D48E90): push r14; sub rsp, 60h; then the same store.
+    const std::initializer_list<int32_t> SmallOpening = { 0x41, 0x56, 0x48, 0x83, 0xEC, 0x60, 0x4C, 0x8B, 0xF1, 0x48, 0x85, 0xD2, 0x74, 0x08, 0x8B, 0x02,
+        0x89, 0x81, SkillOffset & 0xFF, (SkillOffset >> 8) & 0xFF, (SkillOffset >> 16) & 0xFF, 0x00 };
+    uintptr_t Found = SkillOffset > 0 ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), Opening) : 0;
+    const bool bSmall = !Found && SkillOffset > 0;
+    Found = bSmall ? FindInstruction(Finder::TextBegin(), Finder::TextEnd(), SmallOpening) : Found;
+    if (!Found || FindInstruction(Found + 1, Finder::TextEnd(), bSmall ? SmallOpening : Opening))
+    {
+        Log::Info(L"Finder: AFortAthenaAIBotController::InitializeSkills {}", Found ? L"has several candidates" : L"not found");
+        return false;
+    }
+    Natives::AFortAthenaAIBotController_InitializeSkills = reinterpret_cast<decltype(Natives::AFortAthenaAIBotController_InitializeSkills)>(Found);
+    Log::Info(L"Finder: AFortAthenaAIBotController::InitializeSkills at 0x{:X}", Found - Finder::ImageBase());
     return true;
 }
 
@@ -26595,7 +32150,8 @@ bool Finder::ResolveAthenaPawnDiedLive(ptrdiff_t PlaceOffset, ptrdiff_t SecondsA
     void** PawnVTable = CdoVTable(L"/Script/FortniteGame.FortPlayerPawnAthena");
     uintptr_t GetDeathCause = 0;
     bool bStaticDeathCause = false;
-    FirstVTableIndexWhere(PawnVTable, [&](uintptr_t Entry)
+    int32_t ClearWindow = 0x30;
+    const auto FindsDeathCause = [&](uintptr_t Entry)
     {
         const uintptr_t End = Finder::FunctionStart(Entry) == Entry ? Finder::FunctionEnd(Entry) : 0;
         for (uintptr_t Site = Entry; End && Site + 0x18 <= End; ++Site)
@@ -26624,7 +32180,7 @@ bool Finder::ResolveAthenaPawnDiedLive(ptrdiff_t PlaceOffset, ptrdiff_t SecondsA
             // mov byte ptr [rsp + Info.DeathCause], al; call 0xAF8BF0; mov [rsp + Info.DeathCircumstance], eax; ...;
             // mov byte ptr [rsp + Info.bDBNO], 1.
             bool bClearsFlag = false;
-            for (uintptr_t Clear = Site - 2; Clear + 0x30 >= Site && !bClearsFlag; --Clear)
+            for (uintptr_t Clear = Site - 2; Clear + ClearWindow >= Site && !bClearsFlag; --Clear)
             {
                 bClearsFlag = (Byte(Clear) == 0x33 || Byte(Clear) == 0x31) && Byte(Clear + 1) == 0xD2;
             }
@@ -26654,7 +32210,14 @@ bool Finder::ResolveAthenaPawnDiedLive(ptrdiff_t PlaceOffset, ptrdiff_t SecondsA
             }
         }
         return false;
-    });
+    };
+    // 14.10 (CL-14312695 0x207D830) empties FDeathInfo's new FinisherOrDownerTags and VictimTags between the two: xor edx,
+    // edx at 0x207DE21, call ToDeathCause at 0x207DE76.
+    if (FirstVTableIndexWhere(PawnVTable, FindsDeathCause) < 0)
+    {
+        ClearWindow = 0x60;
+        FirstVTableIndexWhere(PawnVTable, FindsDeathCause);
+    }
 
     // The controller's TeamMembers fill (1.9.1 slot 0x331, 0x41F270; 1.9 0x32E), which the handler calls first in squads:
     // when TeamMembers is empty ("cmp dword ptr [rcx + TeamMembers.Num], 0"), it adds the game state's player states and
@@ -26870,6 +32433,25 @@ bool Finder::ResolveStartEndGamePhaseLive()
     }
     Natives::AFortGameModeAthena_StartEndGamePhase = reinterpret_cast<decltype(Natives::AFortGameModeAthena_StartEndGamePhase)>(StartEndGamePhase);
     Log::Info(L"Finder: AFortGameModeAthena::StartEndGamePhase at 0x{:X} (\"%s won the match!\")", StartEndGamePhase - Finder::ImageBase());
+    return true;
+}
+
+bool Finder::ResolveStartEndGamePhaseTeamLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortGameModeAthena_StartEndGamePhaseTeam != nullptr;
+    }
+    bSearched = true;
+    const uintptr_t StartEndGamePhaseTeam = FunctionOf(L"[AFortGameModeAthena::StartEndGamePhaseTeam()] TeamNum [%d], WinningPS [%s], Placement [%d], FinisherPawn [%s], FinishingWeapon [%s], DeathCause [%s]");
+    if (!StartEndGamePhaseTeam)
+    {
+        Log::Info(L"Finder: AFortGameModeAthena::StartEndGamePhaseTeam not found by its parameters' log line");
+        return false;
+    }
+    Natives::AFortGameModeAthena_StartEndGamePhaseTeam = reinterpret_cast<decltype(Natives::AFortGameModeAthena_StartEndGamePhaseTeam)>(StartEndGamePhaseTeam);
+    Log::Info(L"Finder: AFortGameModeAthena::StartEndGamePhaseTeam at 0x{:X}", StartEndGamePhaseTeam - Finder::ImageBase());
     return true;
 }
 
@@ -27473,6 +33055,62 @@ bool Finder::ResolveRestartHealthAndShieldLive()
     return true;
 }
 
+bool Finder::ResolveGravityDataForPawnLive()
+{
+    static bool bSearched = false;
+    if (bSearched)
+    {
+        return Natives::AFortGameStateAthena_GetGravityDataForPawn != nullptr;
+    }
+    bSearched = true;
+    UFunction* const Function = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPawn:SetGravityJumpMultipliers");
+    const uint8_t* const NativeCall = Function && Finder::ResolveMutatorIteratorLive() ? Finder::ImplementationCall(Function) : nullptr;
+    const uintptr_t SetMultipliers = NativeCall ? Finder::RelativeTarget(reinterpret_cast<uintptr_t>(NativeCall), 1, 5) : 0;
+    // The player state's and the mutator owner's appliers (10.40 0x131D1D0, 0x131D370; 13.00 0x1F334D0): the game state's
+    // answer for the pawn, test al, al, then SetGravityJumpMultipliers. The mutator's own (10.40 0x1313860) asks itself
+    // through its vtable, so its call before is another function.
+    uintptr_t Found = 0;
+    for (const uintptr_t Site : SetMultipliers ? Finder::CallsTo(SetMultipliers, false) : std::vector<uintptr_t>())
+    {
+        const uintptr_t Caller = Finder::FunctionStart(Site);
+        std::pair<uintptr_t, uintptr_t> Before{};
+        for (const std::pair<uintptr_t, uintptr_t>& Call : Caller ? Finder::DecodedDirectCalls(Caller) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+        {
+            if (Call.first < Site && Call.first > Before.first)
+            {
+                Before = Call;
+            }
+        }
+        if (!Before.first || Byte(Before.first + 5) != 0x84 || Byte(Before.first + 6) != 0xC0 || !IsInText(Before.second))
+        {
+            continue;
+        }
+        const std::vector<std::pair<uintptr_t, uintptr_t>> Calls = Finder::DecodedDirectCalls(Before.second);
+        const bool bWalksMutators = std::any_of(Calls.begin(), Calls.end(), [](const std::pair<uintptr_t, uintptr_t>& Call)
+        {
+            return Call.second == reinterpret_cast<uintptr_t>(Natives::FFortMutatorIterator_Next);
+        });
+        if (!bWalksMutators)
+        {
+            continue;
+        }
+        if (Found && Found != Before.second)
+        {
+            Log::Warning(L"Finder: two functions answer a pawn's gravity (0x{:X}, 0x{:X}), neither is used", Found - Finder::ImageBase(), Before.second - Finder::ImageBase());
+            return false;
+        }
+        Found = Before.second;
+    }
+    if (!Found)
+    {
+        Log::Info(L"Finder: the game state's gravity for a pawn not found, an island's gravity isn't given back after the Infinity Blade's leap");
+        return false;
+    }
+    Natives::AFortGameStateAthena_GetGravityDataForPawn = reinterpret_cast<decltype(Natives::AFortGameStateAthena_GetGravityDataForPawn)>(Found);
+    Log::Info(L"Finder: the game state's gravity for a pawn is 0x{:X}", Found - Finder::ImageBase());
+    return true;
+}
+
 bool Finder::ResolveReplicationDriverLive()
 {
     static bool bSearched = false;
@@ -27732,11 +33370,12 @@ bool Finder::ResolveReplicationGraphActorInfoLive(void** GraphVTable)
     // (CL-4363240: 0x7B2030, 0x306E90, 0x326800, 0x7B2A80) are 5.40's code. 5.10 (CL-4240749: 0x7920A0, FindId 0x2EF530,
     // Remove 0x30ECF0, NotifyActorTearOff 0x792AE0) and 5.21 (CL-4288479: 0x79A5B0) have 5.40's maps, lookup, remove and
     // tear-off, but clear the info after the remove in their own way (below). None of their RemoveNetworkActors calls
-    // either. Any other build before 6.00 or after 6.31 was never looked at, and one whose code differs (8.30's engine
-    // does this itself) keeps what it has.
+    // either. 5.10's first release (CL-4225813) has no IDB: it goes through the same checks as CL-4240749, and keeps
+    // what it has if its code differs. Any other build before 6.00 or after 6.31 was never looked at, and one whose code
+    // differs (8.30's engine does this itself) keeps what it has.
     constexpr uint32_t FirstVerifiedChangelist = 4395664;
     constexpr uint32_t LastVerifiedChangelist = 4573279;
-    constexpr uint32_t UE421EarlierVerifiedChangelists[] = { 4240749, 4288479, 4305896, 4352937, 4363240 };
+    constexpr uint32_t UE421EarlierChangelists[] = { 4225813, 4240749, 4288479, 4305896, 4352937, 4363240 };
     constexpr ptrdiff_t MapSize = 0x50;
     const uint32_t Changelist = Packed::Changelist();
     const auto LeftAsIs = [Changelist](const wchar_t* Why)
@@ -27755,17 +33394,18 @@ bool Finder::ResolveReplicationGraphActorInfoLive(void** GraphVTable)
     }
     // UE 4.20 (CoreV2 #477): 4.1's and 4.2's graphs leave the same infos behind, in a map of another shape
     // (ResolveReplicationGraphActorInfo420), as do 3.5.1 to 4.0 (the same code) and 4.4 to 5.0 (the info by pointer).
-    // 3.4 has no copy; 4.4.1 (CL-4127312) and 5.0.1 (CL-4214610) have no IDB and weren't looked at.
-    constexpr uint32_t UE420VerifiedChangelists[] = { 4053532, 4072250, 4000805, 4008490, 4019403, 4039451, 4117433, 4132537, 4159770, 4166199, 4204761 };
-    if (std::find(std::begin(UE420VerifiedChangelists), std::end(UE420VerifiedChangelists), Changelist) != std::end(UE420VerifiedChangelists))
+    // 3.4 has no copy. 4.4.1 (CL-4127312, between 4.4.0 and 4.4.2) and 5.0's second release (CL-4214610) have no IDB:
+    // they go through the same checks, and keep what they have if their code differs.
+    constexpr uint32_t UE420Changelists[] = { 4053532, 4072250, 4000805, 4008490, 4019403, 4039451, 4117433, 4127312, 4132537, 4159770, 4166199, 4204761, 4214610 };
+    if (std::find(std::begin(UE420Changelists), std::end(UE420Changelists), Changelist) != std::end(UE420Changelists))
     {
         const wchar_t* Why = ResolveReplicationGraphActorInfo420(GraphVTable);
         return Why ? LeftAsIs(Why) : true;
     }
-    const bool bEarlierVerified = std::find(std::begin(UE421EarlierVerifiedChangelists), std::end(UE421EarlierVerifiedChangelists), Changelist) != std::end(UE421EarlierVerifiedChangelists);
+    const bool bEarlierVerified = std::find(std::begin(UE421EarlierChangelists), std::end(UE421EarlierChangelists), Changelist) != std::end(UE421EarlierChangelists);
     if (!bEarlierVerified && (Changelist < FirstVerifiedChangelist || Changelist > LastVerifiedChangelist))
     {
-        return LeftAsIs(L"only 3.5.1 to 5.0 (but 4.4.1 and 5.0.1), 5.10 (CL-4240749), 5.21, 5.30, 5.40, 5.41 and 6.00 to 6.31 (CL-4395664 to CL-4573279) were checked");
+        return LeftAsIs(L"only 3.5.1 to 5.0, 5.10, 5.21, 5.30, 5.40, 5.41 and 6.00 to 6.31 (CL-4395664 to CL-4573279) are known");
     }
 
     const std::vector<uintptr_t> CleanedUpRefs = Finder::StringRefs(L"UNetReplicationGraphConnection_NotifyActorChannelCleanedUp");
@@ -27880,6 +33520,56 @@ bool Finder::ResolveReplicationGraphActorInfoLive(void** GraphVTable)
     return true;
 }
 
+// UFortReplicationGraphNode_AlwaysRelevant_ForConnection::GatherActorListsForConnection and its slot (see
+// ResolveAlwaysRelevantPastActorsLive), 0 where the build has none of its own.
+static uintptr_t AlwaysRelevantForConnectionGather(int32_t& OutIndex)
+{
+    const std::vector<uintptr_t> StubRefs = Finder::StringRefs(L"UReplicationGraphNode::GatherActorListsForConnection");
+    const uintptr_t Stub = StubRefs.size() == 1 ? Finder::FunctionStart(StubRefs[0]) : 0;
+    void** BaseVTable = CdoVTable(L"/Script/ReplicationGraph.ReplicationGraphNode");
+    void** NodeVTable = CdoVTable(L"/Script/FortniteGame.FortReplicationGraphNode_AlwaysRelevant_ForConnection");
+    OutIndex = Stub && BaseVTable ? Finder::VTableIndex(BaseVTable, reinterpret_cast<void*>(Stub), 0x400) : -1;
+    const uintptr_t Gather = NodeVTable && OutIndex >= 0 ? reinterpret_cast<uintptr_t>(NodeVTable[OutIndex]) : 0;
+    return Gather && Gather != Stub && IsInText(Gather) && Finder::FunctionStart(Gather) == Gather ? Gather : 0;
+}
+
+bool Finder::ResolveSafeZoneWhitelistedPlayersLive(ptrdiff_t FutureReplicatorOffset)
+{
+    // 14.40 (CL-14550713, 0x2A39F60):
+    //   0x2A3BAC6 mov rdi, [rdi+478h]                  the storm circle's FutureReplicator
+    //   0x2A3BB2E mov rbx, cs:WhitelistedPlayers; movsxd rax, cs:WhitelistedPlayers+8; lea r14, [rbx+rax*8]
+    int32_t Index = -1;
+    const uintptr_t Gather = FutureReplicatorOffset > 0 ? AlwaysRelevantForConnectionGather(Index) : 0;
+    uintptr_t Found = 0;
+    for (const auto& [Begin, End] : Gather ? Finder::FunctionChunks(Gather) : std::vector<std::pair<uintptr_t, uintptr_t>>())
+    {
+        for (uintptr_t Load = Begin; !Found && Load + 7 <= End; ++Load)
+        {
+            // REX.W 8B, mod 10: mov r64, [r64+FutureReplicator]
+            if ((Byte(Load) & 0xF8) != 0x48 || Byte(Load + 1) != 0x8B || (Byte(Load + 2) & 0xC0) != 0x80 || (Byte(Load + 2) & 7) == 4
+                || *reinterpret_cast<const int32_t*>(Load + 3) != static_cast<int32_t>(FutureReplicatorOffset))
+            {
+                continue;
+            }
+            for (uintptr_t Data = Load + 7; !Found && Data + 14 <= End && Data < Load + 0x100; ++Data)
+            {
+                const bool bData = (Byte(Data) & 0xFB) == 0x48 && Byte(Data + 1) == 0x8B && (Byte(Data + 2) & 0xC7) == 0x05;
+                const bool bNum = (Byte(Data + 7) & 0xFB) == 0x48 && Byte(Data + 8) == 0x63 && (Byte(Data + 9) & 0xC7) == 0x05;
+                const uintptr_t Array = bData && bNum ? Finder::RelativeTarget(Data, 3, 7) : 0;
+                Found = Array && Array % 8 == 0 && Finder::RelativeTarget(Data + 7, 3, 7) == Array + 8 ? Array : 0;
+            }
+        }
+    }
+    if (!Found || !Finder::IsReadable(reinterpret_cast<const void*>(Found), 0x10))
+    {
+        Log::Error(L"Finder: AFortSafeZoneIndicatorFuture::WhitelistedPlayers not found: the storm circle after the next is shown to nobody");
+        return false;
+    }
+    Natives::AFortSafeZoneIndicatorFuture_WhitelistedPlayers = reinterpret_cast<void*>(Found);
+    Log::Info(L"Finder: AFortSafeZoneIndicatorFuture::WhitelistedPlayers 0x{:X} (GatherActorListsForConnection slot 0x{:X}, 0x{:X})", Found - Finder::ImageBase(), Index * 8, Gather - Finder::ImageBase());
+    return true;
+}
+
 bool Finder::ResolveAlwaysRelevantPastActorsLive()
 {
     static bool bSearched = false;
@@ -27906,13 +33596,9 @@ bool Finder::ResolveAlwaysRelevantPastActorsLive()
         Log::Info(L"Finder: UFortReplicationGraphNode_AlwaysRelevant_ForConnection's PastRelevantActors not found ({}): its LastPawns are left as the build keeps them (#671)", Why);
         return false;
     };
-    const std::vector<uintptr_t> StubRefs = Finder::StringRefs(L"UReplicationGraphNode::GatherActorListsForConnection");
-    const uintptr_t Stub = StubRefs.size() == 1 ? Finder::FunctionStart(StubRefs[0]) : 0;
-    void** BaseVTable = CdoVTable(L"/Script/ReplicationGraph.ReplicationGraphNode");
-    void** NodeVTable = CdoVTable(L"/Script/FortniteGame.FortReplicationGraphNode_AlwaysRelevant_ForConnection");
-    const int32_t Index = Stub && BaseVTable ? Finder::VTableIndex(BaseVTable, reinterpret_cast<void*>(Stub), 0x400) : -1;
-    const uintptr_t Gather = NodeVTable && Index >= 0 ? reinterpret_cast<uintptr_t>(NodeVTable[Index]) : 0;
-    if (!Gather || Gather == Stub || !IsInText(Gather) || Finder::FunctionStart(Gather) != Gather)
+    int32_t Index = -1;
+    const uintptr_t Gather = AlwaysRelevantForConnectionGather(Index);
+    if (!Gather)
     {
         return NotFound(L"no GatherActorListsForConnection of its own");
     }
@@ -27983,9 +33669,28 @@ bool Finder::ResolveAlwaysRelevantPastActorsLive()
         }
         return false;
     };
+    // lea r64, [r64+r64*2] (REX.W 8D, mod 00 rm 100, SIB scale 2 with the same index and base): the count times 3.
+    const auto FindTimesThree = [](uintptr_t Begin, uintptr_t End)
+    {
+        for (uintptr_t Address = Begin; Address + 4 <= End; ++Address)
+        {
+            const uint8_t Rex = Byte(Address);
+            const uint8_t Sib = Byte(Address + 3);
+            if ((Rex & 0xF8) == 0x48 && Byte(Address + 1) == 0x8D && (Byte(Address + 2) & 0xC7) == 0x04 && (Sib & 0xC0) == 0x40
+                && ((Sib >> 3) & 7) == (Sib & 7) && ((Rex >> 1) & 1) == (Rex & 1) && (Sib & 7) != 5)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     ptrdiff_t Offset = -1;
     bool bInline = false;
-    for (int32_t Pass = 0; Pass < 2 && Offset < 0; ++Pass)
+    int32_t Stride = 0x10;
+    // Passes 2 and 3 only where 0x10 byte entries aren't found: 13.00 (CL-13649278 0x26B35D1) walks a plain TArray of
+    // 0x18 byte entries, 21.40's FFortAlwaysRelevantActorInfo with LastTetherPawn after LastPawn: lea rbx, [r12+278h];
+    // mov r12, [rbx]; movsxd rdx, dword ptr [rbx+8]; lea rdi, [rdx+rdx*2]; lea rax, [r12+rdi*8]; ...; add r12, 18h.
+    for (int32_t Pass = 0; Pass < 4 && Offset < 0; ++Pass)
     for (const auto& [Begin, End] : Chunks)
     {
         for (uintptr_t Address = Begin; Offset < 0 && Address + 8 <= End; ++Address)
@@ -27993,11 +33698,20 @@ bool Finder::ResolveAlwaysRelevantPastActorsLive()
             uint8_t Dest = 0;
             int32_t Disp = 0;
             uintptr_t Next = 0;
-            if (!(Pass == 0 ? LeaDisp32(Address, Dest, Disp, Next) : AddImm32(Address, Dest, Disp, Next)) || Disp < 0x50 || Disp > 0x800)
+            if (!(Pass % 2 == 0 ? LeaDisp32(Address, Dest, Disp, Next) : AddImm32(Address, Dest, Disp, Next)) || Disp < 0x50 || Disp > 0x800)
             {
                 continue;
             }
             const uintptr_t Window = std::min<uintptr_t>(Next + 0x30, End);
+            if (Pass >= 2)
+            {
+                if (FindTimesThree(Next, Window) && LoadFromBase(Next, Window, Dest, 0x8B) && LoadFrom(Next, Window, Dest, 0x63, 0x08))
+                {
+                    Offset = Disp;
+                    Stride = 0x18;
+                }
+                continue;
+            }
             // shl r64, 4: REX.W C1 /4 ib.
             if (!FindInstruction(Next, Window, { -1, 0xC1, -1, 0x04 }))
             {
@@ -28038,8 +33752,9 @@ bool Finder::ResolveAlwaysRelevantPastActorsLive()
     }
     Natives::UFortReplicationGraphNode_AlwaysRelevant_ForConnection_PastRelevantActorsOffset = Offset;
     Natives::UFortReplicationGraphNode_AlwaysRelevant_ForConnection_bPastRelevantActorsInline = bInline;
-    Log::Info(L"Finder: UFortReplicationGraphNode_AlwaysRelevant_ForConnection's PastRelevantActors +0x{:X} ({}, GatherActorListsForConnection slot 0x{:X}, 0x{:X}): a destroyed pawn stops being an entry's LastPawn (#671)",
-        Offset, bInline ? L"inline allocator" : L"TArray", Index * 8, Gather - Finder::ImageBase());
+    Natives::UFortReplicationGraphNode_AlwaysRelevant_ForConnection_PastRelevantActorStride = Stride;
+    Log::Info(L"Finder: UFortReplicationGraphNode_AlwaysRelevant_ForConnection's PastRelevantActors +0x{:X} ({}{}, GatherActorListsForConnection slot 0x{:X}, 0x{:X}): a destroyed pawn stops being an entry's LastPawn (#671)",
+        Offset, bInline ? L"inline allocator" : L"TArray", Stride == 0x18 ? L" of 0x18 byte entries with LastTetherPawn" : L"", Index * 8, Gather - Finder::ImageBase());
     return true;
 }
 
@@ -28410,9 +34125,25 @@ bool Finder::ResolveAttemptChangeTeamLive(UFunction* ServerSetTeam)
     {
         return false;
     }
-    const int32_t Slot = Natives::AFortGameMode_AttemptChangeTeamInfoForControllerIndex - 4;
+    int32_t Slot = Natives::AFortGameMode_AttemptChangeTeamInfoForControllerIndex - 4;
     const uintptr_t Implementation = VTableEntry(ControllerVTable, ExecCalls.back() / 8);
     const std::vector<int32_t> Calls = Implementation ? Finder::DecodedVirtualCallDisplacements(Implementation) : std::vector<int32_t>();
+    if (std::find(Calls.begin(), Calls.end(), Slot * 8) == Calls.end())
+    {
+        // 13.20 (CL-13777676) declares one more virtual between the two (slot 0x166, a stub): AttemptChangeTeam stays slot
+        // 0x164 (called at 0x1E65FCD) and AttemptChangeTeamInfoForController is 0x169. It is the only slot the
+        // implementation calls that close before AttemptChangeTeamInfoForController's.
+        std::vector<int32_t> Near;
+        for (const int32_t Displacement : Calls)
+        {
+            const int32_t Called = Displacement / 8;
+            if (Called < Slot && Called >= Slot - 4 && std::find(Near.begin(), Near.end(), Called) == Near.end())
+            {
+                Near.push_back(Called);
+            }
+        }
+        Slot = Near.size() == 1 ? Near[0] : Slot;
+    }
     if (std::find(Calls.begin(), Calls.end(), Slot * 8) == Calls.end())
     {
         Log::Error(L"Finder: AFortGameMode::AttemptChangeTeam not found (ServerSetTeam_Implementation 0x{:X} has no call of slot 0x{:X}), no mutator or Blueprint can move a player to another team",
@@ -28615,13 +34346,16 @@ ptrdiff_t Finder::PickupSpawnedTimeOffset(float& OutMinAge)
         const uint8_t SubRex = (Byte(At + 1) & 0xF0) == 0x40 ? Byte(At + 1) : 0;
         const uintptr_t Sub = At + 1 + (SubRex ? 1 : 0);
         const uint8_t SubModRm = Byte(Sub + 2);
-        if (Byte(Sub) != 0x0F || Byte(Sub + 1) != 0x5C || (SubModRm & 0xC0) != 0x80 || (SubModRm & 0x07) == 0x04)
+        // 12.61 (0x234696B) keeps the pickup in r12, whose encoding takes a SIB byte: "subss xmm0, [r12+55Ch]".
+        const bool bSib = (SubModRm & 0x07) == 0x04;
+        if (Byte(Sub) != 0x0F || Byte(Sub + 1) != 0x5C || (SubModRm & 0xC0) != 0x80 || (bSib && (!(SubRex & 0x01) || Byte(Sub + 3) != 0x24)))
         {
             continue;
         }
-        const int32_t Displacement = *reinterpret_cast<const int32_t*>(Sub + 3);
+        const uintptr_t SubDisplacement = Sub + (bSib ? 4 : 3);
+        const int32_t Displacement = *reinterpret_cast<const int32_t*>(SubDisplacement);
         const uint8_t SubReg = ((SubModRm >> 3) & 7) | ((SubRex & 0x04) ? 8 : 0);
-        const uintptr_t Compare = Sub + 7;
+        const uintptr_t Compare = SubDisplacement + 4;
         const uint8_t CompareRex = (Byte(Compare) & 0xF0) == 0x40 ? Byte(Compare) : 0;
         const uintptr_t CompareOp = Compare + (CompareRex ? 1 : 0);
         const uint8_t CompareModRm = Byte(CompareOp + 2);
@@ -29215,6 +34949,229 @@ int32_t Finder::StrippedMovedOverrideIndex(void** VTable, void** ParentVTable, i
     return Found;
 }
 
+uint8_t* Finder::ResolveConstructorBASETrapTimerLive()
+{
+    UClass* const Class = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortConstructorBASE");
+    UClass* const Parent = Class ? Class->GetSuperClass() : nullptr;
+    UObject* const Default = Class ? Class->GetDefaultObject() : nullptr;
+    UObject* const ParentDefault = Parent ? Parent->GetDefaultObject() : nullptr;
+    if (!Default || !ParentDefault)
+    {
+        return nullptr;
+    }
+
+    // InitializeBuildingActor is the only virtual the class overrides that takes a stripped function's address: 7.40 slot
+    // 0x107 0xFD1850 (lea 0xFD199D), 8.51 0x108 (0x12691ED), 11.31 0x10A 0x1F44540, 12.61 0x110 0x24DA4A0 (0x24DA5ED), 13.00 0x2927610 (0x292775D),
+    // 13.20 0x29BD2C0, 13.30 0x2A332F0. The callback is the function's first such lea: 6.00 (0x100 0xE4FF10) takes the same
+    // address again (0xE500F5) as it hands the delegate over.
+    void** const VTable = *reinterpret_cast<void***>(Default);
+    void** const ParentVTable = *reinterpret_cast<void***>(ParentDefault);
+    uintptr_t TimerLea = 0;
+    int32_t Matches = 0;
+    for (int32_t Index = 0; Index < 0x200; ++Index)
+    {
+        const uintptr_t Own = reinterpret_cast<uintptr_t>(VTable[Index]);
+        const uintptr_t Base = reinterpret_cast<uintptr_t>(ParentVTable[Index]);
+        // Core's own swaps (ABuildingSMActor::PostUpdate, 13.x slot 0x105) come before InitializeBuildingActor's slot.
+        const bool bOwnSwapped = IsCoreFunction(Own);
+        const bool bBaseSwapped = IsCoreFunction(Base);
+        if ((!IsInText(Own) && !bOwnSwapped) || (!IsInText(Base) && !bBaseSwapped))
+        {
+            break;
+        }
+        if (Own == Base || bOwnSwapped || bBaseSwapped)
+        {
+            continue;
+        }
+        uintptr_t FirstLea = 0;
+        for (const auto& [Lea, Taken] : Finder::DecodedAddressesTaken(Own))
+        {
+            if (Finder::IsStubFunction(Taken) && (!FirstLea || Lea < FirstLea))
+            {
+                FirstLea = Lea;
+            }
+        }
+        if (FirstLea)
+        {
+            TimerLea = FirstLea;
+            ++Matches;
+        }
+    }
+    if (Matches != 1)
+    {
+        Log::Info(L"Finder: {} of AFortConstructorBASE's own virtuals bind a stripped function, its traps' timer is left as it is", Matches);
+        return nullptr;
+    }
+    Log::Info(L"Finder: AFortConstructorBASE::UpdateAffectedTraps is stripped (lea 0x{:X})", TimerLea - Finder::ImageBase());
+    return reinterpret_cast<uint8_t*>(TimerLea);
+}
+
+bool Finder::ResolvePlaylistTimerLive(uintptr_t StartPlaylistTimer, ptrdiff_t PlaylistEndTimeOffset, ptrdiff_t CurrentHighScoreTeamOffset, FPlaylistTimerSites& OutSites)
+{
+    if (!IsInText(StartPlaylistTimer) || PlaylistEndTimeOffset <= 0 || CurrentHighScoreTeamOffset <= 0)
+    {
+        return false;
+    }
+
+    // The one-second timer's callback: 12.61 (lea 0x19A06E4), 13.00 (0x1D9F884), 13.20 (0x1E1A02B) and 13.30 (0x1E8BFFB)
+    // bind the shared empty function; 12.00 its own body (0x1806790).
+    TArray<uintptr_t> StubLeas;
+    for (const auto& [Lea, Taken] : Finder::DecodedAddressesTaken(StartPlaylistTimer))
+    {
+        if (Finder::IsStubFunction(Taken))
+        {
+            StubLeas.Add(Lea);
+        }
+    }
+    if (StubLeas.Num() != 1)
+    {
+        Log::Info(L"Finder: AFortGameStateAthena::StartPlaylistTimer (0x{:X}) binds {} stripped functions, its callback is left as it is", StartPlaylistTimer - Finder::ImageBase(), StubLeas.Num());
+        return false;
+    }
+    OutSites.TimerLea = reinterpret_cast<uint8_t*>(StubLeas[0]);
+
+    // cvttss2si eax, xmm0; mov [rbx+PlaylistSecondsRemainingCount], eax: the int32 after PlaylistEndTime.
+    const ptrdiff_t CountOffset = PlaylistEndTimeOffset + sizeof(float);
+    auto WritesInt = [](uintptr_t Function, ptrdiff_t Offset)
+    {
+        std::vector<std::pair<uintptr_t, uintptr_t>> Pieces = Finder::FunctionChunks(Function);
+        Pieces.emplace_back(Function, Finder::FunctionEnd(Function));
+        for (const auto& [Begin, End] : Pieces)
+        {
+            for (uintptr_t At = Begin; At + 7 <= End; ++At)
+            {
+                // 89 /r disp32, with a SIB byte where the object is in r12 (13.20's CheckWinConditionScoringBased).
+                const bool bSib = (Byte(At + 1) & 7) == 4;
+                if (Byte(At) == 0x89 && (Byte(At + 1) & 0xC0) == 0x80 && (!bSib || Byte(At + 2) == 0x24)
+                    && *reinterpret_cast<const int32_t*>(At + (bSib ? 3 : 2)) == static_cast<int32_t>(Offset))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (WritesInt(StartPlaylistTimer, CountOffset))
+    {
+        OutSites.SecondsRemainingCountOffset = CountOffset;
+    }
+
+    // StartPlaylistInducedLastSafeZone (13.20 0x1E19E10): the caller that returns when the last zone's flag is set, then sets
+    // it: cmp byte ptr [rcx+Flag], 0; ...; mov byte ptr [rcx+Flag], 1; and the two clock flags after it, in this order.
+    for (const uintptr_t Call : Finder::CallsTo(StartPlaylistTimer, true))
+    {
+        const uintptr_t Start = Finder::FunctionStart(Call);
+        const uintptr_t End = Start ? Finder::FunctionEnd(Start) : 0;
+        ptrdiff_t Checked = -1;
+        TArray<ptrdiff_t> Set;
+        for (uintptr_t At = Start; At + 7 <= End && At < Start + 0x100; ++At)
+        {
+            const int32_t Displacement = *reinterpret_cast<const int32_t*>(At + 2);
+            if (Checked < 0 && Byte(At) == 0x80 && (Byte(At + 1) & 0xF8) == 0xB8 && (Byte(At + 1) & 7) != 4 && Byte(At + 6) == 0)
+            {
+                Checked = Displacement;
+            }
+            else if (Byte(At) == 0xC6 && (Byte(At + 1) & 0xF8) == 0x80 && (Byte(At + 1) & 7) != 4 && Byte(At + 6) == 1 && Displacement > 0)
+            {
+                Set.Add(Displacement);
+            }
+        }
+        if (Checked > PlaylistEndTimeOffset && Set.Num() == 3 && Set[0] == Checked)
+        {
+            OutSites.StartPlaylistInducedLastSafeZone = reinterpret_cast<void*>(Start);
+            OutSites.LastSafeZoneStartedOffset = Set[0];
+            OutSites.PlaylistTimerShownOffset = Set[1];
+            OutSites.FinalCountdownShownOffset = Set[2];
+            break;
+        }
+    }
+
+    // CheckWinConditionScoringBased (12.61 0x19274E0, 13.20 0x1DAB550): the caller of StartEndGamePhaseTeam ("Team %d placed
+    // %d!") that writes the game state's CurrentHighScoreTeam. GrantVictoryToAllRemainingTeams has its own log line.
+    TArray<uintptr_t> Scoring;
+    for (const uintptr_t Reference : Finder::StringRefs(L"FortGameModeAthena: Team %d placed %d!"))
+    {
+        const uintptr_t StartEndGamePhaseTeam = Finder::FunctionStart(Reference);
+        for (const uintptr_t Call : StartEndGamePhaseTeam ? Finder::CallsTo(StartEndGamePhaseTeam, false) : std::vector<uintptr_t>())
+        {
+            const uintptr_t Caller = Finder::FunctionStart(Call);
+            if (Caller && !Scoring.Contains(Caller) && WritesInt(Caller, CurrentHighScoreTeamOffset))
+            {
+                Scoring.Add(Caller);
+            }
+        }
+    }
+    OutSites.CheckWinConditionScoringBased = Scoring.Num() == 1 ? reinterpret_cast<void*>(Scoring[0]) : nullptr;
+    TArray<uintptr_t> Victory;
+    for (const uintptr_t Reference : Finder::StringRefs(L"[AFortGameModeAthena::GrantVictoryToAllRemainingTeams()]"))
+    {
+        if (const uintptr_t Start = Finder::FunctionStart(Reference); Start && !Victory.Contains(Start))
+        {
+            Victory.Add(Start);
+        }
+    }
+    OutSites.GrantVictoryToAllRemainingTeams = Victory.Num() == 1 ? reinterpret_cast<void*>(Victory[0]) : nullptr;
+
+    // FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired: a stub in AFortAthenaMutator; Team Rumble's begins with
+    // its two flags, the last zone has begun and the match is decided (13.00 slot 0x11A 0x1F1B160, 13.20 0x120 0x1F992B0,
+    // 13.30 0x121 0x20027F0): cmp byte ptr [rcx+Flag], 0; jz; cmp byte ptr [rcx+Flag+1], 0; jnz.
+    void** const BaseVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaMutator");
+    void** const RumbleVTable = CdoVTable(L"/Script/FortniteGame.FortAthenaMutator_TDM");
+    int32_t Matches = 0;
+    for (int32_t Index = 0; BaseVTable && RumbleVTable && Index < 0x200; ++Index)
+    {
+        // Core has already swapped a slot of Team Rumble's (OnAllAdditionalPlaylistLevelsVisible: 14.20 slot 0xD8, before this one, 0x124).
+        if (IsCoreFunction(reinterpret_cast<uintptr_t>(BaseVTable[Index])) || IsCoreFunction(reinterpret_cast<uintptr_t>(RumbleVTable[Index])))
+        {
+            continue;
+        }
+        const uintptr_t Base = VTableEntry(BaseVTable, Index);
+        const uintptr_t Rumble = VTableEntry(RumbleVTable, Index);
+        if (!IsInText(Base) || !IsInText(Rumble))
+        {
+            break;
+        }
+        if (Base == Rumble || !Finder::IsStubFunction(Base))
+        {
+            continue;
+        }
+        TArray<int32_t> Flags;
+        for (uintptr_t At = Rumble; At < Rumble + 0x40; ++At)
+        {
+            if (Byte(At) == 0x80 && Byte(At + 1) == 0xB9 && Byte(At + 6) == 0)
+            {
+                Flags.Add(*reinterpret_cast<const int32_t*>(At + 2));
+            }
+        }
+        if (Flags.Num() == 2 && Flags[1] == Flags[0] + 1)
+        {
+            OutSites.WinConditionTimeExpiredIndex = Index;
+            ++Matches;
+        }
+    }
+    if (Matches != 1)
+    {
+        OutSites.WinConditionTimeExpiredIndex = -1;
+    }
+
+    const auto Rva = [](void* Function) { return Function ? reinterpret_cast<uintptr_t>(Function) - Finder::ImageBase() : 0; };
+    const bool bFound = OutSites.SecondsRemainingCountOffset > 0 && OutSites.StartPlaylistInducedLastSafeZone && OutSites.CheckWinConditionScoringBased
+        && OutSites.GrantVictoryToAllRemainingTeams && OutSites.WinConditionTimeExpiredIndex > 0;
+    const std::wstring Line = std::format(L"Finder: AFortGameStateAthena::OnServerPlaylistTimerLooped is stripped (lea 0x{:X}); PlaylistSecondsRemainingCount +0x{:X}, StartPlaylistInducedLastSafeZone 0x{:X} "
+        L"(flags +0x{:X} +0x{:X} +0x{:X}), CheckWinConditionScoringBased 0x{:X}, GrantVictoryToAllRemainingTeams 0x{:X}, OnMutatorControlledWinConditionTimeExpired slot 0x{:X} ({} found)",
+        Rva(OutSites.TimerLea), OutSites.SecondsRemainingCountOffset, Rva(OutSites.StartPlaylistInducedLastSafeZone), OutSites.LastSafeZoneStartedOffset, OutSites.PlaylistTimerShownOffset,
+        OutSites.FinalCountdownShownOffset, Rva(OutSites.CheckWinConditionScoringBased), Rva(OutSites.GrantVictoryToAllRemainingTeams), OutSites.WinConditionTimeExpiredIndex, Matches);
+    if (bFound)
+    {
+        Log::Info(L"{}", Line);
+    }
+    else
+    {
+        Log::Error(L"{}", Line);
+    }
+    return bFound;
+}
+
 bool Finder::ResolveManagedCharacterMovementLive(void** GameStateVTable, FManagedCharacterMovementSites& OutSites)
 {
     // AFortGameStateAthena's AddManagedCharacterMovementComponent and RemoveManagedCharacterMovementComponent (6.20 slots
@@ -29399,6 +35356,38 @@ bool Finder::ResolveModularFeaturesLive()
             continue;
         }
         ++Functions;
+        // 13.00 on (21.40 FFortGameModeVoiceChatHelper::SendVoiceChatToken, 0x149E3F910) the join's slot 2 also takes the
+        // client's address, GetNetConnection()->LowLevelGetRemoteAddress(false), before the channel: six arguments, the
+        // delegate's address the sixth, stored at [rsp+28h] right before "call [reg+10h]" (13.00 0x22FB647:
+        // mov [rsp+28h], rax; ...; mov [rsp+20h], edi; call [rbx+10h]). 12.10 to 12.61 pass five (12.61 0x1E9D41A:
+        // mov [rsp+20h], rax; call [rbx+10h]); the registry's own [reg+10h] call stores nothing on the stack.
+        if (Natives::bVivoxVoiceChatTokenFeature && !Natives::bVoiceChatTokenJoinTakesClientIP)
+        {
+            std::vector<std::pair<uintptr_t, uintptr_t>> Pieces = Finder::FunctionChunks(Function);
+            if (Pieces.empty())
+            {
+                Pieces.emplace_back(Function, Finder::FunctionEnd(Function));
+            }
+            for (const auto& [Begin, End] : Pieces)
+            {
+                for (uintptr_t Call = Begin + 24; Begin && End && Call + 3 <= End; ++Call)
+                {
+                    if (Byte(Call) != 0xFF || (Byte(Call + 1) & 0xF8) != 0x50 || (Byte(Call + 1) & 0x07) == 0x04 || Byte(Call + 2) != 0x10)
+                    {
+                        continue;
+                    }
+                    for (uintptr_t Store = Call - 24; Store + 5 <= Call; ++Store)
+                    {
+                        // mov [rsp+28h], r64 (REX.W 89 /r, mod 01 rm 100, SIB 24, disp8 28)
+                        if ((Byte(Store) & 0xFB) == 0x48 && Byte(Store + 1) == 0x89 && (Byte(Store + 2) & 0xC7) == 0x44 && Byte(Store + 3) == 0x24 && Byte(Store + 4) == 0x28)
+                        {
+                            Natives::bVoiceChatTokenJoinTakesClientIP = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         for (const auto& [Site, Target] : Finder::DecodedDirectCalls(Function))
         {
             const uintptr_t Next = Finder::TraceFind(Site + 5, 6, IsCall);
@@ -29444,6 +35433,10 @@ bool Finder::ResolveModularFeaturesLive()
     Natives::IModularFeatures_Get = reinterpret_cast<decltype(Natives::IModularFeatures_Get)>(Get);
     Log::Info(L"Finder: IModularFeatures::Get at 0x{:X} (from {} \"VoiceChatToken\" lookups), RegisterModularFeature 0x{:X}", Get - Finder::ImageBase(), Functions,
         reinterpret_cast<uintptr_t>(VTable[3]) - Finder::ImageBase());
+    if (Natives::bVoiceChatTokenJoinTakesClientIP)
+    {
+        Log::Info(L"Finder: the voice join passes the feature's slot 2 the client's address before the channel (13.00 on)");
+    }
     return true;
 }
 
@@ -29561,6 +35554,21 @@ bool Finder::ResolveThreadHeartBeat()
             Callees[NumCallees++].Function = Callee;
         }
         ++Callees[Index].Sites;
+    }
+
+    // 14.00 (CL-14211474): one place (0x1851AB0) calls FThreadHeartBeat::HeartBeat (0x32A9FD0) the same way. The scope's two
+    // functions are called from many.
+    if (NumCallees > 2)
+    {
+        int32_t NumScopeCallees = 0;
+        for (int32_t Index = 0; Index < NumCallees; ++Index)
+        {
+            if (Callees[Index].Sites > 1)
+            {
+                Callees[NumScopeCallees++] = Callees[Index];
+            }
+        }
+        NumCallees = NumScopeCallees;
     }
 
     HMODULE Kernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -29866,6 +35874,9 @@ bool Finder::ResolveCreativeMoveToolLive(const FCreativeMoveToolAnchors& Anchors
 
     // The level save's actor template (FActorTemplateRecord), taken from an actor and put onto one: their stat names.
     const std::vector<uintptr_t> CreateTemplate = Finder::StringRefs(L"STAT_Level_Save_CreateTemplate");
+    const std::vector<uintptr_t> AddActorToSave = Finder::StringRefs(L"ULevelSaveRecord::AddActorToSave - %s IS NOT A WHITELISTED CLASS");
+    Natives::ULevelSaveRecord_AddActorToSave = AddActorToSave.size() == 1
+        ? reinterpret_cast<decltype(Natives::ULevelSaveRecord_AddActorToSave)>(Finder::FunctionStart(AddActorToSave.front())) : nullptr;
     std::vector<uintptr_t> ApplyTemplate = Finder::StringRefs(L"STAT_Level_Save_ApplyTemplate");
     if (ApplyTemplate.empty())
     {
@@ -30071,6 +36082,15 @@ bool Finder::ResolveCreativeMoveToolLive(const FCreativeMoveToolAnchors& Anchors
                 {
                     return Target;
                 }
+                // 14.40 (CL-14550713) doesn't inline the body: Execute (0x234F740) is add rcx, 8; jmp 0x2348920.
+                if (IsInText(Target) && FindInstruction(Target, Target + 5, { 0x48, 0x83, 0xC1, 0x08, 0xE9 }) == Target)
+                {
+                    const uintptr_t Body = Finder::RelativeTarget(Target + 4, 1, 5);
+                    if (IsInText(Body) && Finder::FunctionStart(Body) == Body && Finder::ReadsMemberAt(Body, SupportOffset))
+                    {
+                        return Target;
+                    }
+                }
             }
         }
         return uintptr_t{ 0 };
@@ -30124,6 +36144,18 @@ bool Finder::ResolveCreativeMoveToolLive(const FCreativeMoveToolAnchors& Anchors
         if (!Natives::BuildingActorRelevancyChanged && IsData(Global) && ClearReferences(Global + 8) && ClearReferences(Global + 0x14))
         {
             Natives::BuildingActorRelevancyChanged = reinterpret_cast<void*>(Global);
+        }
+    }
+    // 14.10 (CL-14312695 0x2D45F60) calls the delegate's Broadcast (0x20C67E0) instead of inlining it: lea rcx, the
+    // delegate; mov rdx, the actor; call, which starts with "inc dword ptr [rcx+14h]" (the lock count).
+    for (const auto& [Instruction, Global] : Natives::BuildingActorRelevancyChanged ? FCalls{} : ClearRefs)
+    {
+        const uintptr_t Call = IsData(Global) && Byte(Instruction) == 0x48 && Byte(Instruction + 1) == 0x8D && Byte(Instruction + 2) == 0x0D ? FindRawCall(Instruction + 7, Instruction + 0x10) : 0;
+        const uintptr_t Broadcast = Call ? Finder::RelativeTarget(Call, 1, 5) : 0;
+        if (IsInText(Broadcast) && FindInstruction(Broadcast, Broadcast + 0x10, { 0xFF, 0x41, 0x14 }))
+        {
+            Natives::BuildingActorRelevancyChanged = reinterpret_cast<void*>(Global);
+            break;
         }
     }
 

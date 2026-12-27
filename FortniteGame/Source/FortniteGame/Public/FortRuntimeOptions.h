@@ -5,6 +5,25 @@
 #include "UObject/Class.h"
 #include "UObject/Object.h"
 
+// UFortRuntimeOptions::PlayerMarkerConfig: how many markers of a type one player may have at once (12.50 CL-13137020
+// +0x40 to +0x50, in the options at +0x94C; config). A type without a count here (Location) has one.
+struct FPlayerMarkerConfig
+{
+    DefineUnrealStruct(FPlayerMarkerConfig, FortniteGame)
+
+public:
+    DefineUProperty(int32_t, MaxItemMarkers)
+    DefineUProperty(int32_t, MaxEnemyMarkers)
+    DefineUProperty(int32_t, MaxEliminationMarkers)
+    DefineUProperty(int32_t, MaxSpecialLocalMarkers)
+    DefineUProperty(int32_t, MaxSpecialServerMarkers)
+    static bool IsAvailable()
+    {
+        return StaticStruct() && Member_MaxItemMarkers.IsAvailable() && Member_MaxEnemyMarkers.IsAvailable() && Member_MaxEliminationMarkers.IsAvailable()
+            && Member_MaxSpecialLocalMarkers.IsAvailable() && Member_MaxSpecialServerMarkers.IsAvailable();
+    }
+};
+
 // The game's runtime switches (DefaultRuntimeOptions.ini, which hotfixes override). The game reads its class defaults
 // (4.0 0x10C7C40 returns the class's ClassDefaultObject).
 class UFortRuntimeOptions : public UObject
@@ -62,6 +81,11 @@ public:
     // UFortGameUserSettings' UserPreferredFrontend equals it (0x15BF010), and ClientReportPhaseFound saves it there.
     DefineUProperty(FString, RockyRidgeFlags)
     static bool HasRockyRidgeFlags() { return Member_RockyRidgeFlags.IsAvailable(); }
+    // Config, off in the constructor (14.60 +0xDC6, 0x2EF4510): the client goes to sleep after a season's last event only with it. Its own
+    // ClientReportPhaseFound_Implementation (14.60 0x20D2D10) asks ShouldAllowNightNightMode first.
+    DefineUProperty(bool, bShouldAllowNightNightMode)
+    static bool HasNightNightMode() { return Member_bShouldAllowNightNightMode.IsAvailable(); }
+    bool ShouldAllowNightNightMode() const { return HasNightNightMode() && bShouldAllowNightNightMode; }
     // Save the World wearing the Battle Royale locker (12.21 +0x8B9 and +0x8BA; Update v12.10's locker in Save the World):
     // AFortPlayerState::ApplyCharacterCustomizationToPlayerOnAuthority (12.21 0x22B8F80) dresses the player from the
     // controller's cosmetic loadout's Character and Backpack instead of the hero's parts while these hold. Config; 12.10's
@@ -73,6 +97,10 @@ public:
         const UFortRuntimeOptions* Options = Member_bEnableAthenaOutfitsInSTW.IsAvailable() && Member_bEnableAthenaBackpackInSTW.IsAvailable() ? Get() : nullptr;
         return Options && (Options->bEnableAthenaOutfitsInSTW || Options->bEnableAthenaBackpackInSTW);
     }
+
+    // The marker counts UAthenaMarkerComponent::CreateMarkerInstance reads (12.50 0x1A46580).
+    DefineUStructProperty(FPlayerMarkerConfig, PlayerMarkerConfig)
+    static bool HasPlayerMarkerConfig() { return FPlayerMarkerConfig::IsAvailable() && Member_PlayerMarkerConfig.IsAvailable(); }
 
     static UFortRuntimeOptions* GetMutable()
     {

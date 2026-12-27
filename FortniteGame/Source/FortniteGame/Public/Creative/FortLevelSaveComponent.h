@@ -7,6 +7,7 @@
 #include "Internationalization/Text.h"
 #include "Reflection.h"
 #include "StructArray.h"
+#include "Templates/Function.h"
 #include "Misc/DateTime.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/ScriptDelegates.h"
@@ -67,6 +68,9 @@ public:
     DefineUProperty(int32_t, NumberOfTeams)
     DefineUProperty(int32_t, PlayersPerTeam)
     DefineUProperty(bool, bAllowJoinInProgress)
+    // 14.60 (CL-14786821, +0x18): the playlist the link is played with.
+    DefineUProperty(FString, Override_Playlist)
+    static bool HasOverridePlaylist() { return Member_Override_Playlist.IsAvailable(); }
     static bool IsAvailable()
     {
         return StaticStruct() && Member_MinimumNumberOfPlayers.IsAvailable() && Member_MaximumNumberOfPlayers.IsAvailable() && Member_MmsType.IsAvailable()
@@ -213,15 +217,55 @@ public:
     // its record is made from its props' (the UFortPlaysetPropItemDefinitions it lists in AssociatedPlaysetProps).
     DefineBitfieldUProperty(bUsePlaysetProps)
     DefineUProperty(TArray<TAssetPtr<UObject>>, AssociatedPlaysetProps)
+    DefineUProperty(UObject*, PlaysetPropLevelSaveRecordCollection)
+    // An island's level, which its volume streams in.
+    DefineUProperty(FSoftObjectPtr, PlaysetToSpawn)
+    // TMap<TSoftClassPtr<AActor>, int32>: how many actors of each class the playset's record has.
+    DefineUProperty(FScriptMap, ActorClassCount)
+    static bool HasActorClassCount() { return Member_ActorClassCount.IsAvailable(); }
     ULevelSaveRecord* GetLevelSaveRecord() const { return Member_LevelSaveRecord.IsAvailable() ? LevelSaveRecord : nullptr; }
 
     // Loads the props in AssociatedPlaysetProps (21.40 PDB name), so their records can be found by path.
     void LoadPlaysetProps() const;
-    // ILevelSaveRecordProvider::ProvideLevelSaveRecord with the props loaded first (see the .cpp).
+    // Core's: LevelSaveRecord made from the playset's source level, for a build whose cook left the playset without any
+    // record (see the .cpp). True once this call made one; it stays on the playset, so the next call does nothing. False
+    // where the playset already has a record, or no level fits (remembered too).
+    bool RebuildLevelSaveRecord();
+    // Whether RebuildLevelSaveRecord has one to make.
+    bool NeedsLevelSaveRecord() const;
+    // The same with its levels loaded in the background: true when the record isn't there yet, then OnReady is called once,
+    // when it is made or no level fitted. False when there is nothing to wait for (OnReady isn't called). A record no
+    // IsWanted asks for any more isn't made, and OnReady is called all the same; without an IsWanted it is always made.
+    bool RebuildLevelSaveRecordAsync(UObject* WorldContextObject, TFunction<void()> OnReady, TFunction<bool()> IsWanted = TFunction<bool()>());
+    // Core's: any asset loaded in the background, OnReady called once it is in memory or failed to load. False where that
+    // can't be asked for (OnReady isn't called).
+    static bool LoadAssetAsync(UObject* WorldContextObject, const FString& AssetPath, TFunction<void()> OnReady);
+    // The playset's ILevelSaveRecordProvider slot 3 (see the .cpp).
     static void HookVTables();
 
 private:
     static ULevelSaveRecord* ProvideLevelSaveRecordHK(void* LevelSaveRecordProvider, UObject* Outer);
+};
+
+// The item a prefab or gallery is given and thrown as (Athena_PlaysetGrenade_Instance_*).
+class UFortPlaysetGrenadeItemDefinition : public UObject
+{
+    DefineUnrealClass(UFortPlaysetGrenadeItemDefinition, FortniteGame)
+
+public:
+    DefineUProperty(TAssetPtr<UObject>, PlaysetToSpawn)
+    // 21.40 PDB name (13.00: read by ServerAddItemToMoveTool's stripped body); loads it.
+    UFortPlaysetItemDefinition* GetPlaysetToSpawn() const;
+};
+
+// A single prop of the Creative menu (PPID_*, 11.x on), saved out of the playsets it is part of.
+class UFortPlaysetPropItemDefinition : public UObject
+{
+    DefineUnrealClass(UFortPlaysetPropItemDefinition, FortniteGame)
+
+public:
+    DefineUProperty(TArray<TAssetPtr<UObject>>, AssociatedPlaysets)
+    static bool HasAssociatedPlaysets() { return Member_AssociatedPlaysets.IsAvailable(); }
 };
 
 // A volume's record of its actors (from 6.20): it keeps the record, saves it on a timer (TimeBetweenSaves) and applies
@@ -297,6 +341,10 @@ public:
     // Broadcast by OnPlotLoadComplete (11.00 CL-9562734 0x1752430, +0x180) with the load's result.
     DefineUProperty(FMulticastScriptDelegate, OnFinishedReadingCloudFiles)
     static bool HasOnFinishedReadingCloudFiles() { return Member_OnFinishedReadingCloudFiles.IsAvailable(); }
+    // Broadcast with the unload's result by the completion of the game's own unload (11.21 CL-10481509: UnloadPlot
+    // 0x1855020 ends in 0x184B240, +0x1D0). The island's rift frees itself on it (OnUnloadPlotComplete).
+    DefineUProperty(FMulticastScriptDelegate, OnPlotUnloaded)
+    static bool HasOnPlotUnloaded() { return Member_OnPlotUnloaded.IsAvailable(); }
     DefineUStructProperty(FUniqueNetIdRepl, AccountIdOfOwner)
     DefineUProperty(UFortCreativeRealEstatePlotItem*, LoadedPlot)
     DefineUProperty(FString, LoadedPlotInstanceId)
@@ -350,13 +398,17 @@ public:
     // file from the DSS (LoadFromDssAsync). Its end, CloudLoadFinished, finds the queue empty and finishes the load
     // (bIsLoaded, the volume Ready, the rift told). 10.40+ (AppliesSaveAsQueueStep) queue the record's apply after the
     // file, as BeginRestrictedPlotLoad does, and start the queue with OnPlotLoadComplete as its completion. Steps a reset
-    // queued before (a player leaving) run first.
-    void LoadPlotForUser(const FUniqueNetIdRepl& UserId, UFortCreativeRealEstatePlotItem* PlotItem);
+    // queued before (a player leaving) run first. The island in the volume is saved first; not with bAsLastSaved
+    // (ReloadPlot's), which gives up what was built since its last save.
+    void LoadPlotForUser(const FUniqueNetIdRepl& UserId, UFortCreativeRealEstatePlotItem* PlotItem, bool bAsLastSaved = false);
     // Core's: the island's last save and checkin, then the volume back to its template for the next player (the
-    // component's own EndPlay does the first half, 0xF41600, but only as the volume goes).
+    // component's own EndPlay does the first half, 0xF41600, but only as the volume goes). It ends as the game's own
+    // unload does, with OnPlotUnloaded, also when no island was loaded.
     void UnloadPlotForUser();
     // ServerReloadCreativePlot's: the island as it was last saved.
     void ReloadPlot();
+    // Core's: from the restore's request to its answer, when no island may be saved over the checkpoint in FileName.
+    static void SetRestoringFile(const FString& FileName, bool bRestoring);
 
     // The plot's playset loaded (the game's own step, Natives::UFortLevelSaveComponent_LoadPlaysetAsync): returns
     // OnFinishedPlaysetLoad, which OnAsyncLoadingOfPlaysetComplete broadcasts once the playset is the volume's.
@@ -364,6 +416,11 @@ public:
     // 7.10+'s (TSoftObjectPtr<UFortPlaysetItemDefinition> by value): the playset to load, the plot's, which the queue's
     // delegate carries as its payload the way the game's own BeginRestrictedPlotLoad binds the step (7.20 0x1068AF0).
     FMulticastScriptDelegate* LoadPlaysetAsync(FSoftObjectPtr PlaysetToLoad);
+    // Core's: the steps that put an island's level in (QueuePlayset): the level of another playset out, the playset loaded,
+    // its level in. They do nothing where the volume holds the playset already.
+    FMulticastScriptDelegate* UnloadOtherPlaysetAsync(FString PlaysetPath);
+    FMulticastScriptDelegate* LoadIslandPlaysetAsync(FString PlaysetPath, FSoftObjectPtr PlaysetToLoad);
+    FMulticastScriptDelegate* StreamIslandPlaysetAsync();
     // Restored step (21.40's name): the island's file checked out of the DSS with its bytes; its answer goes to
     // FinalizeDownload, or LoadFromDefault when the island has no file yet. Returns OnFinishedLoadingCloudFiles, which
     // CloudLoadFinished broadcasts.
@@ -377,8 +434,22 @@ public:
     // queue's ApplySaveToWorldAsync step applies it.
     void LoadFromDefault(uint32_t Status);
     void HandleRecordSpawned();
+    // Core's step for the end of an island's reset: the settings machine back where the reset left the island none.
+    FMulticastScriptDelegate* RestoreSettingsMachineAsync();
     // The game's own end of a load (Natives::UFortLevelSaveComponent_OnPlotLoadComplete), the queue's completion.
     void OnPlotLoadComplete(const FAsyncTaskResult& Result);
+    // Core's: one LoadPlotForUser or LoadPlotFromMnemonic, the plot (none for a published island) and the load's number.
+    // Its file step, apply step and completion do nothing once another load took the volume or the plot left it
+    // (EndIfUnloaded), so the steps of what came after run on.
+    struct FPlotLoad
+    {
+        FWeakObjectPtr Plot;
+        int32_t Number = 0;
+        bool bPublished = false;
+    };
+    FMulticastScriptDelegate* LoadPlotFileAsync(FPlotLoad Load);
+    FMulticastScriptDelegate* ApplyPlotSaveAsync(FPlotLoad Load);
+    void OnUserPlotLoadComplete(const FAsyncTaskResult& Result, FPlotLoad Load);
     // The game's own (Natives::UFortLevelSaveComponent_ResetLevelRecord): the record back to the volume's playset's.
     void ResetLevelRecord();
 
@@ -397,7 +468,7 @@ public:
     //   published. Such a space loads a featured code again (CuratedLinkCodes[index % count]) or, with none at all, its
     //   plot's own record (LoadFeaturedIslandFallback).
     static void BindRestrictedPlotDefaults(UObject* WorldContextObject);
-    // The bound handler: on the restricted load's enumerate_title_file_not_found, the default on the next tick.
+    // The bound handler: when the restricted load ends at its title file step (enumerate_title_file_*), the default on the next tick.
     void HandleRestrictedPlotLoaded(bool bSucceeded, const FString& ErrorCode);
     // The island's file, as the game names it (0xF476E0): islands/personal/<owner's account id>/<plot item id>.island.
     FString GetCloudSaveFileName() const;
@@ -414,8 +485,9 @@ public:
     static void HookLoadPlotFromMnemonic();
     // Its steps: 11.01's QueryLinkByMnemonicAsync (0x1758AE0, answered by 0x1753C00), LoadFromDssAsync's half for a link
     // (0x174ED00: the link's _filePath downloaded, not checked out), the record's clear, and bNeverAllowSaving (0x175D4A0).
-    FMulticastScriptDelegate* QueryLinkByMnemonicAsync(FString Mnemonic);
-    FMulticastScriptDelegate* LoadFromMnemonicLinkAsync(FString FilePath);
+    FMulticastScriptDelegate* QueryLinkByMnemonicAsync(FString Mnemonic, FPlotLoad Load);
+    FMulticastScriptDelegate* LoadFromMnemonicLinkAsync(FString FilePath, FPlotLoad Load);
+    FMulticastScriptDelegate* StopVolumeSavingAsync(FPlotLoad Load);
     FMulticastScriptDelegate* ClearLevelRecordAsync();
     FMulticastScriptDelegate* SetAllowVolumeSavingAsync(bool bAllowSaving);
     // The game's own cloud save (Natives::UFortLevelSaveComponent_CloudSave) in the build's shape: Operation is an
@@ -450,7 +522,7 @@ public:
 
 private:
     static void OnModifyCreativePlotPermissionsCompleteHK(UFortLevelSaveComponent* This, const FMcpQueryResult* Result, void* NewPermissions);
-    void QueryLinkByMnemonicComplete(const FString& Mnemonic, uint32_t Status, const FString& LinkJson);
+    void QueryLinkByMnemonicComplete(const FString& Mnemonic, const FPlotLoad& Load, uint32_t Status, const FString& LinkJson);
     static void LoadPlotFromMnemonicHK(UFortLevelSaveComponent* This, const FUniqueNetIdRepl& UserId, const FString& Mnemonic);
     // 12.10: the stripped load inlined into BeginPlay, at its OnStartPlotLoadForUser broadcast of "not_authorized".
     static void InlinedLoadPlotFromMnemonicHK(FMulticastScriptDelegate* OnStartPlotLoad, void* Result);

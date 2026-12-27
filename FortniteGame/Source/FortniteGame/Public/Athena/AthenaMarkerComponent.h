@@ -4,10 +4,13 @@
 #include "Engine/NetSerialization.h"
 #include "StructArray.h"
 #include "Math/Vector.h"
+#include "Misc/Optional.h"
+#include "UObject/Stack.h"
 #include "UObject/AssetPtr.h"
 
 class AFortAthenaAIBotController;
 class AFortPlayerControllerAthena;
+class AFortPickup;
 class AFortPlayerState;
 class UFortItemDefinition;
 class UFortWorldMarker;
@@ -50,7 +53,9 @@ public:
 
 // A marker as every client of the squad shows it (8.20 to 9.10: 0x100 bytes, 9.20+: 0x108; 12.40: 0x100, an item of
 // the component's FFortWorldMarkerContainer). Only the members the server fills are declared; the rest stay as
-// InitializeStruct leaves them. The FFastArraySerializerItem members are only there from 12.40.
+// InitializeStruct leaves them, or as the marked actor's IFortMarkableActorInterface::SetupMarkerFor fills them (12.40+:
+// CustomDisplayInfo and bHasCustomDisplayInfo, 12.50 +0x90 and +0x89). The FFastArraySerializerItem members are only
+// there from 12.40.
 struct FFortWorldMarkerData : public FFastArraySerializerItem
 {
     DefineUnrealStruct(FFortWorldMarkerData, FortniteGame)
@@ -59,6 +64,7 @@ public:
     DefineUProperty(FMarkerID, MarkerID)
     DefineUProperty(AFortPlayerState*, Owner)
     DefineUProperty(uint8_t, MarkerType)
+    static int32_t GetMarkerTypeOffset() { return Member_MarkerType.IsAvailable() ? Member_MarkerType.GetOffsetChecked() : -1; }
     // WorldPosition / WorldPositionOffset up to 12.30.
     DefineRenamedUProperty(FVector, BasePosition, WorldPosition)
     DefineRenamedUProperty(FVector, BasePositionOffset, WorldPositionOffset)
@@ -78,6 +84,8 @@ public:
 
     // The marked actor, by whichever member the build has.
     void SetMarkedActor(AActor* Actor);
+    // 12.40+ (up to 12.30 the member is a path, which isn't looked up here).
+    bool IsMarkedActor(const AActor* Actor);
 };
 
 // 12.40+: the component's markers, replicated to its owning client as a fast array (MarkerStream). The client's
@@ -124,6 +132,14 @@ class UAthenaMarkerComponent : public UActorComponent
 public:
     void ServerAddMapMarker_Implementation(const FFortClientMarkerRequest& MarkerRequest);
     void ServerRemoveMapMarker_Implementation(FMarkerID MarkerID, uint32_t CancelReason);
+    // Core's name: the server marks an actor for the component's player, and for the squad with bIncludeSquad (12.40+).
+    void AddServerMarker(AActor* MarkedActor, bool bIncludeSquad, bool bUseHoveredMarkerDetail);
+
+    // The server's half of a marked actor going away: the marker goes from this component's player (see the .cpp).
+    void PickedUp(AFortPickup* Pickup, AActor* InteractingPawn);
+    void ActorDestroyed(AActor* DestroyedActor);
+    DECLARE_FUNCTION(execPickedUp);
+    DECLARE_FUNCTION(execActorDestroyed);
 
     // Where the build strips them (8.20+): their _Implementation slots hold the shared empty function.
     static void HookVTables();
@@ -141,4 +157,9 @@ public:
     // The RPCs to a squadmate's client (up to 12.30).
     void ClientAddMarker(const FFortClientMarkerRequest& MarkerRequest, AFortPlayerState* MarkerOwner);
     void ClientCancelMarker(FMarkerID MarkerID);
+
+    // Epic's GetCurrentLocationMarker (21.40 0x1492319F0: the Location marker of MarkerStream whose Owner is the
+    // component's player) and FFortWorldMarkerData::GetCurrentPosition in one: the server's entries have no
+    // UFortWorldMarker to return.
+    TOptional<FVector> GetCurrentLocationMarkerPosition();
 };

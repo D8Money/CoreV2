@@ -26,17 +26,26 @@ namespace
         // Set for a GET, which answers through one of them; a POST's answer is only logged, unless one is set too (bPost).
         BackendRequest::FOnAnswer OnAnswer;
         BackendRequest::FOnContent OnContent;
+        BackendRequest::FOnReport OnReport;
         bool bPost = false;
+        // A POST's verb and headers where they aren't the usual ones (SendReport).
+        const wchar_t* Verb = L"POST";
+        FString Headers;
         bool bNotFoundIsAnswer = false;
 
         bool IsAnswered() const
         {
-            return static_cast<bool>(OnAnswer) || static_cast<bool>(OnContent);
+            return static_cast<bool>(OnAnswer) || static_cast<bool>(OnContent) || static_cast<bool>(OnReport);
         }
 
-        void Answer(uint32_t Status, const TArray<uint8_t>& Content) const
+        void Answer(uint32_t Status, const TArray<uint8_t>& Content, bool bSent) const
         {
-            if (OnContent)
+            if (OnReport)
+            {
+                const FUTF8ToTCHAR Text(reinterpret_cast<const char*>(Content.GetData()), Content.Num());
+                OnReport(Status, bSent, FString(Text.Get()));
+            }
+            else if (OnContent)
             {
                 OnContent(Status, Content);
             }
@@ -51,6 +60,8 @@ namespace
     struct FResponse
     {
         uint32_t Status = 0;
+        // No connection was made, so the backend has none of the request.
+        bool bNotConnected = false;
         TArray<uint8_t> Content;
 
         FString GetContentAsString() const
@@ -128,22 +139,42 @@ static FResponse Exchange(const wchar_t* Verb, const FString& Path, const FStrin
         WinHttpQueryHeaders(Request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &Status, &Size, WINHTTP_NO_HEADER_INDEX);
         Response.Status = Status;
         DWORD Available = 0;
-        while (WinHttpQueryDataAvailable(Request, &Available) && Available > 0)
+        bool bReadToEnd = false;
+        while ((bReadToEnd = WinHttpQueryDataAvailable(Request, &Available) != FALSE) && Available > 0)
         {
             const int32_t Offset = Response.Content.AddUninitialized(static_cast<int32_t>(Available));
             DWORD Read = 0;
             if (!WinHttpReadData(Request, Response.Content.GetData() + Offset, Available, &Read) || Read == 0)
             {
                 Response.Content.RemoveAt(Offset, static_cast<int32_t>(Available));
+                bReadToEnd = false;
                 break;
             }
             // Read is at most Available: what wasn't filled goes.
             Response.Content.RemoveAt(Offset + static_cast<int32_t>(Read), static_cast<int32_t>(Available - Read));
         }
+        // The loop's end, false: the connection broke or timed out, or a chunked body stopped short. One with a
+        // Content-Length that the backend closes too early ends as a whole one does (WinHTTP only answers 0 bytes
+        // available), so its length is compared as well. No answer either way: an island's checkout that lost all of its
+        // file read as "no file yet", which loads the default island and saves it over the player's.
+        const DWORD ReadError = bReadToEnd ? ERROR_SUCCESS : GetLastError();
+        DWORD ContentLength = 0;
+        Size = sizeof(ContentLength);
+        const bool bHasLength = WinHttpQueryHeaders(Request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &ContentLength, &Size, WINHTTP_NO_HEADER_INDEX);
+        // A refusal stays one, whatever is left of its text, and a 204 has no body whatever its headers say. The length is the
+        // body's as it is sent: Core asks for no compression, so WinHTTP and the backend leave it as it is.
+        const bool bHasBody = Status >= 200 && Status < 300 && Status != HTTP_STATUS_NO_CONTENT;
+        if (bHasBody && (!bReadToEnd || (bHasLength && static_cast<DWORD>(Response.Content.Num()) < ContentLength)))
+        {
+            Log::Warning(L"Backend: the answer from {} was cut off after {} bytes (HTTP {}, WinHTTP error {}), taken as none", *Url, Response.Content.Num(), Status, ReadError);
+            Response.Status = 0;
+            Response.Content.Empty();
+        }
     }
     else
     {
         const DWORD Error = GetLastError();
+        Response.bNotConnected = !Request || Error == ERROR_WINHTTP_CANNOT_CONNECT || Error == ERROR_WINHTTP_NAME_NOT_RESOLVED;
         Log::Warning(L"Backend: no answer from {} (WinHTTP error {}{})", *Url, Error,
             Error == ERROR_WINHTTP_SECURE_FAILURE ? L": its certificate isn't valid for this host, or isn't trusted" : L"");
     }
@@ -199,8 +230,9 @@ static void Send(const FRequest& Request)
         }
         const bool bAnswered = Request.IsAnswered();
         const bool bGet = bAnswered && !Request.bPost;
-        const FString Headers = FString(bGet ? L"Accept: application/json" : L"Content-Type: application/json") + L"\r\nAuthorization: bearer " + Token;
-        const FResponse Response = Exchange(bGet ? L"GET" : L"POST", Request.Path, Headers, Request.Body);
+        const FString Headers = FString(bGet ? L"Accept: application/json" : L"Content-Type: application/json") + L"\r\nAuthorization: bearer " + Token
+            + (Request.Headers.IsEmpty() ? FString() : FString(L"\r\n") + Request.Headers);
+        const FResponse Response = Exchange(bGet ? L"GET" : Request.Verb, Request.Path, Headers, Request.Body);
         if (Response.Status == 401)
         {
             // The backend restarted with its tokens gone, or revoked this one: once more with a new one.
@@ -214,7 +246,7 @@ static void Send(const FRequest& Request)
             {
                 Log::Warning(L"Backend: {} failed (HTTP {}): {}", *Request.What, Response.Status, *Excerpt(Response));
             }
-            Request.Answer(Response.Status, Response.Content);
+            Request.Answer(Response.Status, Response.Content, !Response.bNotConnected);
             return;
         }
         if (Response.Status >= 200 && Response.Status < 300)
@@ -228,7 +260,8 @@ static void Send(const FRequest& Request)
         return;
     }
     Log::Warning(L"Backend: {} not sent", *Request.What);
-    Request.Answer(0, TArray<uint8_t>());
+    // No token, or two refused ones: the backend took nothing of it.
+    Request.Answer(0, TArray<uint8_t>(), false);
 }
 
 static DWORD WINAPI Work(LPVOID)
@@ -261,7 +294,7 @@ static void Enqueue(FRequest Request)
     ReleaseSemaphore(QueueReady, 1, nullptr);
 }
 
-void BackendRequest::PostJson(FString What, FString Path, FString Body, FString ClientId, FString Secret)
+static FRequest MakeRequest(FString What, FString Path, FString Body, FString ClientId, FString Secret)
 {
     FRequest Request;
     Request.What = MoveTemp(What);
@@ -269,29 +302,41 @@ void BackendRequest::PostJson(FString What, FString Path, FString Body, FString 
     Request.Body = MoveTemp(Body);
     Request.ClientId = MoveTemp(ClientId);
     Request.Secret = MoveTemp(Secret);
+    return Request;
+}
+
+void BackendRequest::PostJson(FString What, FString Path, FString Body, FString ClientId, FString Secret)
+{
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), MoveTemp(Body), MoveTemp(ClientId), MoveTemp(Secret));
     Enqueue(MoveTemp(Request));
 }
 
 void BackendRequest::PostJson(FString What, FString Path, FString Body, FString ClientId, FString Secret, FOnAnswer OnAnswer)
 {
-    FRequest Request;
-    Request.What = MoveTemp(What);
-    Request.Path = MoveTemp(Path);
-    Request.Body = MoveTemp(Body);
-    Request.ClientId = MoveTemp(ClientId);
-    Request.Secret = MoveTemp(Secret);
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), MoveTemp(Body), MoveTemp(ClientId), MoveTemp(Secret));
     Request.OnAnswer = MoveTemp(OnAnswer);
+    Request.bPost = true;
+    Enqueue(MoveTemp(Request));
+}
+
+void BackendRequest::PostReport(FString What, FString Path, FString Body, FString ClientId, FString Secret, FOnReport OnReport)
+{
+    SendReport(L"POST", MoveTemp(What), MoveTemp(Path), MoveTemp(Body), FString(), MoveTemp(ClientId), MoveTemp(Secret), MoveTemp(OnReport));
+}
+
+void BackendRequest::SendReport(const wchar_t* Verb, FString What, FString Path, FString Body, FString Headers, FString ClientId, FString Secret, FOnReport OnReport)
+{
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), MoveTemp(Body), MoveTemp(ClientId), MoveTemp(Secret));
+    Request.OnReport = MoveTemp(OnReport);
+    Request.Verb = Verb;
+    Request.Headers = MoveTemp(Headers);
     Request.bPost = true;
     Enqueue(MoveTemp(Request));
 }
 
 void BackendRequest::GetJson(FString What, FString Path, FString ClientId, FString Secret, FOnAnswer OnAnswer, bool bNotFoundIsAnswer)
 {
-    FRequest Request;
-    Request.What = MoveTemp(What);
-    Request.Path = MoveTemp(Path);
-    Request.ClientId = MoveTemp(ClientId);
-    Request.Secret = MoveTemp(Secret);
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), FString(), MoveTemp(ClientId), MoveTemp(Secret));
     Request.OnAnswer = MoveTemp(OnAnswer);
     Request.bNotFoundIsAnswer = bNotFoundIsAnswer;
     Enqueue(MoveTemp(Request));
@@ -299,11 +344,7 @@ void BackendRequest::GetJson(FString What, FString Path, FString ClientId, FStri
 
 void BackendRequest::GetContent(FString What, FString Path, FString ClientId, FString Secret, FOnContent OnContent, bool bNotFoundIsAnswer)
 {
-    FRequest Request;
-    Request.What = MoveTemp(What);
-    Request.Path = MoveTemp(Path);
-    Request.ClientId = MoveTemp(ClientId);
-    Request.Secret = MoveTemp(Secret);
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), FString(), MoveTemp(ClientId), MoveTemp(Secret));
     Request.OnContent = MoveTemp(OnContent);
     Request.bNotFoundIsAnswer = bNotFoundIsAnswer;
     Enqueue(MoveTemp(Request));
@@ -311,12 +352,7 @@ void BackendRequest::GetContent(FString What, FString Path, FString ClientId, FS
 
 void BackendRequest::PostContent(FString What, FString Path, FString Body, FString ClientId, FString Secret, FOnContent OnContent)
 {
-    FRequest Request;
-    Request.What = MoveTemp(What);
-    Request.Path = MoveTemp(Path);
-    Request.Body = MoveTemp(Body);
-    Request.ClientId = MoveTemp(ClientId);
-    Request.Secret = MoveTemp(Secret);
+    FRequest Request = MakeRequest(MoveTemp(What), MoveTemp(Path), MoveTemp(Body), MoveTemp(ClientId), MoveTemp(Secret));
     Request.OnContent = MoveTemp(OnContent);
     Request.bPost = true;
     Enqueue(MoveTemp(Request));
@@ -403,6 +439,18 @@ FString BackendRequest::JsonText(const FString& Json, const wchar_t* Name)
         }
     }
     return Text;
+}
+
+bool BackendRequest::IsAccountId(const FString& Id)
+{
+    for (int32_t Index = 0; Index < Id.Len(); ++Index)
+    {
+        if (!FChar::IsHexDigit(Id[Index]))
+        {
+            return false;
+        }
+    }
+    return !Id.IsEmpty() && Id.Len() <= 64;
 }
 
 FString BackendRequest::LinksMnemonicPath(const FString& Mnemonic)

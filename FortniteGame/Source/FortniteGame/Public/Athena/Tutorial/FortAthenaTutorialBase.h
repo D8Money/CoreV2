@@ -70,6 +70,7 @@ public:
 
     // Stripped (the build binds them to the player's OnDamaged and the enemy's OnDied). Best guesses from what is left: nothing else
     // ends steps 1 and 3 or reads the two damages, and the build resumes the enemy at step 3 (0x14A8CC0) without ever pausing it.
+    // 21.40 has them as empty functions too (0x14946B960, 0x14946AC00).
     void HandleOnPlayerDamaged(AActor* DamagedActor, float Damage, AController* InstigatedBy);
     void HandleOnAIDummyDied(AActor* DamagedActor);
     DECLARE_FUNCTION(execHandleOnPlayerDamaged);
@@ -78,7 +79,8 @@ public:
     static void HookNatives();
 
 private:
-    void SetAIPaused(bool bPaused);
+    // 21.40's (0x14948BAA0). The build's own where it has one (11.21+), which pauses a bot enemy's tree; else the Blueprint's event (the turret's).
+    void SetAIPaused(bool bPaused, float Delay);
 
     // 21.40's private member of the class, unreflected (11.10 +0x33C, 100 in the constructor). A server plays one tutorial at a time.
     static inline float RealPlayerHealth = 100.0f;
@@ -99,6 +101,8 @@ public:
 // The building lesson. Its client start (11.20 0x15476E0, OnStartTutorial_Client_Implementation) binds the player's wood count and
 // waits for InitialQuantityOfWood = the wood the player has + 500: steps 5 and 6 end when wood is spent, step 7 once the player has
 // less than that. Nothing in the build gives the 500: the server start (OnStartTutorial, slot 0xC6) is the shared empty function.
+// 12.50 the same (client start 0x1B58600, OnStartTutorial slot 0xCB empty; 21.40 keeps it as its own 3-byte body, 0x14947BD50,
+// which StartTutorial 0x149490010 calls right before OnStartTutorial_Client).
 class AFortAthenaTutorial_Build : public AFortAthenaTutorialBase
 {
     DefineUnrealClass(AFortAthenaTutorial_Build, FortniteGame)

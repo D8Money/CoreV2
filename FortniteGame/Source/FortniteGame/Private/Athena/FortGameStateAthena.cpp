@@ -11,6 +11,7 @@
 #include "Athena/Mutators/FortAthenaMutator.h"
 #include "Athena/Mutators/FortAthenaMutator_AI.h"
 #include "Athena/Mutators/FortAthenaMutator_SpecialEvent.h"
+#include "Athena/Mutators/FortAthenaMutator_Titanium.h"
 #include "Athena/Mutators/FortMutatorListComponent.h"
 #include "Containers/Map.h"
 #include "Creative/FortLevelSaveComponent.h"
@@ -66,14 +67,15 @@ static void TakePlaylist(AFortGameStateAthena* GameState, AFortGameModeAthena* G
     {
         GameState->AirCraftBehavior = Playlist->AirCraftBehavior;
     }
-    // AFortGameModeAthena::SetAISettings (5.21 0xBD80F0), stripped with it from 5.30: Battle Royale's own playlists
-    // have none; 6.20's Fortnitemares (the Deimos playlists) bring the Cube Monsters' AI director with theirs.
+    // AFortGameModeAthena::OverrideAISettings (5.21 0xBD80F0; 21.40's SetCurrentPlaylistId, 0x149039300, calls it here too),
+    // stripped with it from 5.30: Battle Royale's own playlists have none; 6.20's Fortnitemares (the Deimos playlists) bring
+    // the Cube Monsters' AI director with theirs.
     UObject* PlaylistAISettings = UFortPlaylistAthena::HasAISettings() ? static_cast<UObject*>(Playlist->AISettings) : nullptr;
     if (PlaylistAISettings && GameMode && AFortGameModeAthena::HasAISettings())
     {
         UE_LOG(LogFortGameStateAthena, Log, TEXT("PLAYLIST: %s has AI settings (%s), the game mode takes them"), *Playlist->PlaylistNameText(),
             *PlaylistAISettings->GetName());
-        GameMode->SetAISettings(PlaylistAISettings);
+        GameMode->OverrideAISettings(*PlaylistAISettings);
     }
     // 0xBD2710 and LoadCurrentPlaylistData are what OnRep_CurrentPlaylistData does (5.21 0xBD7770, 5.30 0xBEC6C0),
     // whose "(Client Only)" log shows on the server. 6.01's is OnRep_CurrentPlaylistInfo (0xC1DFF0), the same steps.
@@ -119,6 +121,18 @@ bool AFortGameStateAthena::IsBattleLabModePlaylist() const
     const UFortPlaylistAthena* const Playlist = HasCurrentPlaylist() ? GetCurrentPlaylist() : nullptr;
     const FName BattleLabTag(L"Athena.BattleLab", FNAME_Find);
     return Playlist && !BattleLabTag.IsNone() && Playlist->GameplayTagContainer.HasTag(FGameplayTag{ BattleLabTag });
+}
+
+FGameplayTagContainer AFortGameStateAthena::GetPoiGridTagsForLocation(const FVector& Location) const
+{
+    UFunction* const Function = FindStaticFunction_GetPoiGridTagsForLocation();
+    if (!Function)
+    {
+        return FGameplayTagContainer();
+    }
+    Reflection::FParams Params(Function, true);
+    Params.Set(L"Location", Location);
+    return Params.Call(const_cast<AFortGameStateAthena*>(this)) ? FGameplayTagContainer(*Params.Get<FGameplayTagContainer>(L"ReturnValue")) : FGameplayTagContainer();
 }
 
 bool AFortGameStateAthena::SetCurrentPlaylist(UFortPlaylistAthena* Playlist)
@@ -335,6 +349,39 @@ bool AFortGameStateAthena::ApplyMutatorHealthAndShield(AController* Controller)
 #endif
 }
 
+void AFortGameStateAthena::ApplyMutatorGameDifficulty()
+{
+#if WITH_SERVER_CODE
+    // Epic tells each mutator FortGameStateAthena_OnMutatorAdded as it joins the game state's list. That call is stripped (8.51
+    // and 9.41 call the slot from no function that walks the mutators, 21.40's AddMutatorToList doesn't either), so this
+    // runs once the playlist's modifiers have added theirs. AFortGameStateZone::SetGameDifficulty (7.40 0x105CCD0) ignores
+    // the value it already has and tells OnGameDifficultyChanged's listeners, the encounters and the rifts.
+    UClass* const DifficultyClass = AFortAthenaMutator_GameDifficulty::StaticClass();
+    if (!DifficultyClass || !HasGameDifficulty())
+    {
+        return;
+    }
+    const AFortGameModeAthena* const GameMode = AthenaGameModeOf(this);
+    for (const TArray<UObject*>* const List : { GetGameplayMutatorList(), GameMode ? GameMode->GetGameplayMutatorList() : nullptr })
+    {
+        for (int32_t Index = 0; List && Index < List->Num(); ++Index)
+        {
+            UObject* const Object = (*List)[Index];
+            if (!Object || !Object->IsA(DifficultyClass))
+            {
+                continue;
+            }
+            AFortAthenaMutator_GameDifficulty* const Mutator = reinterpret_cast<AFortAthenaMutator_GameDifficulty*>(Object);
+            if (Mutator->FortGameStateAthena_OnMutatorAdded(*this) != 0)
+            {
+                UE_LOG(LogFortGameStateAthena, Log, TEXT("%s sets the match's game difficulty to %.2f"), *Object->GetName(), static_cast<float>(GameDifficulty));
+                return;
+            }
+        }
+    }
+#endif
+}
+
 bool AFortGameStateAthena::HasActiveHealthAndShieldMutator() const
 {
     static UClass* const HealthAndShieldClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaMutator_HealthAndShield");
@@ -351,8 +398,13 @@ bool AFortGameStateAthena::HasActiveHealthAndShieldMutator() const
     return false;
 }
 
-bool AFortGameStateAthena::GetMutatorGravityData(FGravityMovementData& OutData) const
+bool AFortGameStateAthena::GetMutatorGravityData(FGravityMovementData& OutData, const APawn* Pawn) const
 {
+    if (Pawn && Finder::ResolveGravityDataForPawnLive())
+    {
+        return Natives::AFortGameStateAthena_GetGravityDataForPawn(this, Pawn, &OutData.GravityZScale, &OutData.VehicleGravityZScale, &OutData.JumpZVelocityOverride,
+            &OutData.JumpHorizontalAccelerationOverride, &OutData.JumpHorizontalVelocityOverride);
+    }
     // As 0xD4D100: each active mutator of the list in turn, the first answer kept. Only the gravity mutator answers in
     // the builds checked (AFortAthenaMutator's own slot is the shared empty stub, 0x2B1CB0).
     const TArray<UObject*>* MutatorList = AFortAthenaMutator_GravityMultiplier::IsAvailable() ? GetGameplayMutatorList() : nullptr;
@@ -482,11 +534,11 @@ static UObject* BlackboardOf(AActor* Controller)
     return GetBlackboard && Controller && Params.Set(L"Target", Controller) && Params.Call(AIHelper) ? Params.Take<UObject*>(L"ReturnValue") : nullptr;
 }
 
-static bool SetBlackboardBool(UObject* Blackboard, const FName& KeyName, bool bValue)
+static bool GetBlackboardBool(UObject* Blackboard, const FName& KeyName)
 {
-    UFunction* const SetValueAsBool = Blackboard ? Blackboard->FindFunction(FName(L"SetValueAsBool")) : nullptr;
-    Reflection::FParams Params(SetValueAsBool, true);
-    return SetValueAsBool && Params.Set(L"KeyName", KeyName) && Params.Set(L"BoolValue", bValue) && Params.Call(Blackboard);
+    UFunction* const GetValueAsBool = Blackboard ? Blackboard->FindFunction(FName(L"GetValueAsBool")) : nullptr;
+    Reflection::FParams Params(GetValueAsBool, true);
+    return GetValueAsBool && Params.Set(L"KeyName", KeyName) && Params.Call(Blackboard) && Params.Take<bool>(L"ReturnValue");
 }
 
 static int32_t GetBlackboardEnum(UObject* Blackboard, const FName& KeyName)
@@ -498,27 +550,62 @@ static int32_t GetBlackboardEnum(UObject* Blackboard, const FName& KeyName)
 
 // Log only: where a bot's bus jump stands (BT_Phoebe's keys, its UFortAthenaAIBotEvaluator_JumpOffBus) and the
 // manager's drop caches.
+// The bot's JumpOffBus destination on its blackboard (AIEvaluator_JumpOffBus_Destination); zero without one.
+static FVector GetBotDropDestination(UObject* Blackboard)
+{
+    static const FName DestinationKey(L"AIEvaluator_JumpOffBus_Destination");
+    UFunction* const GetValueAsVector = Blackboard ? Blackboard->FindFunction(FName(L"GetValueAsVector")) : nullptr;
+    Reflection::FParams VectorParams(GetValueAsVector, true);
+    return GetValueAsVector && VectorParams.Set(L"KeyName", DestinationKey) && VectorParams.Call(Blackboard) ? VectorParams.Take<FVector>(L"ReturnValue") : FVector(0.0f, 0.0f, 0.0f);
+}
+
+static bool IsBotDropDestinationUnset(const FVector& Destination)
+{
+    return FMath::Abs(Destination.X) > 1.0e30f || (Destination.X == 0.0f && Destination.Y == 0.0f);
+}
+
+// How many different spots (within 10 m) the bots' JumpOffBus evaluators picked, of OutWithSpot bots that have one.
+static int32_t CountBotDropSpots(const TArray<TWeakObjectPtr<AActor>>& Bots, int32_t& OutWithSpot)
+{
+    TArray<FVector> Spots;
+    OutWithSpot = 0;
+    for (const TWeakObjectPtr<AActor>& Weak : Bots)
+    {
+        const FVector Destination = GetBotDropDestination(BlackboardOf(Weak.Get()));
+        if (IsBotDropDestinationUnset(Destination))
+        {
+            continue;
+        }
+        ++OutWithSpot;
+        bool bKnown = false;
+        for (const FVector& Spot : Spots)
+        {
+            bKnown = bKnown || (FMath::Abs(Spot.X - Destination.X) < 1000.0f && FMath::Abs(Spot.Y - Destination.Y) < 1000.0f);
+        }
+        if (!bKnown)
+        {
+            Spots.Add(Destination);
+        }
+    }
+    return Spots.Num();
+}
+
 static FString DescribeBotDrop(AActor* Controller)
 {
     static const FName StepKey(L"AIEvaluator_Global_GamePhaseStep");
     static const FName IsInBusKey(L"AIEvaluator_Global_IsInBus");
     static const FName JumpStatusKey(L"AIEvaluator_JumpOffBus_ExecutionStatus");
-    static const FName DestinationKey(L"AIEvaluator_JumpOffBus_Destination");
     UObject* const Blackboard = BlackboardOf(Controller);
-    UFunction* const GetValueAsVector = Blackboard ? Blackboard->FindFunction(FName(L"GetValueAsVector")) : nullptr;
     UFunction* const GetValueAsBool = Blackboard ? Blackboard->FindFunction(FName(L"GetValueAsBool")) : nullptr;
-    Reflection::FParams VectorParams(GetValueAsVector, true);
-    const FVector Destination = GetValueAsVector && VectorParams.Set(L"KeyName", DestinationKey) && VectorParams.Call(Blackboard) ? VectorParams.Take<FVector>(L"ReturnValue")
-                                                                                                                                   : FVector(0.0f, 0.0f, 0.0f);
+    const FVector Destination = GetBotDropDestination(Blackboard);
     Reflection::FParams BoolParams(GetValueAsBool, true);
     const bool bInBus = GetValueAsBool && BoolParams.Set(L"KeyName", IsInBusKey) && BoolParams.Call(Blackboard) && BoolParams.Take<bool>(L"ReturnValue");
-    // The evaluator the service made for the bot (AFortAthenaAIBotController::AIEvaluators) and its BusDroppingVolume.
+    // The evaluator the service made for the bot and its BusDroppingVolume.
     FString Evaluator = L"no JumpOffBus evaluator yet";
-    const UProperty* const EvaluatorsProperty = Controller ? Controller->GetClass()->FindPropertyByName(FName(L"AIEvaluators", FNAME_Find)) : nullptr;
-    const TArray<UObject*>* const Evaluators = EvaluatorsProperty ? reinterpret_cast<const TArray<UObject*>*>(reinterpret_cast<const uint8_t*>(Controller) + EvaluatorsProperty->GetOffset_ForInternal()) : nullptr;
-    for (int32_t Index = 0; Evaluators && Index < Evaluators->Num(); ++Index)
+    const AFortAthenaAIBotController* const BotController = Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(Controller));
+    const TArray<UObject*> Evaluators = BotController ? BotController->GetAIEvaluators() : TArray<UObject*>();
+    for (UObject* const Candidate : Evaluators)
     {
-        UObject* const Candidate = (*Evaluators)[Index];
         if (!Candidate || !Candidate->GetClass()->GetName().Contains(L"JumpOffBus", ESearchCase::CaseSensitive))
         {
             continue;
@@ -527,7 +614,7 @@ static FString DescribeBotDrop(AActor* Controller)
         UObject* const Volume = VolumeProperty ? *reinterpret_cast<UObject* const*>(reinterpret_cast<const uint8_t*>(Candidate) + VolumeProperty->GetOffset_ForInternal()) : nullptr;
         Evaluator = L"its JumpOffBus evaluator's volume " + (Volume ? Volume->GetName() : FString(L"none"));
     }
-    const bool bUnset = FMath::Abs(Destination.X) > 1.0e30f || (Destination.X == 0.0f && Destination.Y == 0.0f);
+    const bool bUnset = IsBotDropDestinationUnset(Destination);
     return FString::Printf(L"step %d, on the bus %s, jump status %d, spot %s, %s", GetBlackboardEnum(Blackboard, StepKey), bInBus ? L"yes" : L"no",
         GetBlackboardEnum(Blackboard, JumpStatusKey), *(bUnset ? FString(L"unset") : FString::Printf(L"(%.0f, %.0f, %.0f)", Destination.X, Destination.Y, Destination.Z)), *Evaluator);
 }
@@ -706,8 +793,10 @@ static void ForceBotsOffAircraft(const wchar_t* When)
         Left += ExitBotFromAircraft(Controller) ? 1 : 0;
     }
     BotsAboard.LeftOnTheirOwn = BotsAboard.Bots.Num() - Aboard - BotsAboard.LeftByFallback;
-    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %s: %d left the bus through their own jump service, %d through Core's fallback (%d refused); %d still aboard%s, %d of them forced out now"),
-        When, BotsAboard.LeftOnTheirOwn, BotsAboard.LeftByFallback, BotsAboard.FallbackFailed, Aboard, *FirstAboard, Left);
+    int32_t WithSpot = 0;
+    const int32_t Spots = CountBotDropSpots(BotsAboard.Bots, WithSpot);
+    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %s: %d left the bus through their own jump service, %d through Core's fallback (%d refused); %d still aboard%s, %d of them forced out now; %d different drop spots among %d bots with one"),
+        When, BotsAboard.LeftOnTheirOwn, BotsAboard.LeftByFallback, BotsAboard.FallbackFailed, Aboard, *FirstAboard, Left, Spots, WithSpot);
 }
 #endif
 
@@ -718,12 +807,20 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
     // Aircraft) walks the world's controllers but boards only AFortPlayerControllerAthena, and no other server code calls
     // UFortControllerComponent_Aircraft::EnterAircraft for an AFortAthenaAIBotController (12.41's the same). The bot's
     // exit (0x10945E0, which UFortAthenaBTService_JumpOffBus calls once UFortAthenaAIBotEvaluator_JumpOffBus, 0x1247F80,
-    // sees the bus past the bot's destination) needs the component's bInAircraft, so without this the bots stay on the
-    // warmup island. Epic's own boarding of bots wasn't found in these builds; later builds board every game member here
-    // (26.20 needs bots in GameMemberInfoArray to jump). Core does what PlacePlayersInAircraft does for a player, for
-    // each bot with a pawn: EnterAircraft with its team's aircraft. EnterAircraft (0x15B2010) itself clears the player
-    // state's bHasEverSkydivedFromBus and bHasEverSkydivedFromBusAndLanded, sets bInAircraft, and calls
-    // ClientEnterAircraft when the controller has authority. The warmup pawn stays: the exit teleports it to the bus.
+    // reports the jump: its Evaluate, 12.61 +0x185B520 / 21.40 0x1535A5CB0, once the angle between the bus's flight
+    // direction and the bus-to-destination vector reaches the bot's JumpOffBusAngle, a random pick between its movement
+    // skill set's JumpOffMinAngle and JumpOffMaxAngle, pi/2 for deterministic bots; no distance) needs the component's
+    // bInAircraft, so without this the bots stay on the warmup island. These builds keep no boarding of bots; 21.40's is
+    // UAthenaAIServicePlayerBots::PlacePlayerBotsInAircraft (0x1536BAA40; only its .pdata entry refers to it, so its
+    // caller is compiled out there too): for each PlayerBots entry, AFortAthenaAIBotController::EnterAircraft
+    // (0x1533B4E10) with the aircraft of its player state's GetAircraftIndex, then RemainingSquadsToUseAllPOIs. The
+    // service's OnGamePhaseChanged (0x1536B5A30) only resumes its spawning flow. The players' half, PlacePlayersInAircraft
+    // (0x149031AB0), runs from HandleGamePhaseChanged (OnRep_GamePhase's body) as the phase becomes Aircraft, so Epic's
+    // bots most likely board at that phase change too; Core's GamePhaseChanged handler calls this the tick after. Core does the
+    // same for each bot with a pawn (Core's restored EnterAircraft).
+    // The component's EnterAircraft (0x15B2010) itself clears the player state's bHasEverSkydivedFromBus and
+    // bHasEverSkydivedFromBusAndLanded, sets bInAircraft, and calls ClientEnterAircraft when the controller has
+    // authority. The warmup pawn stays: the exit teleports it to the bus.
     static UClass* const BotControllerClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaAIBotController");
     UClass* const AircraftClass = UFortControllerComponent_Aircraft::StaticClass();
     if (Role != ROLE_Authority || !BotControllerClass || !AircraftClass || !Natives::UFortControllerComponent_Aircraft_EnterAircraft || !HasAircrafts()
@@ -747,8 +844,6 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
     }
     AFortAthenaAIBotController::LogWarmupSummary(GetWorld());
     static const FName IsInBusKey(L"AIEvaluator_Global_IsInBus");
-    static const FName HasEverJumpedKey(L"AIEvaluator_Global_HasEverJumpedFromBusKey");
-    static const FName HasEverJumpedAndLandedKey(L"AIEvaluator_Global_HasEverJumpedFromBusAndLandedKey");
     static const FName GamePhaseKey(L"AIEvaluator_Global_GamePhase");
     static const FName GamePhaseStepKey(L"AIEvaluator_Global_GamePhaseStep");
     static const FName JumpStatusKey(L"AIEvaluator_JumpOffBus_ExecutionStatus");
@@ -757,7 +852,6 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
     int32_t Bots = 0;
     int32_t InBus = 0;
     int32_t Restarted = 0;
-    int32_t Thankful = 0;
     FBotSquads Squads;
     for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(this, BotControllerClass))
     {
@@ -776,7 +870,7 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
         {
             continue;
         }
-        Component->EnterAircraft(Aircraft);
+        reinterpret_cast<AFortAthenaAIBotController*>(Actor)->EnterAircraft(Aircraft);
         if (!Component->IsInAircraft())
         {
             continue;
@@ -792,23 +886,19 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
         {
             WarmupPawn->bCanBeDamaged = false;
         }
-        Thankful += BotManager && BotManager->ScheduleThankBusDriver(Actor) ? 1 : 0;
         BotsAboard.Bots.Add(TWeakObjectPtr<AActor>(Actor));
         BotsAboard.SquadMembers += Squads.Add(this, State) ? 1 : 0;
-        // AIEvaluator_Global_IsInBus: the exit (CL-9562734 0x10945E0) and the forced exit (0x10A6400) clear it and
-        // GetSquadLeader (0x109AA90) reads it, but nothing in 11.00 sets it (the boarding of bots is gone with it). The two
-        // HasEverJumped keys start clear with it, as on MarvelcoCode's working server.
+        // AIEvaluator_Global_IsInBus, which the bot's EnterAircraft set: the exit (CL-9562734 0x10945E0) and the forced exit
+        // (0x10A6400) clear it and GetSquadLeader (0x109AA90) reads it, but nothing in 11.00 sets it.
         UObject* const Blackboard = BlackboardOf(Actor);
         if (Boarded == 1 && Blackboard)
         {
-            UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %s's blackboard as it boards: game phase %d, step %d, jump status %d; team %d, squad %d, unique id %s"),
+            UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %s's blackboard as it boards: game phase %d, step %d, jump status %d; team %d, squad %d, unique id %s; PlayersLeft %d, PlayerBotsLeft %d (the HUD counts both), TeamsLeft %d"),
                 *Actor->GetName(), GetBlackboardEnum(Blackboard, GamePhaseKey), GetBlackboardEnum(Blackboard, GamePhaseStepKey), GetBlackboardEnum(Blackboard, JumpStatusKey),
                 static_cast<int32_t>(static_cast<uint8_t>(State->TeamIndex)), AFortPlayerStateAthena::HasSquadId() ? static_cast<int32_t>(static_cast<uint8_t>(State->SquadId)) : -1,
-                State->UniqueId.IsValid() ? L"valid" : L"none");
+                State->UniqueId.IsValid() ? L"valid" : L"none", GetPlayersLeft().Humans, GetPlayersLeft().Bots, static_cast<int32_t>(TeamsLeft));
         }
-        const bool bInBus = SetBlackboardBool(Blackboard, IsInBusKey, true);
-        SetBlackboardBool(Blackboard, HasEverJumpedKey, false);
-        SetBlackboardBool(Blackboard, HasEverJumpedAndLandedKey, false);
+        const bool bInBus = GetBlackboardBool(Blackboard, IsInBusKey);
         InBus += bInBus ? 1 : 0;
         // BT_Phoebe's root selector tries Warmup, then the bus branch (Selector_7: the Wait tasks for Bus Locked and Bus
         // Flying, the latter with the JumpOffBus evaluator and service), then "In Gameplay?" (GamePhase >= Aircraft). The
@@ -817,8 +907,12 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
         // from its root so it picks the bus branch.
         Restarted += bInBus && RestartBrainOf(Actor) ? 1 : 0;
     }
-    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %d of %d player bots boarded the aircraft, %d with AIEvaluator_Global_IsInBus set, %d behavior trees restarted on the bus branch, %d in their squad's map, %d will thank the bus driver"),
-        Boarded, Bots, InBus, Restarted, BotsAboard.SquadMembers, Thankful);
+    if (BotManager)
+    {
+        BotManager->InitRemainingSquadsToUseAllPOIs();
+    }
+    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: %d of %d player bots boarded the aircraft, %d with AIEvaluator_Global_IsInBus set, %d behavior trees restarted on the bus branch, %d in their squad's map"),
+        Boarded, Bots, InBus, Restarted, BotsAboard.SquadMembers);
 
     // At the drop's end any bot still aboard is forced out, as OnAircraftExitedDropZone (CL-9562734 0x12EB080) does for the
     // players only. Fallback (owner-approved) when a bot isn't in its squad's map (no unique id, or no FGameMemberInfo add
@@ -863,8 +957,10 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
             const int32_t Aboard = CountBotsAboard();
             AActor* const FirstBot = BotsAboard.Bots.Num() > 0 ? BotsAboard.Bots[0].Get() : nullptr;
             UObject* const DropManager = WeakManager.Get();
-            UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: a third into the drop %d of %d bots are aboard; %s: %s; %s"), Aboard, BotsAboard.Bots.Num(), FirstBot ? *FirstBot->GetName() : L"no bot",
-                *(FirstBot ? DescribeBotDrop(FirstBot) : FString()), DropManager && UFortServerBotManagerAthena::StaticClass() && DropManager->IsA(UFortServerBotManagerAthena::StaticClass())
+            int32_t WithSpot = 0;
+            const int32_t Spots = CountBotDropSpots(BotsAboard.Bots, WithSpot);
+            UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: a third into the drop %d of %d bots are aboard, %d with a drop spot, at %d different spots; %s: %s; %s"), Aboard, BotsAboard.Bots.Num(),
+                WithSpot, Spots, FirstBot ? *FirstBot->GetName() : L"no bot", *(FirstBot ? DescribeBotDrop(FirstBot) : FString()), DropManager && UFortServerBotManagerAthena::StaticClass() && DropManager->IsA(UFortServerBotManagerAthena::StaticClass())
                     ? *reinterpret_cast<UFortServerBotManagerAthena*>(DropManager)->DescribeBusDropCaches() : L"no bot manager");
             if (Aboard < BotsAboard.Bots.Num() - BotsAboard.LeftByFallback || Aboard == 0)
             {
@@ -879,6 +975,128 @@ void AFortGameStateAthena::PlaceBotsInAircraft()
     UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale bots: the drop runs from %.0f s to %.0f s; %s"), DropStart, DropEnd,
         bFallback ? L"not every bot is in its squad's map, so Core's fallback takes each bot out at its own random time over the drop"
                   : L"each bot jumps at the spot its own JumpOffBus evaluator picks");
+#endif
+}
+
+// AFortGameStateAthena::StartPlaylistTimer: the function with its log line, taken only where it writes PlaylistEndTime
+// at the reflected offset (12.50 0x1984230: movss [rbx+11C0h], xmm0). Builds without the line or the member have none.
+static void (*ResolveStartPlaylistTimer(uint32_t PlaylistEndTimeOffset))(AFortGameStateAthena*, float, bool)
+{
+    static void (*const Function)(AFortGameStateAthena*, float, bool) = [PlaylistEndTimeOffset]() -> void (*)(AFortGameStateAthena*, float, bool)
+    {
+        const uint32_t Offset = PlaylistEndTimeOffset;
+        uintptr_t Found = 0;
+        for (const uintptr_t Ref : Finder::StringRefs(L"AFortGameStateAthena::StartPlaylistTimer(%f) Set PlaylistSecondsRemainingCount to: %d"))
+        {
+            for (const uintptr_t Owner : Finder::OwningFunctions(Ref))
+            {
+                const uintptr_t End = Finder::FunctionEnd(Owner);
+                for (uintptr_t At = Owner; End && At + sizeof(uint32_t) <= End && !Found; ++At)
+                {
+                    Found = *reinterpret_cast<const uint32_t*>(At) == Offset ? Owner : 0;
+                }
+            }
+        }
+        UE_LOG(LogFortGameStateAthena, Log, TEXT("Finder: AFortGameStateAthena::StartPlaylistTimer %s"),
+            Found ? *FString::Printf(TEXT("at +0x%llX (PlaylistEndTime +0x%X)"), static_cast<unsigned long long>(Found - Finder::ImageBase()), Offset) : TEXT("not found"));
+        return reinterpret_cast<void (*)(AFortGameStateAthena*, float, bool)>(Found);
+    }();
+    return Function;
+}
+
+bool AFortGameStateAthena::HasPlaylistTimer()
+{
+    return Member_PlaylistEndTime.IsAvailable() && ResolveStartPlaylistTimer(static_cast<uint32_t>(Member_PlaylistEndTime.GetOffsetChecked())) != nullptr;
+}
+
+void AFortGameStateAthena::StartPlaylistTimer(float AmountOfTime, bool bUseExistingTimer)
+{
+    if (void (*const Function)(AFortGameStateAthena*, float, bool) = HasPlaylistTimer() ? ResolveStartPlaylistTimer(static_cast<uint32_t>(Member_PlaylistEndTime.GetOffsetChecked())) : nullptr)
+    {
+        Function(this, AmountOfTime, bUseExistingTimer);
+        ForceNetUpdate();
+    }
+}
+
+void AFortGameStateAthena::StopPlaylistTimer()
+{
+    // Epic's body on the authority: PlaylistEndTime -1 (the clients' OnRep ends their countdowns) and its
+    // TimerHandle_PlaylistTimer cleared. The handle isn't reflected; OnServerPlaylistTimerLooped does nothing without a
+    // PlaylistEndTime, and the next StartPlaylistTimer sets the timer again.
+    if (Role != ROLE_Authority || !Member_PlaylistEndTime.IsAvailable())
+    {
+        return;
+    }
+    PlaylistEndTime = -1.0f;
+    ForceNetUpdate();
+}
+
+#if WITH_SERVER_CODE
+static Finder::FPlaylistTimerSites PlaylistTimerSites;
+#endif
+
+void AFortGameStateAthena::OnServerPlaylistTimerLooped()
+{
+#if WITH_SERVER_CODE
+    // 12.00's body (0x1806790): count down, unless paused, and at 0 end the match by the playlist's win condition. There a
+    // paused timer has a flag of its own; from 12.50 it is SafeZonePauseTime (0x1E18000 on 13.20 sets it as the match ends).
+    AFortGameModeAthena* const GameMode = AthenaGameModeOf(this);
+    if (Role != ROLE_Authority || !GameMode || PlaylistTimerSites.SecondsRemainingCountOffset <= 0 || PlaylistEndTime < 0.0f || (Member_SafeZonePauseTime.IsAvailable() && SafeZonePauseTime >= 0.0f))
+    {
+        return;
+    }
+    uint8_t* const Bytes = reinterpret_cast<uint8_t*>(this);
+    int32_t& PlaylistSecondsRemainingCount = *reinterpret_cast<int32_t*>(Bytes + PlaylistTimerSites.SecondsRemainingCountOffset);
+    if (PlaylistSecondsRemainingCount <= 0 || --PlaylistSecondsRemainingCount > 0)
+    {
+        return;
+    }
+
+    UFortPlaylistAthena* const Playlist = GetCurrentPlaylist();
+    if (!Playlist)
+    {
+        UE_LOG(LogFortGameStateAthena, Warning, TEXT("PLAYLIST: OnServerPlaylistTimerLooped called with no playlist data"));
+        return;
+    }
+    const EAthenaWinCondition WinCondition = Playlist->WinConditionType;
+    const bool bScoring = WinCondition == EAthenaWinCondition::GetTimedTeamFinalFight() || WinCondition == EAthenaWinCondition::GetFirstToGoalScore();
+    const bool bLastMen = WinCondition == EAthenaWinCondition::GetTimedLastMenStanding();
+    // MutatorControlledChinaSupported is newer than 12.00's body; it is the mutators' too.
+    const bool bMutators = WinCondition == EAthenaWinCondition::GetMutatorControlled() || WinCondition == EAthenaWinCondition::GetMutatorControlledGoalScore()
+        || WinCondition == EAthenaWinCondition::GetMutatorControlledChinaSupported();
+    if (!bScoring && !bLastMen && !bMutators)
+    {
+        return;
+    }
+    // A timer that ran before the playlist's last zone brings that zone on, which starts the timer again.
+    if (!Bytes[PlaylistTimerSites.LastSafeZoneStartedOffset] && Playlist->LastSafeZoneIndex >= 0)
+    {
+        Natives::AFortGameStateAthena_StartPlaylistInducedLastSafeZone(this);
+        return;
+    }
+
+    UE_LOG(LogFortGameStateAthena, Log, TEXT("OnServerPlaylistTimerLooped: %s's time is up, %s"), *Playlist->GetName(),
+        bScoring ? TEXT("the best team wins") : bLastMen ? TEXT("every team left wins") : TEXT("its mutators decide who wins"));
+    Bytes[PlaylistTimerSites.PlaylistTimerShownOffset] = 0;
+    Bytes[PlaylistTimerSites.FinalCountdownShownOffset] = 0;
+    if (bScoring)
+    {
+        Natives::AFortGameModeAthena_CheckWinConditionScoringBased(GameMode, static_cast<uint8_t>(WinCondition), true, -1, false);
+    }
+    else if (bLastMen)
+    {
+        Natives::AFortGameModeAthena_GrantVictoryToAllRemainingTeams(GameMode);
+    }
+    else
+    {
+        for (FFortMutatorIterator It(nullptr, this); It; ++It)
+        {
+            if (It->FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired() == 2)
+            {
+                break;
+            }
+        }
+    }
 #endif
 }
 
@@ -995,8 +1213,42 @@ void AFortGameStateAthena::AddPlayerStateToGameMemberInfo(AFortPlayerStateAthena
     {
         Natives::FGameMemberInfo_PostReplicatedAdd(&Member, &MemberInfo);
     }
+    AddActiveTeamNum(TeamIndex);
     ForceNetUpdate();
-    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale: %s is a game member in squad %u of team %u (%d members)"), *PlayerState->GetPlayerName(), SquadId, TeamIndex, Members.Num());
+    UE_LOG(LogFortGameStateAthena, Log, TEXT("Battle Royale: %s is a game member in squad %u of team %u (%d members, %d teams)"), *PlayerState->GetPlayerName(), SquadId, TeamIndex, Members.Num(),
+        HasActiveTeamNums() ? static_cast<const TArray<uint8_t>&>(ActiveTeamNums).Num() : 0);
+#endif
+}
+
+void AFortGameStateAthena::AddPlayerStateIndicatorToGameMemberInfo(AFortPlayerStateAthena* PlayerState)
+{
+#if WITH_SERVER_CODE
+    if (Role != ROLE_Authority || !PlayerState || !HasGameMemberInfoArray())
+    {
+        return;
+    }
+    const FUniqueNetIdRepl& UniqueId = GetGameMemberUniqueId(PlayerState);
+    if (!UniqueId.IsValid())
+    {
+        return;
+    }
+    FGameMemberInfoArray& MemberInfo = GameMemberInfoArray;
+    TStructArray<FGameMemberInfo>& Members = MemberInfo.Members;
+    const FString Id = UniqueId.ToString();
+    for (int32_t Index = 0; Index < Members.Num(); ++Index)
+    {
+        const FUniqueNetIdRepl& MemberUniqueId = Members[Index].MemberUniqueId;
+        if (MemberUniqueId.ToString().Equals(Id))
+        {
+            return;
+        }
+    }
+    FGameMemberInfo& Member = Members.AddDefaulted();
+    Member.SquadId = 0;
+    Member.TeamIndex = 0;
+    FUniqueNetIdRepl::StaticStruct()->CopyScriptStruct(&Member.MemberUniqueId, &UniqueId);
+    MemberInfo.MarkItemDirty(Member);
+    ForceNetUpdate();
 #endif
 }
 
@@ -1032,6 +1284,26 @@ void AFortGameStateAthena::RemovePlayerStateFromGameMemberInfo(AFortPlayerStateA
     {
         MemberInfo.MarkArrayDirty();
         ForceNetUpdate();
+    }
+#endif
+}
+
+void AFortGameStateAthena::AddActiveTeamNum(uint8_t TeamNum)
+{
+#if WITH_SERVER_CODE
+    if (Role != ROLE_Authority || TeamNum == 0 || !HasActiveTeamNums())
+    {
+        return;
+    }
+    TArray<uint8_t>& TeamNums = ActiveTeamNums;
+    int32_t Index = 0;
+    while (Index < TeamNums.Num() && TeamNums[Index] < TeamNum)
+    {
+        ++Index;
+    }
+    if (Index == TeamNums.Num() || TeamNums[Index] != TeamNum)
+    {
+        TeamNums.Insert(TeamNum, Index);
     }
 #endif
 }
@@ -1149,6 +1421,42 @@ DEFINE_FUNCTION(AFortGameStateAthena::execOnAdditionalPlaylistLevelShown)
     P_NATIVE_END;
 }
 
+bool AFortGameStateAthena::ShouldBlockBuilding(const AActor* ContextActor) const
+{
+#if WITH_SERVER_CODE
+    if (Finder::ResolveShouldBlockBuildingLive(AFortAthenaMutator_BlockBuilding::AllowBuildingOffset()))
+    {
+        return CallVirtual<bool>(const_cast<AFortGameStateAthena*>(this), Natives::AFortGameStateAthena_ShouldBlockBuildingIndex, ContextActor);
+    }
+#endif
+    return false;
+}
+
+bool AFortGameStateAthena::IsBlockingXP() const
+{
+#if WITH_SERVER_CODE
+    if (Role != ROLE_Authority || !Finder::ResolveMutatorIsBlockingXPLive())
+    {
+        return false;
+    }
+    // The special event's mutator can be in the game mode's list alone, as for ModifyNamedWeights.
+    UClass* const MutatorClass = AFortAthenaMutator::StaticClass();
+    const AFortGameModeAthena* const GameMode = AthenaGameModeOf(const_cast<AFortGameStateAthena*>(this));
+    for (const TArray<UObject*>* List : { GetGameplayMutatorList(), GameMode ? GameMode->GetGameplayMutatorList() : nullptr })
+    {
+        for (int32_t Index = 0; List && Index < List->Num(); ++Index)
+        {
+            AFortAthenaMutator* const Mutator = (*List)[Index] && (*List)[Index]->IsA(MutatorClass) ? reinterpret_cast<AFortAthenaMutator*>((*List)[Index]) : nullptr;
+            if (Mutator && (!AFortAthenaMutator::HasMutatorActive() || Mutator->bMutatorActive) && Mutator->FortGameStateAthena_IsBlockingXP())
+            {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
 void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayerState)
 {
 #if WITH_SERVER_CODE
@@ -1161,6 +1469,7 @@ void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayer
     // and a player bot, whose stock AAIController has no team) Team Rumble's mutator scores the kill by Core's copy.
     AActor* const KillEarner = AFortAthenaMutator::GetKillEarner(KillerPlayerState);
     UClass* const TdmClass = AFortAthenaMutator_TDM::StaticClass();
+    UClass* const TitaniumClass = AFortAthenaMutator_Titanium::StaticClass();
     // Each active mutator of the list, as the game state's other loops over it ask them (OnPlaylistTimerTicked, 6.31
     // 0xCAF640: skip a null one or one whose IsMutatorActive is false). A copy, as a mutator's answer may change the list.
     const TArray<UObject*> Mutators = *MutatorList;
@@ -1182,6 +1491,13 @@ void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayer
         {
             reinterpret_cast<AFortAthenaMutator_TDM*>(Mutator)->ScoreBotKill(this, KillerPlayerState);
         }
+        // Rags to Riches overrides neither this slot nor a pawn death's. Epic most likely binds its elimination handler in the
+        // one BeginPlay adds to OnAllAdditionalPlaylistLevelsLoadedDelegate (13.40 0x2081B10, game state +0x618), which is
+        // the empty function in the build, so what it binds to can't be read.
+        if (TitaniumClass && Mutators[Index]->IsA(TitaniumClass))
+        {
+            reinterpret_cast<AFortAthenaMutator_Titanium*>(Mutator)->OnPlayerEarnedElimination(KillerPlayerState);
+        }
     }
     // Team Rumble's two scores, as its HUD shows them (team 2's, the other team's, of the eliminations that win). Nothing to
     // say in a match without its mutator.
@@ -1193,7 +1509,11 @@ void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayer
     UE_LOG(LogFortGameStateAthena, Log, TEXT("OnPostEarnedKill: %s (team %d) earned a kill; the mutators' team scores are %d and %d of %d"), *KillerPlayerState->GetPlayerName(),
         static_cast<int32_t>(static_cast<uint8_t>(KillerPlayerState->TeamIndex)), static_cast<int32_t>(MutatorGenericInt_0), static_cast<int32_t>(MutatorGenericInt_1),
         static_cast<int32_t>(MutatorGenericInt_2));
-    // And the game mode's own ranking of that score, once its Tick has run (the best team's score and team).
+    // And the game mode's own ranking of that score, once its Tick has run (the best team's score and team). Only
+    // AFortGameModeAthena::CheckWinConditionScoringBased writes them (12.61 0x19274E0, from the Tick's UpdateScoringLogic
+    // 0x1967800), and it returns before that while IsEndGamePhaseAllowed (0x193DAD0) is false: before the safe zones'
+    // phases, or while a special event's AFortAthenaMutator_SpecialEvent holds the end game back (bPreventEndGame,
+    // PauseWinCondition; The Device on Playlist_Fritter_40). Team 0 is never a match team, so team 0 means not ranked yet.
     UWorld* World = HasCurrentHighScore() ? GetWorld() : nullptr;
     if (World)
     {
@@ -1202,7 +1522,14 @@ void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayer
         {
             if (AFortGameStateAthena* GameState = WeakThis.Get())
             {
-                UE_LOG(LogFortGameStateAthena, Log, TEXT("OnPostEarnedKill: the game mode's Tick has team %d best, with %d"), static_cast<int32_t>(GameState->CurrentHighScoreTeam), static_cast<int32_t>(GameState->CurrentHighScore));
+                if (GameState->CurrentHighScoreTeam == 0)
+                {
+                    UE_LOG(LogFortGameStateAthena, Log, TEXT("OnPostEarnedKill: the game mode's Tick hasn't ranked the teams (it waits until the end game is allowed, which a special event's mutator can hold back)"));
+                }
+                else
+                {
+                    UE_LOG(LogFortGameStateAthena, Log, TEXT("OnPostEarnedKill: the game mode's Tick has team %d best, with %d"), static_cast<int32_t>(GameState->CurrentHighScoreTeam), static_cast<int32_t>(GameState->CurrentHighScore));
+                }
             }
         }));
     }
@@ -1212,6 +1539,19 @@ void AFortGameStateAthena::OnPostEarnedKill(AFortPlayerStateAthena* KillerPlayer
 void AFortGameStateAthena::HookCallSites()
 {
 #if WITH_SERVER_CODE
+    // The playlist timer's end (Team Rumble's, Payback's, Final Fight's...), stripped from 12.50 on.
+    if (HasPlaylistTimer() && HasCurrentHighScore() && UFortPlaylistAthena::HasWinConditionType() && UFortPlaylistAthena::HasLastSafeZoneIndex() && FFortMutatorIterator::IsAvailable()
+        && Finder::ResolvePlaylistTimerLive(reinterpret_cast<uintptr_t>(ResolveStartPlaylistTimer(static_cast<uint32_t>(Member_PlaylistEndTime.GetOffsetChecked()))),
+            Member_PlaylistEndTime.GetOffsetChecked(), Member_CurrentHighScoreTeam.GetOffsetChecked(), PlaylistTimerSites))
+    {
+        Natives::AFortGameStateAthena_StartPlaylistInducedLastSafeZone = reinterpret_cast<decltype(Natives::AFortGameStateAthena_StartPlaylistInducedLastSafeZone)>(PlaylistTimerSites.StartPlaylistInducedLastSafeZone);
+        Natives::AFortGameModeAthena_CheckWinConditionScoringBased = reinterpret_cast<decltype(Natives::AFortGameModeAthena_CheckWinConditionScoringBased)>(PlaylistTimerSites.CheckWinConditionScoringBased);
+        Natives::AFortGameModeAthena_GrantVictoryToAllRemainingTeams = reinterpret_cast<decltype(Natives::AFortGameModeAthena_GrantVictoryToAllRemainingTeams)>(PlaylistTimerSites.GrantVictoryToAllRemainingTeams);
+        Natives::AFortAthenaMutator_OnMutatorControlledWinConditionTimeExpiredIndex = PlaylistTimerSites.WinConditionTimeExpiredIndex;
+        void (AFortGameStateAthena::*const Callback)() = &AFortGameStateAthena::OnServerPlaylistTimerLooped;
+        Hooks::RedirectAddress(L"AFortGameStateAthena::StartPlaylistTimer -> OnServerPlaylistTimerLooped", PlaylistTimerSites.TimerLea, *reinterpret_cast<void* const*>(&Callback));
+    }
+
     // The Cube Monsters' movement (6.20 to 6.22): AFortGameStateAthena::AddManagedCharacterMovementComponent (6.22
     // 0xC6F230) asks the active AI mutator to take the component and adds it to AFortGameState's
     // ManagedCharMovementComponents when the mutator says no; the mutator's FortGameStateAthena_AddManagedCharacter-

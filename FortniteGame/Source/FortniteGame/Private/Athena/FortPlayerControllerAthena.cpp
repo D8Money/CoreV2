@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Athena/FortPlayerControllerAthena.h"
+#include "Athena/AthenaMarkerComponent.h"
 #include "Athena/Mutators/FortAthenaMutator.h"
 #include "Athena/Mutators/FortMutatorListComponent.h"
 #include "Abilities/FortHomebaseSet.h"
@@ -24,6 +25,7 @@
 #include "Items/FortPickup.h"
 #include "Items/FortPickupInstigatorRegistryComponent.h"
 #include "Items/FortQuickBars.h"
+#include "Items/InventoryManagementLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
@@ -33,6 +35,7 @@
 #include "Natives.h"
 #include "ObjectLayout.h"
 #include "Pawns/FortPawn.h"
+#include "Player/FortCheatManager.h"
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
 #include "TimerManager.h"
@@ -146,6 +149,10 @@ void AFortPlayerControllerAthena::FillEmptyLoadout(AFortPlayerPawnAthena* Pawn)
     Fill(*GetCosmeticLoadout());
     if (Pawn && Pawn->HasCustomizationLoadout() && Fill(*Pawn->GetCosmeticLoadout()))
     {
+        if (AFortPlayerPawnAthena::HasBaseCosmeticLoadout())
+        {
+            Pawn->CallCosmeticLoadoutOnRep();
+        }
         Pawn->ForceNetUpdate();
     }
 
@@ -158,29 +165,6 @@ void AFortPlayerControllerAthena::FillEmptyLoadout(AFortPlayerPawnAthena* Pawn)
         UE_LOG(LogFort, Warning, TEXT("FillEmptyLoadout: %s's loadout had no pickaxe, it has %s"), *GetName(), *DefaultPickaxe->GetName());
     }
 #endif
-}
-
-void AFortPlayerControllerAthena::LogLoadoutEmotes(AFortPlayerPawnAthena* Pawn)
-{
-    // #547: on 8.00 an equipped emote was garbage collected on the server, so its ServerPlayEmoteItem arrived empty and
-    // _Validate closed the connection. The loadouts' Dances are the strong references that should keep them loaded.
-    if (!HasCosmeticLoadout() || !FFortAthenaLoadout::HasDances())
-    {
-        return;
-    }
-    const auto DescribeDances = [](const FFortAthenaLoadout& Loadout)
-    {
-        FString Names;
-        const TArray<UObject*>& Dances = Loadout.Dances;
-        for (UObject* Dance : Dances)
-        {
-            Names += Names.Len() > 0 ? TEXT(", ") : TEXT("");
-            Names += GetNameSafe(Dance);
-        }
-        return Names;
-    };
-    const FString PawnDances = Pawn && Pawn->HasCustomizationLoadout() ? DescribeDances(*Pawn->GetCosmeticLoadout()) : FString(TEXT("none"));
-    UE_LOG(LogFort, Log, TEXT("Possess: %s's loadout emotes: controller [%s], pawn [%s]"), *GetName(), *DescribeDances(*GetCosmeticLoadout()), *PawnDances);
 }
 
 const UFortHero* AFortPlayerControllerAthena::GetOrInitializeHero()
@@ -299,6 +283,12 @@ void AFortPlayerControllerAthena::GiveLoadoutPickaxe()
     {
         return;
     }
+    // The playlist is in by now: no match starts, and no pawn spawns, before its data is loaded (ReadyToStartMatch).
+    if (!PlaylistRequiresPickaxe())
+    {
+        UE_LOG(LogFort, Log, TEXT("GiveLoadoutPickaxe: %s gets none, the playlist asks for no pickaxe"), *GetName());
+        return;
+    }
     UFortKismetLibrary::K2_GiveItemToPlayer(this, Pickaxe, 1, false);
     UE_LOG(LogFort, Log, TEXT("GiveLoadoutPickaxe: %s gets %s"), *GetName(), *Pickaxe->GetName());
 
@@ -316,6 +306,31 @@ void AFortPlayerControllerAthena::GiveLoadoutPickaxe()
         ClientEquipItem(Entry->ItemGuid, true);
     }
 #endif
+}
+
+void AFortPlayerControllerAthena::SwapLoadoutPickaxe()
+{
+    // In a playlist without a pickaxe the harvesting slot holds something else, which stays: Party Royale's
+    // WID_EventMode_Activator (UFortGameFrameworkComponent_EventMode) was gone after a phone booth (#1216).
+    const FFortItemEntry* const OldPickaxe = PlaylistRequiresPickaxe() ? FindPickaxeEntry(nullptr) : nullptr;
+    const UFortWorldItemDefinition* const NewPickaxe = OldPickaxe ? GetLoadoutPickaxe() : nullptr;
+    if (NewPickaxe && static_cast<UFortItemDefinition*>(OldPickaxe->ItemDefinition) != NewPickaxe)
+    {
+        const FGuid OldGuid = OldPickaxe->ItemGuid;
+        RemoveInventoryItem(OldGuid, 1, true, true);
+        GiveLoadoutPickaxe();
+    }
+}
+
+bool AFortPlayerControllerAthena::PlaylistRequiresPickaxe() const
+{
+    UWorld* const World = GetWorld();
+    const AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    const UFortPlaylistAthena* const Playlist = GameState && AFortGameStateAthena::HasCurrentPlaylist() && UFortPlaylistAthena::HasRequirePickaxeInStartingInventory()
+        ? GameState->GetCurrentPlaylist() : nullptr;
+    // The class default is true (12.40, 12.50 to 13.30's constructors). A build where it isn't says nothing with it.
+    const UFortPlaylistAthena* const Default = Playlist ? static_cast<UFortPlaylistAthena*>(UFortPlaylistAthena::StaticClass()->GetDefaultObject(false)) : nullptr;
+    return !Default || !Default->bRequirePickaxeInStartingInventory || Playlist->bRequirePickaxeInStartingInventory;
 }
 
 const FFortItemEntry* AFortPlayerControllerAthena::FindPickaxeEntry(const UFortWorldItemDefinition* Pickaxe)
@@ -408,14 +423,39 @@ void AFortPlayerControllerAthena::DropInventoryOnDeath(AFortPawn* DeadPawn)
         return;
     }
 
+    // What is still flying to the pawn is theirs and drops with the rest; it arrived after the drop, in the inventory of
+    // a dead player, and was lost. The build finishes the pawn's incoming pickups (a pawn virtual: 7.40 slot 0x1E9, 10.40
+    // 0x209, 13.00 0x239) when it is knocked down (13.00 0x2767870) and before the controller's inventory is cleared
+    // (13.00 0x297A330), but nowhere on an elimination without a knock-down. Best guess: the stripped drop did it first.
+    if (const int32_t Incoming = AFortPickup::GiveIncomingPickups(DeadPawn, this); Incoming > 0)
+    {
+        UE_LOG(LogFort, Log, TEXT("DropInventoryOnDeath: %s had %d pickups on their way"), *GetName(), Incoming);
+    }
+
     // From 6.01 the game state's mutators have a say in each item (ShouldDropItem; 21.40's death drop asks
     // ShouldDropOrDestroyByItemType the same way): Playground's "Drop Items When Eliminated" set to Off is its
     // CreativeMutator_ItemDropOverride's DropAllItemsOverride at ForceKeep, and the player respawns with what they held.
     // What can't be dropped at all still isn't. The definition's bIgnoreRespawningForDroppingAsPickup (the Creative flag,
     // the Infinity Blade) is the mutator's to read: 11.20's ItemDropOverride answer (0x9F4FE60, IDB) drops such an item
     // even at ForceKeep.
+    //
+    // From 9.30 a mutator can also have the item destroyed (13.00 CL-13649278: AFortAthenaMutator_InventoryOverride
+    // 0x1EF9A10, AFortAthenaMutator_OverrideInventoryOnce 0x1EF9B80, AFortAthenaMutator_PlayerSettingsBase 0x1EF9C30, at
+    // ForceDestroy; the first two also at ForceDestroyUnlessRespawning for a player who doesn't come back). 13.00's
+    // content has it as the Creative team settings' "Eliminated Player's Items" at Delete, and as MaterialDropOverride in
+    // Cobalt_InventoryOverride and Infiltration_InventoryOverride. It answers "no drop" then, so without the second answer
+    // the player respawned with it. Its answer doesn't look at bCanBeDropped; Core asks only about what can be dropped, so
+    // the pickaxe and the building pieces stay with a respawning player.
+    //
+    // The answer the mutators start from is the item's own (UFortWorldItem::CanBeDropped), as in the one death drop the
+    // builds still have whole, the bot controller's (13.30 0x1B34320, 0x1EAD0F0): on an island whose "Allow Item Drop" is
+    // off (AFortAthenaMutator_AllowItemDrop, the team settings' bAllowItemDrop) an eliminated player keeps what no
+    // "Eliminated Player's Items" setting says otherwise about.
     TArray<UFortWorldItem*> Drops;
+    TArray<FGuid> DestroyedItems;
     int32_t Kept = 0;
+    // "Allow Item Drop" is an island's setting: elsewhere what can be dropped drops, without asking the item.
+    const bool bCreativeMatch = IsCreativeMatch(this);
     FFortItemList& ItemList = Inventory->Inventory;
     TArray<UFortWorldItem*>& Instances = ItemList.ItemInstances;
     for (int32_t Index = 0; Index < Instances.Num(); ++Index)
@@ -423,9 +463,15 @@ void AFortPlayerControllerAthena::DropInventoryOnDeath(AFortPawn* DeadPawn)
         UFortWorldItem* WorldItem = Instances[Index];
         FFortItemEntry* ItemEntry = WorldItem ? &static_cast<FFortItemEntry&>(WorldItem->ItemEntry) : nullptr;
         UFortWorldItemDefinition* ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
-        if (ItemDefinition && ItemDefinition->bCanBeDropped && ItemEntry->Count > 0)
+        if (ItemDefinition && ItemDefinition->bCanBeDropped && ItemDefinition->CanBePickupWithCount(ItemEntry->Count))
         {
-            if (ShouldDropItem(ItemDefinition, true))
+            bool bShouldDestroy = false;
+            const bool bShouldDrop = ShouldDropItem(ItemDefinition, !bCreativeMatch || WorldItem->CanBeDropped(), bShouldDestroy);
+            if (bShouldDestroy)
+            {
+                DestroyedItems.Add(ItemEntry->ItemGuid);
+            }
+            else if (bShouldDrop)
             {
                 Drops.Add(WorldItem);
             }
@@ -438,6 +484,14 @@ void AFortPlayerControllerAthena::DropInventoryOnDeath(AFortPawn* DeadPawn)
     if (Kept > 0)
     {
         UE_LOG(LogFort, Log, TEXT("DropInventoryOnDeath: %s keeps %d items, the game state's mutators say so"), *GetName(), Kept);
+    }
+    for (const FGuid& ItemGuid : DestroyedItems)
+    {
+        RemoveInventoryItem(ItemGuid, -1, false, true);
+    }
+    if (DestroyedItems.Num() > 0)
+    {
+        UE_LOG(LogFort, Log, TEXT("DropInventoryOnDeath: %s loses %d items without a pickup, the game state's mutators say so"), *GetName(), DestroyedItems.Num());
     }
 
     const FVector DeathLocation = DeadPawn->GetTransform().GetLocation();
@@ -466,6 +520,10 @@ void AFortPlayerControllerAthena::DropInventoryOnDeath(AFortPawn* DeadPawn)
             if (DropDefinition && DropDefinition->ShouldDestroyOnDrop(Count))
             {
                 ++Destroyed;
+            }
+            else if (UFortItemEntryComponent::SpawnDroppedActor(DeadPawn, *DropEntry, Spots[Index], true))
+            {
+                ++Dropped;
             }
             else if (AFortPickup* Pickup = SpawnDropPickup(*DropEntry, &DeathLocation, nullptr))
             {
@@ -498,6 +556,18 @@ TArray<FVector> AFortPlayerControllerAthena::GetInventoryDropSpots(AActor* DeadP
     const float PickupRadius = AFortPickup::GetCollisionRadius();
     constexpr float TraceHeight = 50.0f;
     constexpr float TraceDepth = 100000.0f;
+    // A rider is still in its seat when its items drop (the pawn's death, 13.00 0x1E0E9C0, runs the controller's OnPawnDied
+    // before the rider leaves its vehicle, 0x1E09080), and the seat is inside the vehicle's body: 13.00's physics assets have
+    // a capsule for each seat (the boat's DriverCollision), the cart's hull holds its front seats and the Baller is a sphere
+    // around its driver. A trace from in there hits at once, which gave every item the same spot. A pickup passes through
+    // vehicles (its FortPickup profile ignores them), so the traces do too. The other riders aren't ignored: one sitting
+    // close by can still block the spots on its side.
+    TArray<AActor*> ActorsToIgnore;
+    const AFortPlayerPawn* const Rider = Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(DeadPawn));
+    if (AActor* const Vehicle = Rider ? Rider->GetVehicleActor() : nullptr)
+    {
+        ActorsToIgnore.Add(Vehicle);
+    }
     TArray<FVector> Spots;
     const float StartAngle = FMath::FRand() * 2.0f * Pi;
     for (float Radius = FirstRingRadius; Spots.Num() < Count; Radius += RingSpacing)
@@ -512,13 +582,13 @@ TArray<FVector> AFortPlayerControllerAthena::GetInventoryDropSpots(AActor* DeadP
             const FVector Start(DeathLocation.X, DeathLocation.Y, DeathLocation.Z + TraceHeight);
             FVector Spot(Start.X + FMath::Cos(Angle) * Distance, Start.Y + FMath::Sin(Angle) * Distance, Start.Z);
             FVector WallHit;
-            if (UKismetSystemLibrary::LineTraceSingle(DeadPawn, Start, Spot, 0, false, true, WallHit))
+            if (UKismetSystemLibrary::LineTraceSingle(DeadPawn, Start, Spot, 0, false, true, WallHit, ActorsToIgnore))
             {
                 const float Reach = FMath::Max(FMath::Sqrt(FMath::Square(WallHit.X - Start.X) + FMath::Square(WallHit.Y - Start.Y)) - PickupRadius, 1.0f);
                 Spot = FVector(Start.X + FMath::Cos(Angle) * Reach, Start.Y + FMath::Sin(Angle) * Reach, Start.Z);
             }
             FVector Floor = Spot;
-            UKismetSystemLibrary::LineTraceSingle(DeadPawn, Spot, FVector(Spot.X, Spot.Y, Spot.Z - TraceDepth), 0, false, true, Floor);
+            UKismetSystemLibrary::LineTraceSingle(DeadPawn, Spot, FVector(Spot.X, Spot.Y, Spot.Z - TraceDepth), 0, false, true, Floor, ActorsToIgnore);
             Spots.Add(Floor);
         }
     }
@@ -704,32 +774,12 @@ void AFortPlayerControllerAthena::ClientReportTournamentPlacementPointsScored(in
     }
 }
 
-void AFortPlayerControllerAthena::PawnPendingDestroyRemovalCall(AFortGameModeAthena* GameMode, AFortPlayerControllerAthena* PlayerController)
-{
-#if WITH_SERVER_CODE
-    if (!GameMode || !PlayerController || !Natives::AFortGameModeAthena_RemoveFromAlivePlayers)
-    {
-        return;
-    }
-    UE_LOG(LogFortPlayerController, Log, TEXT("PawnPendingDestroy: %s's pawn is destroyed without dying, the player is out of the match"), *PlayerController->GetName());
-    // 9.00's own arguments (CL-6337466 0x1089E43): nobody's kill, FallDamage, and the win check runs.
-    Natives::AFortGameModeAthena_RemoveFromAlivePlayers(GameMode, PlayerController, nullptr, nullptr, nullptr, EDeathCause::GetFallDamage(), false);
-    // The player is out of the match: the quest progress it held goes out (UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress).
-    if (UFortPlayerControllerAthenaXPComponent* MatchXPComponent = UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress()
-        ? static_cast<UFortPlayerControllerAthenaXPComponent*>(PlayerController->XPComponent) : nullptr)
-    {
-        UFortRegisteredPlayerInfo* PlayerInfo = static_cast<UFortRegisteredPlayerInfo*>(PlayerController->MyPlayerInfo);
-        MatchXPComponent->SendEndOfMatchQuests(PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr);
-    }
-#endif
-}
-
 void AFortPlayerControllerAthena::HookCallSites()
 {
 #if WITH_SERVER_CODE
     if (uint8_t* const Call = Finder::PawnPendingDestroyRemovalCall())
     {
-        Hooks::RedirectCall(L"AFortPlayerControllerAthena::PawnPendingDestroy RemoveFromAlivePlayers", Call, reinterpret_cast<void*>(&PawnPendingDestroyRemovalCall));
+        Hooks::RedirectCall(L"AFortPlayerControllerAthena::PawnPendingDestroy -> AFortGameModeAthena::CleanupLatePlayerRespawnAttempt", Call, reinterpret_cast<void*>(&AFortGameModeAthena::CleanupLatePlayerRespawnAttemptCall));
     }
     // The end-of-match screen's stats (AFortPlayerController::SendMatchStatsForPlayer) are read with the StatManager's
     // getter: found now, on a build whose screen takes them, so the log tells at the start.
@@ -755,6 +805,11 @@ void AFortPlayerControllerAthena::HookCallSites()
         Finder::ResolveShouldDropItemLive(AFortGameStateAthena::GameplayMutatorsOffset() >= 0 ? AFortGameStateAthena::GameplayMutatorsOffset()
             : (AFortGameStateAthena::HasMutatorListComponent() ? UFortMutatorListComponent::MutatorsOffset() : -1));
     }
+    // Only a build whose mutators have a say in what a player can drop: before that the item's answer is its flag.
+    if (FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaMutator_AllowItemDrop"))
+    {
+        Finder::ResolveWorldItemCanBeDroppedLive(UFortWorldItemDefinition::CanBeDroppedOffset());
+    }
 #endif
     // The pawn-death handler's stripped drop is redirected in both modes: AFortPlayerController::HookDropItemsOnPawnDestruction.
 }
@@ -768,6 +823,10 @@ void AFortPlayerControllerAthena::PawnDiedInventoryDropCall(AFortPlayerControlle
     {
         AthenaController->DropInventoryOnDeath(DeadPawn);
         PlaceAtDeathLocation(AthenaController, DeadPawn);
+        if (AFortGameModeAthena* const AthenaGameMode = AFortGameModeAthena::GetCurrent(AthenaController))
+        {
+            AthenaGameMode->PrepareAlivePlayerRemoval(AthenaController);
+        }
         // The pawn dies because its player leaves (PawnLeavingGame): a Creative match is over for them (#696).
         AFortGameModeAthena* GameMode = AthenaController->IsDisconnecting() ? AFortGameModeAthena::GetCurrent(AthenaController) : nullptr;
         if (GameMode)
@@ -919,6 +978,32 @@ void AFortPlayerControllerAthena::ServerEnableAnonymousMode_ImplementationHK(AFo
     This->ServerEnableAnonymousMode_Implementation();
 }
 
+// Anonymous Character Mode (10.40 on hand; UFortClientSettingsRecord's own setting beside Anonymous Mode): the same
+// OnReadyToStartMatch (10.40 0x1249A60) sends ServerEnableAnonymousCharacterMode when the local setting is on
+// (IsUsingAnonymousCharacterMode, 0x19F0A90). Its _Implementation is the shared empty function (10.40 slot 0x45F, two
+// before ServerEnableAnonymousMode's 0x461), and nothing else sets the player state's replicated
+// bUsingAnonymousCharacterMode. No build on hand keeps the body; the RPC (no parameters) and the replicated member are
+// the evidence. Only the flag is restored: what read it on the server (the "safety character" other teams got, per
+// bAnonymousCharacterModeSafetyCharacterReplication and UGameDataCosmetics' Valid*SkinsForAnonymousMode) is stripped
+// too and no 10.40 client code reads the bit.
+void AFortPlayerControllerAthena::ServerEnableAnonymousCharacterMode_Implementation()
+{
+#if WITH_SERVER_CODE
+    AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerState)));
+    if (!AthenaState || AthenaState->bUsingAnonymousCharacterMode)
+    {
+        return;
+    }
+    AthenaState->bUsingAnonymousCharacterMode = true;
+    UE_LOG(LogFort, Log, TEXT("ServerEnableAnonymousCharacterMode: %s plays in Anonymous Character Mode"), *GetName());
+#endif
+}
+
+void AFortPlayerControllerAthena::ServerEnableAnonymousCharacterMode_ImplementationHK(AFortPlayerControllerAthena* This)
+{
+    This->ServerEnableAnonymousCharacterMode_Implementation();
+}
+
 // Streamer Mode (6.x to 7.20, the setting Anonymous Mode replaced): the client's OnReadyToStartMatch (7.10 0xC7DEC0) sends
 // ServerEnableStreamerMode when the local setting is on (0x1318110). Its _Implementation is the shared empty function
 // (7.10 slot 0x413, after _Validate's return true; 6.21 0x3F6 too), and nothing else sets the player state's replicated
@@ -963,19 +1048,21 @@ void AFortPlayerControllerAthena::ServerRespondToAbandonMatch_ImplementationHK(A
 }
 
 // 21.40's flow is the mutator's own handler; the panel only offers what the mutator replicated, so it checks nothing else.
-void AFortPlayerControllerAthena::ServerSelectMutatorItem_Implementation(AFortAthenaMutator* Mutator, int32_t ItemIndex)
+void AFortPlayerControllerAthena::ServerSelectMutatorItem_Implementation(AFortAthenaMutator* Mutator, int32_t ItemIndex, int32_t PayloadData)
 {
 #if WITH_SERVER_CODE
     if (Mutator)
     {
-        Mutator->OnMutatorItemSelected(this, ItemIndex);
+        Mutator->OnMutatorItemSelected(this, ItemIndex, PayloadData);
     }
 #endif
 }
 
-void AFortPlayerControllerAthena::ServerSelectMutatorItem_ImplementationHK(AFortPlayerControllerAthena* This, AFortAthenaMutator* Mutator, int32_t ItemIndex)
+void AFortPlayerControllerAthena::ServerSelectMutatorItem_ImplementationHK(AFortPlayerControllerAthena* This, AFortAthenaMutator* Mutator, int32_t ItemIndex, int32_t PayloadData)
 {
-    This->ServerSelectMutatorItem_Implementation(Mutator, ItemIndex);
+    // 13.20 (CL-13777676) adds PayloadData; older thunks leave the register as it was.
+    static const bool bTakesPayloadData = FindStaticFunction_ServerSelectMutatorItem()->FindPropertyByName(FName(L"PayloadData", FNAME_Find)) != nullptr;
+    This->ServerSelectMutatorItem_Implementation(Mutator, ItemIndex, bTakesPayloadData ? PayloadData : 0);
 }
 
 void AFortPlayerControllerAthena::HookPlayerStateRpcVTables()
@@ -984,6 +1071,7 @@ void AFortPlayerControllerAthena::HookPlayerStateRpcVTables()
     const TTuple<UFunction*, bool, void*, const wchar_t*> Restorations[] = {
         MakeTuple(FindStaticFunction_ServerSendSquadFriend(), AFortPlayerStateAthena::HasFriendsInSquad(), reinterpret_cast<void*>(&ServerSendSquadFriend_ImplementationHK), L"AFortPlayerControllerAthena::ServerSendSquadFriend_Implementation"),
         MakeTuple(FindStaticFunction_ServerEnableAnonymousMode(), AFortPlayerStateAthena::HasUsingAnonymousMode(), reinterpret_cast<void*>(&ServerEnableAnonymousMode_ImplementationHK), L"AFortPlayerControllerAthena::ServerEnableAnonymousMode_Implementation"),
+        MakeTuple(FindStaticFunction_ServerEnableAnonymousCharacterMode(), AFortPlayerStateAthena::HasUsingAnonymousCharacterMode(), reinterpret_cast<void*>(&ServerEnableAnonymousCharacterMode_ImplementationHK), L"AFortPlayerControllerAthena::ServerEnableAnonymousCharacterMode_Implementation"),
         MakeTuple(FindStaticFunction_ServerEnableStreamerMode(), AFortPlayerStateAthena::HasUsingStreamerMode(), reinterpret_cast<void*>(&ServerEnableStreamerMode_ImplementationHK), L"AFortPlayerControllerAthena::ServerEnableStreamerMode_Implementation"),
         MakeTuple(FindStaticFunction_ServerRespondToAbandonMatch(), AFortPlayerStateAthena::HasMatchAbandonState(), reinterpret_cast<void*>(&ServerRespondToAbandonMatch_ImplementationHK), L"AFortPlayerControllerAthena::ServerRespondToAbandonMatch_Implementation"),
         MakeTuple(FindStaticFunction_ServerSelectMutatorItem(), AFortAthenaMutator::OnMutatorItemSelectedIndex() >= 0, reinterpret_cast<void*>(&ServerSelectMutatorItem_ImplementationHK), L"AFortPlayerControllerAthena::ServerSelectMutatorItem_Implementation"),
@@ -1024,4 +1112,39 @@ void AFortPlayerControllerAthena::HookPlayerStateRpcVTables()
         }
     }
 #endif
+}
+
+TOptional<FVector> AFortPlayerControllerAthena::GetMapMarkerPosition() const
+{
+#if WITH_SERVER_CODE
+    // 8.20 on. 8.00 and 8.10 keep their stripped ServerAddMapMarker, so the server knows no marker there.
+    if (Member_MarkerComponent.IsAvailable())
+    {
+        UAthenaMarkerComponent* const Markers = MarkerComponent;
+        return Markers ? Markers->GetCurrentLocationMarkerPosition() : TOptional<FVector>();
+    }
+    // Up to 7.40: ServerPlaceMapCursor's, zero without a marker.
+    const AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerState)));
+    const FVector2D Marker = State && AFortPlayerStateAthena::HasMapIndicatorPos() ? static_cast<FVector2D>(State->MapIndicatorPos) : FVector2D(0.0f, 0.0f);
+    return Marker.IsZero() ? TOptional<FVector>() : TOptional<FVector>(FVector(Marker.X, Marker.Y, 0.0f));
+#else
+    return {};
+#endif
+}
+
+void AFortPlayerControllerAthena::TeleportToMapMarker()
+{
+    // Compiled out where this class has it (7.40 0x866D10, the exec all empty functions share); from 8.xx the cheat manager's.
+    if (UFortCheatManager* const FortCheatManager = Cast<UFortCheatManager>(static_cast<UObject*>(CheatManager)))
+    {
+        FortCheatManager->TeleportToMapMarker();
+    }
+}
+
+DEFINE_FUNCTION(AFortPlayerControllerAthena::execTeleportToMapMarker)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortPlayerControllerAthena*>(Context)->TeleportToMapMarker();
+    P_NATIVE_END;
 }

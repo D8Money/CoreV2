@@ -6,6 +6,7 @@
 #include "Misc/Guid.h"
 #include "Pawns/FortPawn.h"
 #include "UObject/Stack.h"
+#include "UObject/WeakObjectPtr.h"
 
 class ABuildingTrapDefender;
 class AFortInventory;
@@ -22,6 +23,8 @@ class AFortAIPawn : public AFortPawn
     // 11.10+.
     DefineUFunction(RegisterAdditionalGameplayModifiers)
     DefineUFunction(SetDisplayName)
+    // 13.00+.
+    DefineUFunction(DropAllItems)
 
 public:
     // What a mission gave the pawn beside its encounter's SpawnModifierDefinitions, replicated.
@@ -39,6 +42,13 @@ public:
     // 4.0: its loot leaves within this many degrees of straight up, at this speed (AFortAIPawn's: 15 and 950).
     DefineUProperty(float, LootDropConeHalfAngle)
     DefineUProperty(float, LootDropSpeed)
+    // 13.00: what the pawn holds falls where it dies (the Loot Shark's starting loot and what it swallowed).
+    DefineBitfieldUProperty(bShouldTossInventoryOnDeath)
+    // 13.00: false on the wildlife, which keeps every item it grabs instead of swapping weapons as a defender does.
+    DefineBitfieldUProperty(bUseDefenderInventoryManagement)
+    // Whether BT_Sleep's branch may put it to sleep while it has no goal. True from the constructor (13.00 0x26DD6B0).
+    DefineBitfieldUProperty(bCanSleep)
+    DefineBitfieldUProperty(bIsSleeping)
 
     IFortInventoryOwnerInterface* GetInventoryOwner();
     AFortInventory* GetWorldInventory();
@@ -58,6 +68,19 @@ public:
     // drops one from its account item tier group (a Mini-Boss's item cache). None for a death the director's
     // LootDropDenialQuery matches the damage tags of. Nothing on builds without loot drop rows.
     void DropLoot(const FFortAIPawnLootDropData& LootDropData, const FGameplayTagContainer& DamageTags);
+
+    // Empties the pawn's inventory, onto the ground where it stands with bSpawnPickups. 14.10's NPC_Pawn_Parent rolls its
+    // DeathDropLootTierGroupName's loot into its inventory as it dies and calls this (the Gorger, the Gatherer), and a hit
+    // Gatherer drops what it carries. The exec's body is stripped (14.10 0x12F5860, 21.40's AFortAIPawn::DropAllItems too).
+    void DropAllItems(bool bSpawnPickups);
+    DECLARE_FUNCTION(execDropAllItems);
+    // bShouldTossInventoryOnDeath.
+    void TossInventoryOnDeath();
+    static bool HasCanSleep() { return StaticClass() && Member_bCanSleep.IsAvailable(); }
+    bool CanSleep() const { return Member_bCanSleep.IsAvailable() && bCanSleep; }
+    bool IsSleeping() const { return Member_bIsSleeping.IsAvailable() && bIsSleeping; }
+    static bool HasShouldTossInventoryOnDeath() { return Member_bShouldTossInventoryOnDeath.IsAvailable(); }
+    bool UsesDefenderInventoryManagement() const { return !Member_bUseDefenderInventoryManagement.IsAvailable() || bUseDefenderInventoryManagement; }
 
     // The loot tier group the pawn's world items drop from when it dies, in place of its loot drop data's
     // (AFortAthenaMutator_Encounter::HandleAISpawned). None: its own.
@@ -81,14 +104,34 @@ public:
     void RegisterAdditionalGameplayModifiers(const TArray<UFortGameplayModifierItemDefinition*>& ModifierDefinitions);
     void SetDisplayName(const FText& Name);
 
+    // The missions' own defenders and survivors (13.00's Mission_FarmsteadFort, Mission_SurvivorPinnedDown and
+    // BP_SurvivorAnchor; a 7.40 server's log has the refusals below) are armed with EquipWeaponDefinition and an empty
+    // guid, so their weapon has no item. Its fire ability has a durability cost: UFortGameplayAbility::CheckCost (7.20
+    // 0xACCEA0, 7.40 0xB0314E) looks the weapon's ItemEntryGuid up in the pawn's inventory and refuses the shot without
+    // it ("has a durability cost but the owner doesnt have the item!"). This gives the weapon an item there, the game's
+    // own, and the weapon its guid.
+    void GiveItemForWeapon(AFortWeapon* Weapon);
+    // A best guess at where: the equip has no stripped call on the way (7.40 0x1389DB0, 21.40 the same). It puts the guid
+    // on the weapon, makes it the CurrentWeapon, then broadcasts OnWeaponEquippedDelegate, which each AI pawn binds as it
+    // spawns. Save the World's worlds only: Battle Royale's AI pawns are left as they are.
+    static void BindWeaponEquipped(UWorld* World);
+
     static void HookNatives();
     static void HookVTables();
 
 private:
+    void HandleItemlessWeaponEquipped();
+    DECLARE_FUNCTION(execHandleItemlessWeaponEquipped);
+    static inline UFunction* HandleItemlessWeaponEquippedFunction = nullptr;
+    static inline FWeakObjectPtr WeaponEquippedWorld;
+    // AFortPawn's native, where there is no delegate to bind.
+    DECLARE_FUNCTION(execEquipWeaponDefinition);
+    static inline FNativeFuncPtr EquipWeaponDefinitionOG = nullptr;
+
     // The pawn's death handler (4.0 0xEEBAC0, AFortAIPawn's slot 0x123): after a death that isn't a knock-down, the pawn
     // drops its loot.
-    static void HandleDeathHK(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5);
-    static inline void (*HandleDeathOG)(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5) = nullptr;
+    static void HandleDeathHK(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5, void* Arg6);
+    static inline void (*HandleDeathOG)(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5, void* Arg6) = nullptr;
     static void HookDeathVTables();
 
     // At the empty function's calls in the execs, which other classes' natives may share.

@@ -2,25 +2,37 @@
 #include "Player/FortPlayerState.h"
 #include "Athena/FortPlayerStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
+#include "Athena/FortPlayerPawnAthena.h"
+#include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlaylistAthena.h"
 #include "Athena/Mutators/FortAthenaMutator_GG.h"
+#include "Athena/Mutators/FortAthenaMutator_SpecialEvent.h"
 #include "Engine/World.h"
 #include "GameFramework/GameStateBase.h"
 #include "Heroes/FortHero.h"
 #include "Finder.h"
+#include "GameFramework/Pawn.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
 #include "Cosmetics/GameDataCosmetics.h"
+#include "Configuration.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
 #include "ObjectLayout.h"
+#include "Packed.h"
+#include "Player/FortControllerComponent_Aircraft.h"
 #include "Player/FortPlayerController.h"
 #include "ReflectionParams.h"
 #include "StatManager.h"
 #include "Templates/Casts.h"
+#include "TimerManager.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/UObjectIterator.h"
+#include "Items/FortItemDefinition.h"
+#include "Weapons/FortWeapon.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortPlayerController, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFortPlayerController)
@@ -114,8 +126,9 @@ void AFortPlayerState::SetHeroType(UFortHero* Hero)
     // A picked-up item flew down through the player's head (#96). Clients fly it to the backpack part's loot socket
     // (the pawn's 0x7CC3B0 -> 0x504CC0: the part's UCustomCharacterBackpackData::LootSocketName), coming in along the
     // socket's direction; with no backpack part it goes to the actor's location instead, along the pawn's down vector,
-    // through a point PickupSplineOffsetRange[1] (175) above it (0x681660). The native fill from the hero (1.7.2
-    // 0x5014B0) gives a hero with no backpack, as every Battle Royale hero is, UFortGameData::DefaultBackpackCharacterPart
+    // through a point PickupSplineOffsetRange[1] (175) above it (0x681660). Epic's parts chooser (1.7.2 0x5014B0,
+    // UCustomPlayerComponent's ChoosePartsForHero, which the player state's ApplyCharacterCustomization calls, not
+    // SetHeroType) gives a hero with no backpack, as every Battle Royale hero is, UFortGameData::DefaultBackpackCharacterPart
     // (NoBackpack: no mesh, the skeleton's LootEntryPosition socket on spine_04, behind the shoulders) when it permits
     // the hero's gender; Core's fill above had left the slot empty.
     const EFortCustomPartType BackpackType = EFortCustomPartType::GetBackpack();
@@ -172,8 +185,49 @@ void AFortPlayerState::ApplyCharacterCustomization(AFortPlayerPawn* Pawn)
 
     const EFortCustomPartType NumTypes = EFortCustomPartType::GetNumTypes();
     const auto PartOf = [this, NumTypes](EFortCustomPartType PartType) { return PartType < NumTypes && HasCharacterParts() ? GetCharacterPart(PartType) : nullptr; };
-    UE_LOG(LogFort, Log, TEXT("ApplyCharacterCustomization: %s wears %s, %s, backpack %s"), *GetName(), *GetNameSafe(PartOf(EFortCustomPartType::GetHead())),
-        *GetNameSafe(PartOf(EFortCustomPartType::GetBody())), *GetNameSafe(PartOf(EFortCustomPartType::GetBackpack())));
+    UE_LOG(LogFort, Log, TEXT("ApplyCharacterCustomization: %s wears %s, %s, backpack %s, charm %s"), *GetName(), *GetNameSafe(PartOf(EFortCustomPartType::GetHead())),
+        *GetNameSafe(PartOf(EFortCustomPartType::GetBody())), *GetNameSafe(PartOf(EFortCustomPartType::GetBackpack())), *GetNameSafe(PartOf(EFortCustomPartType::GetCharm())));
+#endif
+}
+
+void AFortPlayerState::RemoveStaleWeaponCharacterParts(AFortPlayerPawn* Pawn)
+{
+#if WITH_SERVER_CODE
+    // 14.60: a weapon's EquippedCharacterParts are put among the player state's by ApplyCharacterCustomization (0x2BEE4C0),
+    // which AFortWeapon's OnEquip (0x2EAD9C0) and OnUnEquip (0x2EB0340) call only for a weapon that has such parts, and only
+    // with a controller and a pawn. A weapon that goes without that leaves its parts on, and the next one, if it has none of
+    // its own, doesn't take them off: Iron Man's gauntlets stayed on She-Hulk's hands (#1247). As OnUnEquip does it.
+    if (Role != ROLE_Authority || !Pawn || Packed::Changelist() < 14211474 || !UFortWeaponItemDefinition::HasEquippedCharacterParts() || !HasCharacterParts()
+        || !CanApplyCharacterCustomization())
+    {
+        return;
+    }
+    // The parts seen on held weapons: only those are a weapon's to leave behind, an outfit's own stay out of it.
+    static TArray<FWeakObjectPtr> WeaponParts;
+    AFortWeapon* const Weapon = Pawn->CurrentWeapon;
+    UFortWeaponItemDefinition* const WeaponDefinition = Weapon ? static_cast<UFortWeaponItemDefinition*>(Weapon->WeaponData) : nullptr;
+    const TArray<UCustomCharacterPart*> HeldParts = WeaponDefinition ? static_cast<const TArray<UCustomCharacterPart*>&>(WeaponDefinition->EquippedCharacterParts) : TArray<UCustomCharacterPart*>();
+    for (UCustomCharacterPart* const Part : HeldParts)
+    {
+        if (Part)
+        {
+            WeaponParts.AddUnique(FWeakObjectPtr(reinterpret_cast<UObject*>(Part)));
+        }
+    }
+    const EFortCustomPartType NumTypes = EFortCustomPartType::GetNumTypes();
+    for (uint8_t PartType = 0; PartType < static_cast<uint8_t>(NumTypes); ++PartType)
+    {
+        UCustomCharacterPart* const Part = GetCharacterPart(EFortCustomPartType{ PartType });
+        if (!Part || HeldParts.Contains(Part) || !WeaponParts.Contains(FWeakObjectPtr(reinterpret_cast<UObject*>(Part))))
+        {
+            continue;
+        }
+        ApplyCharacterCustomization(Pawn);
+        ForceNetUpdate();
+        UE_LOG(LogFort, Log, TEXT("RemoveStaleWeaponCharacterParts: %s holds %s and still wore %s, now %s"), *GetName(), *GetNameSafe(WeaponDefinition), *GetNameSafe(Part),
+            *GetNameSafe(GetCharacterPart(EFortCustomPartType{ PartType })));
+        return;
+    }
 #endif
 }
 
@@ -261,6 +315,113 @@ void AFortPlayerStateZone::MulticastTriggerOnGadgetTrackedAttributeDestroyedFX(c
     }
 }
 
+#if WITH_SERVER_CODE
+static FString NameOrNone(const UObject* Object)
+{
+    return Object ? Object->GetName() : FString(TEXT("None"));
+}
+
+// Called when a player boards a special event's bus with the pawn they had during the show. Removes the pawn the way
+// AFortGameModeAthena::StartAircraftPhase removes a boarding player's warmup pawn: destroys it, then UnPossess.
+// 12.61's Device (Playlist_Fritter_40) ends with AFortAthenaMutator_SpecialEvent::PlacePlayersInAircraft
+// (0x1B184A0; 21.40 0x145f692d0). It boards everyone onto its own bus during SafeZones and doesn't touch the pawns.
+// The controller kept its living pawn for the whole ride. Its client showed and drove that pawn through the aircraft's
+// camera mode (AthenaAircraft_CameraMode_C, about 20 m out) until the jump: Core's Net line had the server's view target
+// on the bus and the client's camera 22-24 m from its own pawn (owner's runs, Server_log_18656 and 19884).
+// Epic's normal bus never has a pawn aboard, and the jump's ServerRestartPlayer gives the player a new one.
+// Best guess: no Epic code found for this. Epic's server likely removes the pawn in server-only code that the client
+// exe left out.
+static void RemoveSpecialEventBoardingPawn(AFortPlayerStateZone* PlayerState)
+{
+    AFortPlayerControllerAthena* const Controller = PlayerState ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(PlayerState->GetOwner())) : nullptr;
+    APawn* const Pawn = Controller ? Controller->GetPawn() : nullptr;
+    // The normal bus boards with no pawn: StartAircraftPhase has already taken the warmup pawn.
+    if (!Pawn)
+    {
+        return;
+    }
+    UWorld* const World = PlayerState->GetWorld();
+    AFortAthenaMutator_SpecialEvent* const SpecialEvent = AFortAthenaMutator_SpecialEvent::GetCurrent(World);
+    AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    // EventAircraft is the 21.40 PDB's name for the member (+0x548; 12.61 +0x380). Only its OnRep is called OnRep_Aircraft.
+    AActor* const EventAircraft = SpecialEvent && AFortAthenaMutator_SpecialEvent::HasEventAircraft() ? static_cast<AActor*>(SpecialEvent->EventAircraft) : nullptr;
+    if (!EventAircraft || !GameState || GameState->GamePhase <= EAthenaGamePhase::GetAircraft())
+    {
+        UE_LOG(LogFortPlayerController, Log, TEXT("Special event bus: %s boards an aircraft with its pawn %s, which is left: special event mutator %s, its EventAircraft %s (member %s), game phase %d"),
+            *Controller->GetName(), *Pawn->GetName(), *NameOrNone(SpecialEvent), *NameOrNone(EventAircraft),
+            AFortAthenaMutator_SpecialEvent::HasEventAircraft() ? L"reflected" : L"not reflected", GameState ? static_cast<int32_t>(GameState->GamePhase) : -1);
+        return;
+    }
+    UClass* const AircraftClass = UFortControllerComponent_Aircraft::StaticClass();
+    const TArray<UActorComponent*> Components = AircraftClass ? Controller->GetComponentsByClass(AircraftClass) : TArray<UActorComponent*>();
+    const UFortControllerComponent_Aircraft* const Component = Components.Num() > 0 ? reinterpret_cast<const UFortControllerComponent_Aircraft*>(Components[0]) : nullptr;
+    const AActor* const ViewTarget = Natives::AController_GetViewTargetIndex >= 0 ? Controller->GetViewTarget() : nullptr;
+    UE_LOG(LogFortPlayerController, Log, TEXT("Special event bus: %s boards %s with its pawn %s (view target %s, in aircraft %s): the pawn is destroyed, as the normal bus's StartAircraftPhase destroys a warmup pawn"),
+        *Controller->GetName(), *EventAircraft->GetName(), *Pawn->GetName(), *NameOrNone(ViewTarget), Component ? (Component->IsInAircraft() ? L"yes" : L"no") : L"no component");
+    Pawn->K2_DestroyActor();
+    if (Controller->GetPawn())
+    {
+        Controller->UnPossess();
+    }
+}
+#endif
+
+void AFortPlayerStateZone::ServerSetInAircraft_Implementation(bool bNewInAircraft)
+{
+#if WITH_SERVER_CODE
+    // On the server, EnterAircraft and ExitAircraft set the player state's bit themselves, just before they call this
+    // (12.61 0x2418CC0), so Core sets nothing here.
+    if (bNewInAircraft)
+    {
+        RemoveSpecialEventBoardingPawn(this);
+    }
+#endif
+}
+
+void AFortPlayerStateZone::ServerSetInAircraft_ImplementationHK(AFortPlayerStateZone* This, bool bNewInAircraft)
+{
+    This->ServerSetInAircraft_Implementation(bNewInAircraft);
+}
+
+void AFortPlayerStateZone::HookVTables()
+{
+#if WITH_SERVER_CODE
+    // 10.40 declares the RPC on AFortPlayerStateAthena; 12.61 moved it to AFortPlayerStateZone. The slot is read from the
+    // exec (12.61 0x2A84C90: the _Validate at +0x7F0, the _Implementation at +0x7F8). 10.40's slot (259) holds the shared
+    // empty function, as 21.40's client body is a stub; each build's slot is checked here before it is swapped.
+    UClass* const AthenaClass = Configuration::Get().IsBattleRoyale() ? AFortPlayerStateAthena::StaticClass() : nullptr;
+    UFunction* Function = AthenaClass ? FindStaticFunction_ServerSetInAircraft() : nullptr;
+    if (AthenaClass && !Function)
+    {
+        Function = AthenaClass->FindFunctionByName(FName(TEXT("ServerSetInAircraft"), FNAME_Find));
+    }
+    UObject* const AthenaDefault = Function ? AthenaClass->GetDefaultObject(false) : nullptr;
+    const int32_t Index = AthenaDefault ? Finder::ImplementationIndex(Function) : -1;
+    void* const Stripped = Index >= 0 ? (*reinterpret_cast<void***>(AthenaDefault))[Index] : nullptr;
+    if (!Stripped)
+    {
+        return;
+    }
+    if (!Finder::IsStubFunction(reinterpret_cast<uintptr_t>(Stripped)))
+    {
+        UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerStateZone::ServerSetInAircraft_Implementation (slot 0x%X) has the build's own body"), Index);
+        return;
+    }
+    int32_t Restored = 0;
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        UClass* const Class = *It;
+        UObject* const ClassDefault = Class->IsChildOf(AthenaClass) ? Class->GetDefaultObject(false) : nullptr;
+        void** const VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
+        if (VTable && VTable[Index] == Stripped)
+        {
+            Restored += Hooks::SwapVTable(L"AFortPlayerStateZone::ServerSetInAircraft_Implementation", VTable, Index, reinterpret_cast<void*>(&ServerSetInAircraft_ImplementationHK)) ? 1 : 0;
+        }
+    }
+    UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerStateZone::ServerSetInAircraft_Implementation (slot 0x%X) is stripped, restored in %d classes"), Index, Restored);
+#endif
+}
+
 int32_t AFortPlayerState::GetStat(EFortReplicatedStat StatType, bool bCampaign)
 {
     return Natives::AFortPlayerState_GetStatIndex >= 0 ? CallVirtual<int32_t>(this, Natives::AFortPlayerState_GetStatIndex, static_cast<int32_t>(StatType), bCampaign) : 0;
@@ -339,6 +500,19 @@ void AFortPlayerState::SetHomeActor(AActor* NewHomeActor)
 
 void AFortPlayerState::Hook()
 {
+    // SetHeroType is intact (21.40 names it SetHeroTypeAndGender) and has never set parts: on authority it sets only
+    // HeroType and CharacterGender (1.7.2 +0x873D40, 7.40 +0x14A9850, 12.61 +0x24189A0). Its one caller is the
+    // player state's SetHero (12.61 +0x24185E0, slot 0x760; 21.40 0x14AC66270), which then sets HeroId and calls
+    // OnRep_HeroType. Epic's parts come from AFortPlayerState::ApplyCharacterCustomization (1.7.2 +0x844F60 without its
+    // log strings, 12.61 +0x23F6CA0), reached on authority through the player state's no-argument virtual (12.61 slot
+    // 0x728, +0x23F7A00: the owner's pawn, then ApplyCharacterCustomization; 1.7.2 +0x8454B0; AFortPlayerStateAthena
+    // has an empty function there). The server code that calls that virtual once the hero is set is compiled out
+    // whole on every build checked (1.7.2, 7.40, 12.00, 12.61; 21.40's client PDB too): no code in the exe calls it
+    // for a hero (12.61: only the homebase UI's backpack toggles), no stub is left to restore, and SetHero's only
+    // broadcast, OnRep_HeroType's native OnHeroTypeReplicated (12.61 +0x410), is per player state and passes only
+    // the unique id. So the parts fill stays on SetHeroType's exit, the point right after the hero type and gender
+    // are set, as Core's stand-in for that stripped call; Battle Royale then runs Epic's ApplyCharacterCustomization
+    // from TrySetHeroImplementation (1.9 on), which replaces these parts.
     Hooks::Detour(L"AFortPlayerState::SetHeroType", reinterpret_cast<void*>(Natives::AFortPlayerState_SetHeroType), &SetHeroTypeHK, &SetHeroTypeOG);
 }
 
@@ -354,21 +528,67 @@ AFortPlayerPawn* AFortPlayerState::GetCurrentPawn() const
     return Function && Params.Call(const_cast<AFortPlayerState*>(this)) ? Params.Take<AFortPlayerPawn*>(L"ReturnValue") : nullptr;
 }
 
+namespace
+{
+    // AFortPlayerStateAthena::ResetTeamMemberStateTimer for each player who called out: the member (13.00 +0xD78) is not
+    // reflected, and its place was only read on 7.40, 10.40, 12.61 and 13.00.
+    struct FResetTeamMemberStateTimer
+    {
+        TWeakObjectPtr<AFortPlayerStateAthena> Owner;
+        FTimerHandle Handle;
+    };
+}
+
+static TArray<FResetTeamMemberStateTimer> ResetTeamMemberStateTimers;
+
+static FTimerHandle& ResetTeamMemberStateTimerOf(AFortPlayerStateAthena* PlayerState)
+{
+    const TWeakObjectPtr<AFortPlayerStateAthena> WeakState(PlayerState);
+    for (int32_t Index = ResetTeamMemberStateTimers.Num() - 1; Index >= 0; --Index)
+    {
+        if (!ResetTeamMemberStateTimers[Index].Owner.Get(true))
+        {
+            ResetTeamMemberStateTimers.RemoveAt(Index);
+        }
+    }
+    for (FResetTeamMemberStateTimer& Entry : ResetTeamMemberStateTimers)
+    {
+        if (Entry.Owner == WeakState)
+        {
+            return Entry.Handle;
+        }
+    }
+    return ResetTeamMemberStateTimers[ResetTeamMemberStateTimers.Add({ WeakState, FTimerHandle() })].Handle;
+}
+
 void AFortPlayerStateAthena::SetTeamMemberState(uint8_t NewState)
 {
 #if WITH_SERVER_CODE
-    UFunction* OnRep = FindStaticFunction_OnRep_ReplicatedTeamMemberState();
-    if (!HasTeamMemberState() || Role != ROLE_Authority)
+    // 21.40 0x1491AAC60: the state, then ResetTeamMemberState one second later. The OnRep is the clients' (13.00
+    // 0x1E4BE60) and keeps the callout on their HUD for three seconds. Run here, as Core did, its timer held the state
+    // for those three, so the same callout again (the wheel's MinQuickChatCooldown is one second) changed nothing to
+    // replicate and the squad never saw it.
+    UWorld* World = GetWorld();
+    if (!HasTeamMemberState() || Role != ROLE_Authority || !World || static_cast<uint8_t>(ReplicatedTeamMemberState) == NewState)
     {
         return;
     }
+    constexpr float ResetDelay = 1.0f;
     ReplicatedTeamMemberState = NewState;
-    if (OnRep)
-    {
-        Reflection::FParams Params(OnRep);
-        Params.Call(this);
-    }
+    World->GetTimerManager().SetTimer(ResetTeamMemberStateTimerOf(this), FTimerDelegate::CreateUObject(this, &AFortPlayerStateAthena::ResetTeamMemberState), ResetDelay, false);
     ForceNetUpdate();
+#endif
+}
+
+void AFortPlayerStateAthena::ResetTeamMemberState()
+{
+#if WITH_SERVER_CODE
+    // 21.40 0x1491A7A90, 13.00 0x1E522D0: the server's half. Sent at once, so that a callout right after it is a change.
+    if (HasTeamMemberState() && Role == ROLE_Authority)
+    {
+        ReplicatedTeamMemberState = static_cast<uint8_t>(0);
+        ForceNetUpdate();
+    }
 #endif
 }
 
@@ -437,7 +657,17 @@ int32_t AFortPlayerStateAthena::GetSecondsAlive()
     }
     // Not out of the bus yet, or a mode without one: from the aircraft phase's start, as 8.30 counts for everybody.
     const int32_t AircraftStart = AFortGameStateAthena::HasAircraftStartTime() ? static_cast<int32_t>(static_cast<float>(GameState->AircraftStartTime)) : 0;
-    const int32_t Start = FMath::Max<int32_t>(TimeOfPawnCreation, AircraftStart);
+    int32_t Start = FMath::Max<int32_t>(TimeOfPawnCreation, AircraftStart);
+    // A playlist without a bus (Operation: Payload, Infiltration and Knockout: NoAircraft) leaves AircraftStartTime at -1,
+    // and 14.10 no TimeOfPawnCreation either: everybody was 0 s alive, without the XP for the time played. From the end of
+    // the warmup there, or the player's own later join. Not in Creative and Party Royale, which have no match to survive.
+    const UFortPlaylistAthena* const Playlist = AFortGameStateAthena::HasCurrentPlaylist() ? GameState->GetCurrentPlaylist() : nullptr;
+    if (Start <= 0 && AFortGameStateAthena::HasWarmupCountdown() && GameState->GamePhase > EAthenaGamePhase::GetWarmup() && static_cast<float>(GameState->WarmupCountdownEndTime) > 0.0f
+        && Playlist && !Playlist->IsSocialGameType() && !AFortPlayerControllerAthena::IsCreativeMatch(this))
+    {
+        const float JoinTime = AActor::FindStaticFunction_GetGameTimeSinceCreation() ? World->GetTimeSeconds() - GetGameTimeSinceCreation() : 0.0f;
+        Start = static_cast<int32_t>(FMath::Max(static_cast<float>(GameState->WarmupCountdownEndTime), JoinTime));
+    }
     const int32_t Now = static_cast<int32_t>(World->GetTimeSeconds());
     if (Start <= 0 || Now <= Start)
     {
@@ -535,6 +765,109 @@ void AFortPlayerStateAthena::SetDeathInfo(const FDeathInfo& InDeathInfo)
 #endif
 }
 
+// Who downed a player counts as the one who eliminated them, as everywhere.
+void AFortPlayerStateAthena::BroadcastPawnDied(AFortPawn* DeadPawn, AFortPlayerStateAthena* Eliminator, AActor* DamageCauser, float Damage)
+{
+#if WITH_SERVER_CODE
+    if (!Member_OnPawnDiedDelegate.IsAvailable() || !FPawnDamageData::StaticStruct())
+    {
+        return;
+    }
+    // The signature's one parameter, by reference, so the struct's memory is the parameters'.
+    FStructOnScope PawnDamageInfo(FPawnDamageData::StaticStruct());
+    FPawnDamageData& Data = *reinterpret_cast<FPawnDamageData*>(PawnDamageInfo.GetStructMemory());
+    Data.DamagedActor = reinterpret_cast<AActor*>(DeadPawn);
+    Data.Damage = Damage;
+    Data.InstigatedBy = Eliminator ? Cast<AController>(reinterpret_cast<UObject*>(Eliminator->GetOwner())) : nullptr;
+    Data.DamageCauser = DamageCauser;
+    const FMulticastScriptDelegate& Delegate = OnPawnDiedDelegate;
+    if (Delegate.IsBound())
+    {
+        UE_LOG(LogFort, Log, TEXT("OnPawnDiedDelegate: %s is out, a bounty waited for it"), *GetName());
+    }
+    Delegate.ProcessMulticastDelegate(PawnDamageInfo.GetStructMemory());
+#endif
+}
+
+AActor* AFortPlayerStateAthena::StoreDeath(AFortPawn* DeadPawn, AController* InstigatedBy)
+{
+#if WITH_SERVER_CODE
+    // Built apart from the stored info and handed whole to the player state's store, as AFortPlayerControllerAthena's
+    // death handler does a player's: the fields it leaves alone are stored as they were.
+    FDeathInfo& StoredDeathInfo = DeathInfo;
+    const uint8_t* const Stored = reinterpret_cast<const uint8_t*>(&StoredDeathInfo);
+    TArray<uint8_t> NewDeathInfo;
+    const int32_t InfoSize = FDeathInfo::StaticStruct()->GetStructureSize();
+    NewDeathInfo.AddUninitialized(InfoSize);
+    FMemory::Memcpy(NewDeathInfo.GetData(), Stored, InfoSize);
+    FDeathInfo& NewInfo = *reinterpret_cast<FDeathInfo*>(NewDeathInfo.GetData());
+    const bool bHasTags = AFortPawn::HasDeathTags();
+    const FGameplayTagContainer NoTags;
+    const FGameplayTagContainer& DamageTags = bHasTags ? static_cast<const FGameplayTagContainer&>(DeadPawn->DeathTags) : NoTags;
+    if (HasToDeathCause())
+    {
+        NewInfo.DeathCause = ToDeathCause(DeadPawn, DamageTags, DeadPawn->bIsDBNO);
+    }
+    // One finished while down is the downer's elimination, as a player's is (the game hands a player's handler the
+    // Downer): the knock stored the downer (0x13A6BE0, FinisherOrDowner and Downer both).
+    const bool bWasKnocked = FDeathInfo::HasInitialized() && StoredDeathInfo.bInitialized && StoredDeathInfo.bDBNO && DeadPawn->bIsDBNO;
+    AActor* const KnockDowner = bWasKnocked ? (FDeathInfo::HasDowner() && StoredDeathInfo.Downer ? static_cast<AActor*>(StoredDeathInfo.Downer) : static_cast<AActor*>(StoredDeathInfo.FinisherOrDowner)) : nullptr;
+    AFortPlayerStateAthena* const InstigatorState = InstigatedBy ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(InstigatedBy->PlayerState))) : nullptr;
+    AActor* Eliminator = KnockDowner ? KnockDowner : reinterpret_cast<AActor*>(InstigatorState);
+    // From 6.20 FinisherOrDowner takes any actor: an instigator without a player state is named by its pawn.
+    if (!Eliminator && InstigatedBy && FDeathInfo::FinisherOrDownerIsAnyActor())
+    {
+        Eliminator = reinterpret_cast<AActor*>(InstigatedBy->GetPawn());
+    }
+    NewInfo.FinisherOrDowner = Eliminator ? Eliminator : reinterpret_cast<AActor*>(this);
+    if (FDeathInfo::HasDowner())
+    {
+        NewInfo.Downer = Eliminator;
+    }
+    NewInfo.bDBNO = false;
+    if (FDeathInfo::HasDistance())
+    {
+        AFortPlayerStateAthena* const EliminatorState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(Eliminator));
+        APawn* const EliminatorPawn = EliminatorState && EliminatorState != this ? reinterpret_cast<APawn*>(EliminatorState->GetCurrentPawn()) : nullptr;
+        NewInfo.Distance = AFortPlayerPawnAthena::GetDeathInfoDistance(DeadPawn, EliminatorPawn, DamageTags);
+    }
+    if (FDeathInfo::HasDeathLocation())
+    {
+        NewInfo.DeathLocation = DeadPawn->GetTransform().GetLocation();
+    }
+    if (FDeathInfo::HasDeathCircumstance() && Natives::AFortPlayerPawnAthena_GetDeathCircumstance)
+    {
+        NewInfo.DeathCircumstance = Natives::AFortPlayerPawnAthena_GetDeathCircumstance(Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(DeadPawn)));
+    }
+    if (FDeathInfo::HasDeathTags() && bHasTags)
+    {
+        // The store copies the tags into the player state's; this raw copy only points at the pawn's for that copy.
+        FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(NewInfo.DeathTags), &DamageTags, sizeof(FGameplayTagContainer));
+    }
+    FGameplayTagContainer FinisherTags;
+    FGameplayTagContainer VictimTags;
+    if (FDeathInfo::HasPawnTags())
+    {
+        AFortPlayerStateAthena* const FinisherState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(Eliminator));
+        FDeathInfo::GetPawnTags(FinisherState && FinisherState != this ? static_cast<AFortPawn*>(FinisherState->GetCurrentPawn()) : Cast<AFortPawn>(reinterpret_cast<UObject*>(Eliminator)), FinisherTags);
+        FDeathInfo::GetPawnTags(DeadPawn, VictimTags);
+        FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(NewInfo.FinisherOrDownerTags), &FinisherTags, sizeof(FGameplayTagContainer));
+        FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(NewInfo.VictimTags), &VictimTags, sizeof(FGameplayTagContainer));
+    }
+    SetDeathInfo(NewInfo);
+
+    AFortPlayerStateAthena* const KillerState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(Eliminator));
+    if (KillerState && KillerState != this)
+    {
+        KillerState->ClientReportKill(this);
+    }
+    BroadcastPawnDied(DeadPawn, KillerState, nullptr, 0.0f);
+    return Eliminator;
+#else
+    return nullptr;
+#endif
+}
+
 void AFortPlayerStateAthena::ClientReportKill(const AFortPlayerStateAthena* Player)
 {
     UFunction* Function = FindStaticFunction_ClientReportKill();
@@ -574,12 +907,28 @@ void AFortPlayerStateAthena::ClientNotifyTournamentStatsFinal()
 bool AFortPlayerStateAthena::TakesMatchEnteredWindow()
 {
     UFunction* Function = FindStaticFunction_ClientNotifyMatchEntered();
-    return Function && Function->FindPropertyByName(FName(L"EventWindowId", FNAME_Find));
+    return Function && (Function->FindPropertyByName(FName(L"EventWindowId", FNAME_Find)) || FEventTournamentIds::StaticStruct());
 }
 
-void AFortPlayerStateAthena::ClientNotifyMatchEntered(const FString& EventId, const FString& EventWindowId)
+void AFortPlayerStateAthena::ClientNotifyMatchEntered(const FString& EventId, const FString& EventWindowId, const FString& EventGroupId)
 {
-    Reflection::FParams Params(FindStaticFunction_ClientNotifyMatchEntered(), true);
+    UFunction* const Function = FindStaticFunction_ClientNotifyMatchEntered();
+    Reflection::FParams Params(Function, true);
+    if (Function && FEventTournamentIds::StaticStruct())
+    {
+        if (FEventTournamentIds* const EventIds = static_cast<FEventTournamentIds*>(Params.GetAddress(L"EventIds")))
+        {
+            EventIds->EventId = EventId;
+            EventIds->WindowId = EventWindowId;
+            EventIds->GroupId = EventGroupId;
+            Params.Call(this);
+        }
+        return;
+    }
+    if (Function && Function->FindPropertyByName(FName(L"EventGroupId", FNAME_Find)))
+    {
+        Params.Set(L"EventGroupId", EventGroupId);
+    }
     if (Params.Set(L"EventId", EventId) && Params.Set(L"EventWindowId", EventWindowId))
     {
         Params.Call(this);
@@ -704,6 +1053,45 @@ void AFortPlayerStateAthena::SetKillScore(int32_t NewKillScore)
     if (ReportedPlayers > 0)
     {
         UE_LOG(LogFortPlayerController, Log, TEXT("Tournament: team %d has %d eliminations, sent to its %d players (ClientReportTeamKill)"), static_cast<int32_t>(Team), TeamKills, ReportedPlayers);
+    }
+}
+
+void AFortPlayerStateAthena::IncrementKillStreak()
+{
+#if WITH_SERVER_CODE
+    // 11.00 has the run (KillStreak, KillStreakHandle) and its window (AFortGameModeAthena::KillStreakTime, the
+    // constructor's 4.5 s, CL-9562734 0x12C97EA), and the XP table's elimination rows read it ("Athena.KillStreak == 2"
+    // for AccoladeId_002_DoubleKill, up to 6). The body is server code no build has (21.40's is `ret 0`, the client's only
+    // writer is the constructor, CL-9562734 0x1383430) and nothing in 21.40 calls it, so Epic's caller is unknown.
+    // Core's: one more and (re)start KillStreakHandle, which runs ResetKillStreak KillStreakTime later. The handle is the
+    // next 8-aligned member after KillStreak (21.40: +0x10AC, +0x10B0; 12.60: +0xE8C, +0xE90).
+    const ptrdiff_t Offset = Natives::AFortPlayerStateAthena_KillStreak;
+    AFortGameModeAthena* const GameMode = Offset > 0 && AFortGameModeAthena::HasKillStreakTime() ? AFortGameModeAthena::GetCurrent(this) : nullptr;
+    UWorld* const World = GameMode ? GetWorld() : nullptr;
+    if (!World)
+    {
+        return;
+    }
+    uint8_t* const State = reinterpret_cast<uint8_t*>(this);
+    int32_t& KillStreak = *reinterpret_cast<int32_t*>(State + Offset);
+    FTimerHandle& KillStreakHandle = *reinterpret_cast<FTimerHandle*>(State + ((Offset + static_cast<ptrdiff_t>(sizeof(int32_t)) + 7) & ~static_cast<ptrdiff_t>(7)));
+    ++KillStreak;
+    const FScalableFloat& Window = GameMode->KillStreakTime;
+    const float Seconds = Window.GetValueAtLevel(0.0f);
+    World->GetTimerManager().SetTimer(KillStreakHandle, FTimerDelegate::CreateUObject(this, &AFortPlayerStateAthena::ResetKillStreak), Seconds, false);
+    if (KillStreak >= 2)
+    {
+        UE_LOG(LogFortPlayerController, Log, TEXT("Kill streak: %s has %d eliminations in a row (each within %g s)"), *GetPlayerName(), KillStreak, Seconds);
+    }
+#endif
+}
+
+void AFortPlayerStateAthena::ResetKillStreak()
+{
+    const ptrdiff_t Offset = Natives::AFortPlayerStateAthena_KillStreak;
+    if (Offset > 0)
+    {
+        *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(this) + Offset) = 0;
     }
 }
 

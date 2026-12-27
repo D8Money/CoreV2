@@ -34,10 +34,12 @@ public:
     // calls InitPlayerState then), so it must be set before the controller finishes spawning.
     DefineBitfieldUProperty(bWantsPlayerState)
     DefineBitfieldUProperty(bStopAILogicOnUnposses)
+    DefineUProperty(UObject*, PerceptionComponent)
 
     // Moves the pawn to Dest; without bUsePathfinding it goes in a straight line (no navigation data needed).
+    // FilterClass: a UNavigationQueryFilter; null is the controller's DefaultNavigationFilterClass.
     EPathFollowingRequestResult::Type MoveToLocation(const FVector& Dest, float AcceptanceRadius = -1.0f, bool bStopOnOverlap = true, bool bUsePathfinding = true,
-        bool bProjectDestinationToNavigation = false, bool bCanStrafe = true, bool bAllowPartialPath = true);
+        bool bProjectDestinationToNavigation = false, bool bCanStrafe = true, bool bAllowPartialPath = true, UClass* FilterClass = nullptr);
     // The point the controller (and its pawn) turns to: UpdateControlRotation aims the control rotation at it each tick.
     void SetFocalPoint(const FVector& FocalPoint);
     void SetFocus(AActor* NewFocus);

@@ -6,7 +6,13 @@
 #include "AI/FortAIDirector.h"
 #include "AI/FortAIEncounterInfo.h"
 #include "AI/Navigation/NavigationSystem.h"
+#include "Algo/Sort.h"
+#include "Athena/AI/AthenaNavSystem.h"
 #include "Athena/AI/FortAthenaAIBotCustomizationData.h"
+#include "Athena/AI/FortAthenaAISpawnerData.h"
+#include "Athena/AI/FortServerBotManagerAthena.h"
+#include "Athena/AthenaMarkerComponent.h"
+#include "Athena/FortAthenaMapInfo.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/Mutators/FortAthenaMutator_Bots.h"
@@ -17,6 +23,8 @@
 #include "Building/BuildingSMActor.h"
 #include "Building/BuildingTrap.h"
 #include "Engine/AssetManager.h"
+#include "Engine/CollisionProfile.h"
+#include "Engine/Console.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/LocalPlayer.h"
@@ -29,6 +37,7 @@
 #include "FortGameState.h"
 #include "FortKismetLibrary.h"
 #include "FortMissionTimerComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -41,27 +50,36 @@
 #include "Items/FortItem.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Kismet/KismetTextLibrary.h"
 #include "Items/FortItemDefinition.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
 #include "Finder.h"
+#include "FortGlobals.h"
 #include "Hooks.h"
 #include "ObjectLayout.h"
 #include "GameThread.h"
 #include "GameplayEffect.h"
+#include "HAL/PlatformFilemanager.h"
+#include "HAL/ThreadHeartBeat.h"
 #include "HAL/UnrealMemory.h"
+#include "IPlatformFilePak.h"
 #include "Math/UnrealMathUtility.h"
 #include "Misc/Char.h"
+#include "Misc/CommandLine.h"
 #include "Misc/CString.h"
 #include "Misc/Optional.h"
+#include "Misc/Parse.h"
 #include "Missions/FortMission.h"
 #include "Missions/FortMissionForceSuccessParams.h"
 #include "Missions/FortMissionInfo.h"
 #include "Missions/FortMissionLibrary.h"
 #include "Missions/FortMissionManager.h"
 #include "Missions/FortObjectiveBase.h"
+#include "Pawns/FortAIPawn.h"
 #include "Pawns/FortPawn.h"
+#include "Pawns/FortPlayerPawn.h"
 #include "Player/ChildCheatManager.h"
 #include "Player/FortCheatManagerMissions.h"
 #include "Player/FortCheatManagerSTW.h"
@@ -610,12 +628,77 @@ static UStaticMesh* ResolveStaticMesh(const FString& InQuery)
     return LoadObject<UStaticMesh>(nullptr, *Query, nullptr, static_cast<uint32_t>(LOAD_NoWarn | LOAD_Quiet));
 }
 
+// The build's pawn Blueprints ("FortAIPawn_Bud"), from the file list of its plugins and Battle Royale's content; Save the
+// World's enemies are left out. By name: anything with a "Pawn" in it, so what loads still has to be one. bOutRead: false where
+// the list can't be read (before 13.00).
+static const TArray<FCheatAsset>& ListPawnBlueprints(bool& bOutRead)
+{
+    static TArray<FCheatAsset> Pawns;
+    static bool bRead = false;
+#if WITH_SERVER_CODE
+    static bool bListed = false;
+    if (!bListed)
+    {
+        bListed = true;
+        const FSlowHeartBeatScope SuspendHeartBeat;
+        TArray<FString> Files;
+        FPakPlatformFile* const PakFile = Finder::ResolvePakPlatformFileMount()
+            ? reinterpret_cast<FPakPlatformFile*>(FPlatformFileManager::Get().FindPlatformFile(FPakPlatformFile::GetTypeName())) : nullptr;
+        for (const wchar_t* Directory : { L"../../../FortniteGame/Plugins/", L"../../../FortniteGame/Content/Athena/" })
+        {
+            bRead = PakFile && PakFile->FindFilesRecursively(Files, Directory, L".uasset") && Files.Num() > 0;
+        }
+        constexpr const wchar_t* ContentFolder = L"/Content/";
+        for (const FString& File : Files)
+        {
+            int32_t Slash = INDEX_NONE;
+            if (!File.FindLastChar(L'/', Slash))
+            {
+                continue;
+            }
+            const FString Name = File.Mid(Slash + 1).Replace(TEXT(".uasset"), TEXT(""), ESearchCase::IgnoreCase);
+            if (!Name.Contains(TEXT("Pawn"), ESearchCase::CaseSensitive))
+            {
+                continue;
+            }
+            // A plugin's content is mounted under the plugin's name: ".../GameFeatures/Buddy/Content/Items/..." is /Buddy/Items/...
+            FString Package = GamePath(File.Replace(TEXT("../../../"), TEXT(""), ESearchCase::CaseSensitive), true);
+            const int32_t Content = File.Find(ContentFolder, ESearchCase::IgnoreCase);
+            if (Content != INDEX_NONE && File.Contains(TEXT("/Plugins/"), ESearchCase::IgnoreCase))
+            {
+                const FString Plugin = File.Left(Content);
+                int32_t PluginSlash = INDEX_NONE;
+                Plugin.FindLastChar(L'/', PluginSlash);
+                Package = TEXT("/") + Plugin.Mid(PluginSlash + 1) + TEXT("/") + File.Mid(Content + static_cast<int32_t>(FCString::Strlen(ContentFolder))).Replace(TEXT(".uasset"), TEXT(""), ESearchCase::IgnoreCase);
+            }
+            Pawns.Add({ Package + TEXT(".") + Name + TEXT("_C"), Name });
+        }
+        UE_LOG(LogFortCheats, Log, TEXT("ListPawnBlueprints: %d of %d files (list read: %d)"), Pawns.Num(), Files.Num(), bRead ? 1 : 0);
+    }
+#endif
+    bOutRead = bRead;
+    return Pawns;
+}
+
+static bool IsNativeClass(const UClass* Class)
+{
+    return Class->GetPathName().StartsWith(TEXT("/Script/"), ESearchCase::CaseSensitive);
+}
+
+static UClass* LoadPawnBlueprint(const FCheatAsset& Asset)
+{
+    UClass* const Class = LoadObject<UClass>(nullptr, *Asset.Path, nullptr, static_cast<uint32_t>(LOAD_NoWarn | LOAD_Quiet));
+    return Class && Class->IsChildOf(APawn::StaticClass()) ? Class : nullptr;
+}
+
 // The actor class SpawnActor names, the way the native Summon finds one (1.7.2 0x1FE9A90, FindObject<UClass>), and
 // loading it when it isn't yet:
 // - a path, "/Script/Engine.StaticMeshActor", "/Game/Building/ActorBlueprints/Containers/Tiered_Chest_6_Parent.Tiered_Chest_6_Parent_C",
 //   or the package alone (".../Tiered_Chest_6_Parent", its _C class), loaded if it isn't;
 // - a loaded class's name, with or without its _C ("StaticMeshActor", "Tiered_Chest_6_Parent");
-// - else part of a loaded actor class's name, the shortest that has it.
+// - else part of a loaded actor class's name, the shortest that has it; where that is a native pawn, the game's Blueprint of
+//   it with the part in its name ("bud": FortAIPawn_Bud, not the FortAIBuddy it derives from, which has no mesh);
+// - else a pawn Blueprint of that whole name that isn't loaded.
 static UClass* ResolveActorClass(const FString& InQuery)
 {
     const FString Query = Unquoted(InQuery);
@@ -701,7 +784,46 @@ static UClass* ResolveActorClass(const FString& InQuery)
             BestLength = ClassName.Len();
         }
     }
-    return Best;
+    bool bListRead = false;
+    if (!Best)
+    {
+        for (const FCheatAsset& Asset : ListPawnBlueprints(bListRead))
+        {
+            if (Asset.Name.Equals(Name, ESearchCase::IgnoreCase) || (Asset.Name + TEXT("_C")).Equals(Name, ESearchCase::IgnoreCase))
+            {
+                return LoadPawnBlueprint(Asset);
+            }
+        }
+        return nullptr;
+    }
+    if (Wanted.IsEmpty() || !IsNativeClass(Best) || !Best->IsChildOf(APawn::StaticClass()))
+    {
+        return Best;
+    }
+    UClass* Blueprint = nullptr;
+    const auto Consider = [&](UClass* Class)
+    {
+        if (Class && Class->IsChildOf(Best) && !IsNativeClass(Class) && !IsLeftoverClass(Class->GetName())
+            && Simplified(Class->GetName()).Contains(Wanted, ESearchCase::CaseSensitive) && (!Blueprint || Class->GetName().Len() < Blueprint->GetName().Len()))
+        {
+            Blueprint = Class;
+        }
+    };
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        Consider(*It);
+    }
+    if (!Blueprint)
+    {
+        for (const FCheatAsset& Asset : ListPawnBlueprints(bListRead))
+        {
+            if (Simplified(Asset.Name).Contains(Wanted, ESearchCase::CaseSensitive))
+            {
+                Consider(LoadPawnBlueprint(Asset));
+            }
+        }
+    }
+    return Blueprint ? Blueprint : Best;
 }
 
 static FString PlayerNameOf(const AController* Controller)
@@ -815,8 +937,9 @@ static constexpr FCoreCheat CoreCheats[] = {
     { L"Weapons", nullptr, L"bloom [on | off]", L"no spread (your game only)", ECheatMode::Both },
     { L"Weapons", nullptr, L"recoil [on | off]", L"no recoil (your game only)", ECheatMode::Both },
     { L"Weapons", nullptr, L"repair [all]", L"full durability", ECheatMode::Both },
-    { L"Movement", L"Teleport", L"teleport", L"to where you look", ECheatMode::Both },
+    { L"Movement", L"Teleport", L"teleport", L"to where you look (tp)", ECheatMode::Both },
     { L"Movement", L"TeleportToLocation", L"teleporttolocation <x> <y> <z>", L"to a location", ECheatMode::Both },
+    { L"Movement", nullptr, L"teleporttomapmarker", L"to your marker on the map", ECheatMode::BattleRoyale },
     { L"Movement", nullptr, L"teleportto <player>", L"next to a player", ECheatMode::Both },
     { L"Movement", nullptr, L"bring <player | all>", L"a player to you", ECheatMode::Both },
     { L"Movement", nullptr, L"tpactor <class or name> [n]", L"onto the nearest such actor", ECheatMode::Both },
@@ -824,6 +947,7 @@ static constexpr FCoreCheat CoreCheats[] = {
     { L"World", L"Summon", L"summon <class>", L"spawn an actor", ECheatMode::Both },
     { L"World", nullptr, L"spawnactor <class | path | LF_name | mesh path> [scale]", L"spawn an actor, an LF_ plot or a static mesh (spawn)", ECheatMode::Both },
     { L"World", nullptr, L"spawnbot [count]", L"Phoebe bots around you, 50 at most (bot; 11.00+)", ECheatMode::BattleRoyale },
+    { L"World", nullptr, L"spawnai [name]", L"a henchman, boss or other AI where you look, by its name or AI spawner data (alone: list some; 12.00+)", ECheatMode::BattleRoyale },
     { L"World", nullptr, L"copytargetpath [class | mesh | name]", L"copy what you look at", ECheatMode::Both },
     { L"World", L"Slomo", L"slomo <speed>", L"game speed, for everyone", ECheatMode::Both },
     { L"World", L"DestroyTarget", L"destroytarget", L"destroy what you look at", ECheatMode::Both },
@@ -977,21 +1101,85 @@ static bool HasCheatFunction(const UClass* Class, FName FunctionName)
     });
 }
 
-void UFortCheatManager::CreateChildCheatManagers()
+void UFortCheatManager::InitCheatManager()
 {
 #if WITH_SERVER_CODE
-    if (!HasChildCheatManagers() || ChildCheatManagers.Num() > 0)
+    InitCheatManagerSuper(this);
+    if (FParse::Param(FCommandLine::Get(), TEXT("BuildFree")))
     {
-        return;
+        BuildFree();
     }
-    for (UClass* ChildClass : ChildCheatManagerClasses())
+    // 21.40 broadcasts the static UFortCheatManager::OnInitializedDelegate here; 12.x has nothing bound to it that Core
+    // can reach (no handler references UFortPlayerSurveyCheatManager), so it isn't resolved.
+    // 21.40 makes UFortCheatManagerCurie only when UCurieGlobals::IsCurieEnabled; no build Core supports has that class.
+    const bool bBROnly = UFortGlobals::IsBROnly();
+    for (const auto& [ChildClassPath, bWanted] : {
+             MakeTuple(L"/Script/FortniteGame.FortCheatManagerSTW", !bBROnly),
+             MakeTuple(L"/Script/FortniteGame.FortCheatManagerAthena", true),
+             MakeTuple(L"/Script/FortniteGame.FortCheatManagerMissions", true),
+             MakeTuple(L"/Script/FortniteGame.FortCheatManager_Affiliation", true),
+             MakeTuple(L"/Script/FortniteGame.FortCheatManager_Quests", true),
+         })
     {
-        if (UObject* Child = NewObject<UObject>(this, ChildClass))
+        UClass* const ChildClass = bWanted ? FindObject<UClass>(nullptr, ChildClassPath) : nullptr;
+        if (UObject* const Child = ChildClass && ChildCheatManagerClasses().Contains(ChildClass) ? NewObject<UObject>(this, ChildClass) : nullptr)
         {
             ChildCheatManagers.Add(Child);
         }
     }
-    UE_LOG(LogFortCheat, Log, TEXT("CreateChildCheatManagers: %s has %d child cheat managers"), *GetName(), ChildCheatManagers.Num());
+    UE_LOG(LogFortCheat, Log, TEXT("InitCheatManager: %s has %d child cheat managers%s"), *GetName(), ChildCheatManagers.Num(), bBROnly ? TEXT(" (Battle Royale only install)") : TEXT(""));
+#endif
+}
+
+void UFortCheatManager::InitCheatManagerHK(UFortCheatManager* This)
+{
+    This->InitCheatManager();
+}
+
+void UFortCheatManager::HookVTables()
+{
+#if WITH_SERVER_CODE
+    UObject* const Default = StaticClass() && HasChildCheatManagers() ? StaticClass()->GetDefaultObject(false) : nullptr;
+    UObject* const CheatManagerDefault = Default ? UCheatManager::StaticClass()->GetDefaultObject(false) : nullptr;
+    if (!CheatManagerDefault || ChildCheatManagerClasses().Num() == 0 || !Finder::ResolveInitCheatManager())
+    {
+        return;
+    }
+    void** const VTable = *reinterpret_cast<void***>(Default);
+    void** const CheatManagerVTable = *reinterpret_cast<void***>(CheatManagerDefault);
+    const int32_t Index = Natives::UCheatManager_InitCheatManagerIndex;
+    if (!Finder::IsStubFunction(reinterpret_cast<uintptr_t>(VTable[Index])))
+    {
+        UE_LOG(LogFortCheat, Log, TEXT("Finder: UFortCheatManager::InitCheatManager (slot 0x%X) is native in this build"), Index);
+        return;
+    }
+    InitCheatManagerSuper = reinterpret_cast<decltype(InitCheatManagerSuper)>(CheatManagerVTable[Index]);
+    Hooks::SwapVTable(L"UFortCheatManager::InitCheatManager", VTable, Index, reinterpret_cast<void*>(&InitCheatManagerHK));
+    UE_LOG(LogFortCheat, Log, TEXT("Finder: UFortCheatManager::InitCheatManager (slot 0x%X) is stripped, restored: each cheat manager makes its child cheat managers"), Index);
+#endif
+}
+
+void UFortCheatManager::CreateChildCheatManagers()
+{
+#if WITH_SERVER_CODE
+    if (!HasChildCheatManagers())
+    {
+        return;
+    }
+    int32_t Created = 0;
+    for (UClass* ChildClass : ChildCheatManagerClasses())
+    {
+        const bool bHasOne = ChildCheatManagers.ContainsByPredicate([ChildClass](const UObject* Child) { return Child && Child->GetClass() == ChildClass; });
+        if (UObject* const Child = bHasOne ? nullptr : NewObject<UObject>(this, ChildClass))
+        {
+            ChildCheatManagers.Add(Child);
+            ++Created;
+        }
+    }
+    if (Created > 0)
+    {
+        UE_LOG(LogFortCheat, Log, TEXT("CreateChildCheatManagers: %s has %d child cheat managers (%d made here)"), *GetName(), ChildCheatManagers.Num(), Created);
+    }
 #endif
 }
 
@@ -1153,9 +1341,9 @@ void UFortCheatManager::SpawnPickup(const FString& Arguments)
         {
             DropEntry->LoadFullClip();
         }
-        AFortPickup* Pickup = PlayerController->TossDropPickup(*DropEntry);
+        const AActor* const Dropped = PlayerController->TossDropPickup(*DropEntry);
         EntryStruct->DestroyStruct(DropEntry);
-        if (!Pickup)
+        if (!Dropped)
         {
             Reply(FString::Printf(TEXT("Couldn't spawn %s"), *ItemDefinition->GetName()));
             return;
@@ -2105,14 +2293,44 @@ void UFortCheatManager::SpawnActor(const FString& Arguments)
         return;
     }
 
-    // In front of the player, a pawn standing as they do and anything else on the floor there (#147: at the player's
-    // feet it hung in the air past a ramp or a cliff edge), facing the way they face. A pawn moves up out of what it
-    // would stand in.
+    // In front of the player, a pawn at their height and anything else on the floor there (#147: at the player's feet it
+    // hung in the air past a ramp or a cliff edge), facing the way they face. A pawn moves up out of what it would stand
+    // in, but not out of a hill: the landscape has no inside, so one put under it falls through the world.
     const bool bPawn = Class->IsChildOf(APawn::StaticClass());
     FVector PawnOrigin;
     FVector PawnExtent;
     Pawn->GetActorBounds(true, PawnOrigin, PawnExtent);
-    // The floor under a point, traced down from the player's head height; their feet's height if there is none.
+    // Distance in front of the player, or Clearance short of the wall or hill that is nearer; where that leaves no room
+    // beside them, to a side or behind them.
+    const auto WithinReach = [&](float Distance, float Clearance, const TArray<AActor*>& Ignored)
+    {
+        FVector Best = InFrontOf(Pawn, 0.0f);
+        float BestRoom = -1.0f;
+        for (const float Turn : { 0.0f, 90.0f, -90.0f, 180.0f })
+        {
+            const FVector Direction = FRotator(0.0f, Pawn->GetActorRotation().Yaw + Turn, 0.0f).Vector();
+            float Room = Distance;
+            FVector Hit;
+            if (UKismetSystemLibrary::LineTraceSingle(Pawn, PawnOrigin, PawnOrigin + Direction * (Distance + Clearance), 0, false, true, Hit, Ignored))
+            {
+                Room = FMath::Max((Hit - PawnOrigin).Size() - Clearance, 0.0f);
+            }
+            if (Room > BestRoom)
+            {
+                Best = InFrontOf(Pawn, 0.0f) + Direction * Room;
+                BestRoom = Room;
+            }
+            // The player's own capsule is about 42 wide.
+            if (Room >= Distance || Room >= Clearance + 50.0f)
+            {
+                break;
+            }
+        }
+        return Best;
+    };
+    constexpr float WallClearance = 100.0f;
+    // The floor under a point, traced down from the player's head height; their feet's height if there is none. Inside a hill
+    // there is none either, so then the floor short of it.
     const auto OnFloor = [&](FVector At)
     {
         if (PawnExtent.Z > 0.0f)
@@ -2120,14 +2338,36 @@ void UFortCheatManager::SpawnActor(const FString& Arguments)
             At.Z = PawnOrigin.Z - PawnExtent.Z;
         }
         FVector Floor;
-        if (UKismetSystemLibrary::LineTraceSingle(Pawn, FVector(At.X, At.Y, PawnOrigin.Z + PawnExtent.Z), FVector(At.X, At.Y, At.Z - 100000.0f), 0, false, true, Floor))
+        const FVector Short = WithinReach(300.0f, WallClearance, {});
+        for (const FVector& Point : { At, FVector(Short.X, Short.Y, At.Z) })
         {
-            At.Z = Floor.Z;
+            if (UKismetSystemLibrary::LineTraceSingle(Pawn, FVector(Point.X, Point.Y, PawnOrigin.Z + PawnExtent.Z), FVector(Point.X, Point.Y, Point.Z - 100000.0f), 0, false, true, Floor))
+            {
+                return FVector(Point.X, Point.Y, Floor.Z);
+            }
         }
         return At;
     };
+    // A character stands by its own capsule, whose size also says how far out it goes: its bounds take trigger volumes in
+    // (Bud the Mushroom's 3 m dance radius put him 5.7 m out, under any ground that rises).
+    const ACharacter* const CharacterDefault = Class->IsChildOf(ACharacter::StaticClass()) ? static_cast<const ACharacter*>(Class->GetDefaultObject()) : nullptr;
+    const float HalfHeight = CharacterDefault ? CharacterDefault->GetDefaultHalfHeight() * Scale3D.Z : 0.0f;
     FVector Location = InFrontOf(Pawn, 300.0f);
-    if (!bPawn)
+    if (HalfHeight > 0.0f)
+    {
+        const UCapsuleComponent* const Capsule = CharacterDefault->CapsuleComponent;
+        const float Radius = Capsule->GetScaledCapsuleRadius() * FMath::Max(Scale3D.X, Scale3D.Y);
+        Location = WithinReach(FMath::Max(300.0f, Radius + 150.0f), Radius + 10.0f, {});
+        const float Feet = PawnExtent.Z > 0.0f ? PawnOrigin.Z - PawnExtent.Z : Location.Z;
+        FVector Floor;
+        const bool bFloor = UKismetSystemLibrary::LineTraceSingle(Pawn, FVector(Location.X, Location.Y, PawnOrigin.Z), FVector(Location.X, Location.Y, Feet), 0, false, true, Floor);
+        Location.Z = (bFloor ? Floor.Z : Feet) + HalfHeight + 2.0f;
+    }
+    else if (bPawn)
+    {
+        Location = WithinReach(300.0f, WallClearance, {});
+    }
+    else
     {
         Location = OnFloor(Location);
     }
@@ -2172,7 +2412,7 @@ void UFortCheatManager::SpawnActor(const FString& Arguments)
     }
 
     const bool bScaled = Actor->GetRootComponent() != nullptr;
-    if (bScaled)
+    if (bScaled && HalfHeight <= 0.0f)
     {
         // Something bigger than the 300 units in front moves out until it clears the player. A root that can't move
         // (static mobility) is spawned again there instead; nothing has replicated it yet.
@@ -2183,7 +2423,7 @@ void UFortCheatManager::SpawnActor(const FString& Arguments)
         const float Distance = Radius + 150.0f;
         if (Distance > 300.0f && Radius < 50000.0f)
         {
-            const FVector Center = InFrontOf(Pawn, Distance);
+            const FVector Center = bPawn ? WithinReach(Distance, WallClearance, { Actor }) : InFrontOf(Pawn, Distance);
             const FVector ActorLocation = Actor->GetTransform().GetLocation();
             const FVector Clear(Center.X - (Origin.X - ActorLocation.X), Center.Y - (Origin.Y - ActorLocation.Y), ActorLocation.Z);
             if (!Actor->SetActorLocation(Clear, false, true))
@@ -2199,9 +2439,10 @@ void UFortCheatManager::SpawnActor(const FString& Arguments)
 
     // A plot (an LF_ Blueprint, #677) streams its level in on its own when the world manager updates the world's building
     // actors (the plot's PostUpdate); one placed now has missed that, so it picks and streams its level here, where it
-    // finally stands (the clients stream the same level themselves from LevelToStream).
+    // finally stands (the clients stream the same level themselves from LevelToStream). 1.7.2 and 1.8 have no
+    // LevelStreamInfo, and reading it would end the server; there the plot stays without its level.
     FString StreamedLevel;
-    if (ABuildingFoundation::StaticClass() && Actor->IsA(ABuildingFoundation::StaticClass()))
+    if (ABuildingFoundation::HasLevelStreamInfo() && Actor->IsA(ABuildingFoundation::StaticClass()))
     {
         ABuildingFoundation* Foundation = static_cast<ABuildingFoundation*>(Actor);
         if (!Foundation->bConditionalFoundation && !Foundation->LevelStreamInfo)
@@ -2848,6 +3089,111 @@ void UFortCheatManager::TeleportTo(const FString& Arguments)
 #endif
 }
 
+bool UFortCheatManager::HasTeleportToMapMarker()
+{
+    return FindStaticFunction_TeleportToMapMarker() || AFortPlayerControllerAthena::HasTeleportToMapMarker();
+}
+
+void UFortCheatManager::TeleportToMapMarker()
+{
+    // Typed without "cheat": a client asks its server, as Fly does. By the controller's role: UNetDriver::GetNetMode is
+    // resolved on the server only (ResolveNetMode).
+    AFortPlayerController* const Player = GetPlayerController();
+    if (Player && static_cast<ENetRole>(Player->Role) != ROLE_Authority)
+    {
+        Player->ServerCheat(TEXT("TeleportToMapMarker"));
+        return;
+    }
+#if WITH_SERVER_CODE
+    // 21.40's (0x14AAF42E0): an AFortPlayerControllerAthena's MarkerComponent, its GetCurrentLocationMarker and that
+    // marker's GetCurrentPosition; what it did with the position is compiled out there too. Every build's exec jumps to the
+    // shared empty function (8.51 0xA40010, 12.00 0xD49F50, 14.10 0xA51C30). Best guess at the rest: the height is what a
+    // trace from above the island hits, as a marker placed on the map has none worth trusting.
+    AFortPlayerController* PlayerController = GetPlayerController();
+    AFortPlayerControllerAthena* AthenaController = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(PlayerController));
+    if (!AthenaController)
+    {
+        Reply(TEXT("TeleportToMapMarker needs Battle Royale"));
+        return;
+    }
+    APawn* Pawn = LivePawnOf(PlayerController);
+    if (!Pawn)
+    {
+        Reply(TEXT("You have no pawn to teleport (dead, or in the aircraft)"));
+        return;
+    }
+    const TOptional<FVector> Marker = AthenaController->GetMapMarkerPosition();
+    if (!Marker.IsSet())
+    {
+        Reply(TEXT("You have no marker on the map: place one first"));
+        return;
+    }
+
+    // Simple collision, which the pawn stands on, not a tree's leaves. From Chapter 2 a water body doesn't block the
+    // Visibility trace, which goes on to its bed: the higher of the two.
+    const FVector Position = Marker.GetValue();
+    const FVector Top(Position.X, Position.Y, FMath::Max(30000.0f, Position.Z + 5000.0f));
+    const FVector Bottom(Position.X, Position.Y, -50000.0f);
+    FVector Floor;
+    bool bFloor = UKismetSystemLibrary::LineTraceSingle(Pawn, Top, Bottom, 0, false, true, Floor);
+    const uint8_t WaterTraceType = AFortAthenaMapInfo::GetWaterTraceType();
+    FVector Surface;
+    const bool bWater = WaterTraceType != UCollisionProfile::TraceTypeQuery_MAX && UKismetSystemLibrary::LineTraceSingle(Pawn, Top, Bottom, WaterTraceType, false, true, Surface)
+        && (!bFloor || Surface.Z > Floor.Z);
+    if (bWater)
+    {
+        Floor = Surface;
+        bFloor = true;
+    }
+    if (!bFloor)
+    {
+        Reply(FString::Printf(TEXT("There's no ground at your marker (X=%.0f Y=%.0f)"), Position.X, Position.Y));
+        return;
+    }
+
+    // Out of the vehicle first: its seat holds the pawn.
+    AFortPlayerPawn* const PlayerPawn = Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(Pawn));
+    AActor* const Vehicle = PlayerPawn ? PlayerPawn->GetVehicleActor() : nullptr;
+    if (Vehicle)
+    {
+        PlayerPawn->ServerOnExitVehicle();
+        if (PlayerPawn->GetVehicleActor())
+        {
+            Reply(TEXT("Can't teleport: you can't leave your vehicle here"));
+            return;
+        }
+    }
+    // A fall or a skydive ends here: its speed would count as the landing's.
+    ACharacter* const Character = Cast<ACharacter>(reinterpret_cast<UObject*>(Pawn));
+    if (UCharacterMovementComponent* const Movement = Character ? static_cast<UCharacterMovementComponent*>(Character->CharacterMovement) : nullptr)
+    {
+        Movement->Velocity = FVector(0.0f, 0.0f, 0.0f);
+    }
+
+    FVector PawnOrigin;
+    FVector PawnExtent;
+    Pawn->GetActorBounds(true, PawnOrigin, PawnExtent);
+    const float FeetOffset = PawnExtent.Z > 0.0f ? Pawn->GetTransform().GetLocation().Z - (PawnOrigin.Z - PawnExtent.Z) : 90.0f;
+    const FRotator Rotation = Pawn->GetActorRotation();
+    bool bTeleported = false;
+    for (int32_t Attempt = 0; Attempt < 4 && !bTeleported; ++Attempt)
+    {
+        bTeleported = Pawn->TeleportTo(FVector(Floor.X, Floor.Y, Floor.Z + FeetOffset + 2.0f + 100.0f * static_cast<float>(Attempt)), Rotation);
+    }
+    if (!bTeleported)
+    {
+        Reply(TEXT("Can't teleport to your marker: there's no room there"));
+        return;
+    }
+    // The owning client learns of a server teleport only from its next move's correction (#1089).
+    const FVector Location = Pawn->GetTransform().GetLocation();
+    PlayerController->ClientSetLocation(Location, PlayerController->GetControlRotation());
+    UE_LOG(LogFortCheats, Log, TEXT("TeleportToMapMarker: %s to X=%.1f Y=%.1f Z=%.1f (marker X=%.1f Y=%.1f Z=%.1f, floor Z=%.1f, water %d, out of %s)"), *GetNameSafe(PlayerController),
+        Location.X, Location.Y, Location.Z, Position.X, Position.Y, Position.Z, Floor.Z, bWater ? 1 : 0, Vehicle ? *GetNameSafe(Vehicle) : TEXT("no vehicle"));
+    Reply(TEXT("Teleported to your map marker"));
+#endif
+}
+
 void UFortCheatManager::SpawnBot(const FString& Arguments)
 {
 #if WITH_SERVER_CODE
@@ -2926,7 +3272,7 @@ void UFortCheatManager::SpawnBot(const FString& Arguments)
         {
             BotData->PawnClass = Item->PlayerBotPawn;
             BotData->bOverrideSkillLevel = true;
-            BotData->SkillLevel = Item->Skill;
+            BotData->SkillLevel = Item->GetSkill();
             BotData->bOverrideSkillSets = true;
             if (UFortAthenaAIBotCustomizationData::HasSkillSetOverrideClasses())
             {
@@ -3003,6 +3349,486 @@ void UFortCheatManager::SpawnBot(const FString& Arguments)
 #endif
 }
 
+#if WITH_SERVER_CODE
+// ---- "cheat spawnai" (#1238) ---------------------------------------------------------------------------------------
+
+// What an AI is spawned from: from 13.00 a UFortAthenaAISpawnerData class (SpawnAI), on 12.x a
+// UFortAthenaAIBotCustomizationData asset (SpawnBot; 12.50 to 12.61's AISpawnerData is only a wrapper around one).
+struct FCheatAISpawnerData
+{
+    // Without the class's _C ("BP_AIBotSpawnerData_Gasket_MangAlpha").
+    FString Name;
+    FString Path;
+};
+
+static void AddAISpawnerData(TArray<FCheatAISpawnerData>& SpawnerData, FString Path)
+{
+    int32_t Separator = INDEX_NONE;
+    if (!Path.FindLastChar(L'.', Separator))
+    {
+        return;
+    }
+    FString Name = Path.Mid(Separator + 1);
+    if (UFortAthenaAISpawnerData::HasCreateComponentListFromClass())
+    {
+        // The asset registry names the blueprint or its class.
+        if (Name.EndsWith(TEXT("_C"), ESearchCase::CaseSensitive))
+        {
+            Name = Name.LeftChop(2);
+        }
+        else
+        {
+            Path += TEXT("_C");
+        }
+    }
+    if (!IsLeftoverClass(Name) && !SpawnerData.ContainsByPredicate([&Path](const FCheatAISpawnerData& Known) { return Known.Path.Equals(Path, ESearchCase::IgnoreCase); }))
+    {
+        SpawnerData.Add({ Name, Path });
+    }
+}
+
+// The build's, by name: the asset manager's "AISpawnerData" and whatever is loaded, a game feature plugin's included.
+static TArray<FCheatAISpawnerData> ListAISpawnerData()
+{
+    TArray<FCheatAISpawnerData> SpawnerData;
+    if (UFortAthenaAISpawnerData::HasCreateComponentListFromClass())
+    {
+        for (const FCheatAsset& Asset : ListAssets({ L"AISpawnerData" }))
+        {
+            AddAISpawnerData(SpawnerData, Asset.Path);
+        }
+        for (TObjectIterator<UClass> It; It; ++It)
+        {
+            if (It->IsChildOf(UFortAthenaAISpawnerData::StaticClass()) && !It->GetPathName().StartsWith(TEXT("/Script/"), ESearchCase::CaseSensitive))
+            {
+                AddAISpawnerData(SpawnerData, It->GetPathName());
+            }
+        }
+    }
+    else
+    {
+        // No asset manager type has the 12.x ones: the henchmen's and bosses' are in one folder, the others are only known once loaded.
+        static TArray<FString> Files;
+        static bool bListed = false;
+        if (!bListed)
+        {
+            bListed = true;
+            FPakPlatformFile* const PakFile = Finder::ResolvePakPlatformFileMount()
+                ? reinterpret_cast<FPakPlatformFile*>(FPlatformFileManager::Get().FindPlatformFile(FPakPlatformFile::GetTypeName())) : nullptr;
+            if (PakFile)
+            {
+                PakFile->FindFilesRecursively(Files, L"../../../FortniteGame/Content/Athena/AI/MANG/BotData/", L".uasset");
+            }
+        }
+        for (const FString& File : Files)
+        {
+            const FString Package = GamePath(File.Replace(TEXT("../../../"), TEXT(""), ESearchCase::CaseSensitive), true);
+            int32_t Slash = INDEX_NONE;
+            if (Package.FindLastChar(L'/', Slash))
+            {
+                AddAISpawnerData(SpawnerData, Package + TEXT(".") + Package.Mid(Slash + 1));
+            }
+        }
+        for (TObjectIterator<UFortAthenaAIBotCustomizationData> It(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)); It; ++It)
+        {
+            // Not the copy a bots mutator or a spawner made for itself.
+            const FString Path = reinterpret_cast<UObject*>(*It)->GetPathName();
+            if (Path.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive) && !Path.Contains(TEXT(":"), ESearchCase::CaseSensitive))
+            {
+                AddAISpawnerData(SpawnerData, Path);
+            }
+        }
+    }
+    Algo::Sort(SpawnerData, [](const FCheatAISpawnerData& A, const FCheatAISpawnerData& B) { return _wcsicmp(*A.Name, *B.Name) < 0; });
+    return SpawnerData;
+}
+
+static UObject* LoadAISpawnerData(const FCheatAISpawnerData& SpawnerData)
+{
+    if (!UFortAthenaAISpawnerData::HasCreateComponentListFromClass())
+    {
+        return reinterpret_cast<UObject*>(LoadObject<UFortAthenaAIBotCustomizationData>(nullptr, *SpawnerData.Path));
+    }
+    UClass* const Class = LoadObject<UClass>(nullptr, *SpawnerData.Path);
+    return Class && Class->IsChildOf(UFortAthenaAISpawnerData::StaticClass()) ? Class : nullptr;
+}
+
+// The name players see over the AI: its FortBotNameSettings' OverrideName, on the spawner data's gameplay component (13.00+)
+// or the bot data. Empty where it is named another way (a player bot's, or its outfit's).
+static FString AIDisplayName(UObject* SpawnerData)
+{
+    const auto ReadObject = [](UObject* Container, const wchar_t* Name) -> UObject*
+    {
+        UProperty* const Property = Container ? FindReflected(Container->GetClass(), Name, static_cast<EClassCastFlags>(CASTCLASS_UObjectProperty | CASTCLASS_UClassProperty)) : nullptr;
+        return Property ? *Property->ContainerPtrToValuePtr<UObject*>(Container) : nullptr;
+    };
+    UObject* NameSettings = nullptr;
+    if (UClass* const Class = Cast<UClass>(SpawnerData))
+    {
+        UClass* const GameplayComponent = Cast<UClass>(ReadObject(Class->GetDefaultObject(), L"GameplayComponent"));
+        NameSettings = GameplayComponent ? ReadObject(GameplayComponent->GetDefaultObject(), L"NameSettings") : nullptr;
+    }
+    else
+    {
+        NameSettings = ReadObject(SpawnerData, L"BotNameSettings");
+    }
+    constexpr uint8_t Custom = 3; // EBotNamingMode
+    UProperty* const NamingMode = NameSettings ? NameSettings->GetClass()->FindPropertyByName(FName(L"NamingMode", FNAME_Find)) : nullptr;
+    UProperty* const OverrideName = NameSettings ? NameSettings->GetClass()->FindPropertyByName(FName(L"OverrideName", FNAME_Find)) : nullptr;
+    if (!NamingMode || !OverrideName || OverrideName->ElementSize != static_cast<int32_t>(sizeof(FText)) || *NamingMode->ContainerPtrToValuePtr<uint8_t>(NameSettings) != Custom)
+    {
+        return FString();
+    }
+    const FText& Name = *OverrideName->ContainerPtrToValuePtr<FText>(NameSettings);
+    return Name.HasTextData() ? UKismetTextLibrary::Conv_TextToString(Name) : FString();
+}
+
+// The ones Query means, by the first of these that finds any: the name or path; the end of the name ("MangAlpha", "Date_AR");
+// the displayed name ("Shadow Midas"), which loads them all; a part of either name. OutDisplayNames is filled along with the
+// names read, by the index in SpawnerData.
+static TArray<int32_t> FindAISpawnerData(const TArray<FCheatAISpawnerData>& SpawnerData, const FString& Query, TMap<int32_t, FString>& OutDisplayNames)
+{
+    TArray<int32_t> Found;
+    const FString Wanted = Query.EndsWith(TEXT("_C"), ESearchCase::IgnoreCase) ? Query.LeftChop(2) : Query;
+    for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+    {
+        const FCheatAISpawnerData& Data = SpawnerData[Index];
+        int32_t Dot = INDEX_NONE;
+        Data.Path.FindLastChar(L'.', Dot);
+        if (Data.Name.Equals(Wanted, ESearchCase::IgnoreCase) || Data.Path.Equals(Query, ESearchCase::IgnoreCase) || Data.Path.Left(Dot).Equals(Query, ESearchCase::IgnoreCase)
+            || (Data.Path.Left(Dot) + TEXT(".") + Data.Name).Equals(Wanted, ESearchCase::IgnoreCase))
+        {
+            Found.Add(Index);
+        }
+    }
+    const FString Ending = TEXT("_") + Wanted.Replace(TEXT(" "), TEXT("_"), ESearchCase::CaseSensitive);
+    if (Found.Num() == 0)
+    {
+        for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+        {
+            if (SpawnerData[Index].Name.EndsWith(*Ending, ESearchCase::IgnoreCase))
+            {
+                Found.Add(Index);
+            }
+        }
+    }
+    const FString WantedSimplified = Simplified(Wanted);
+    if (Found.Num() > 0 || WantedSimplified.IsEmpty())
+    {
+        return Found;
+    }
+
+    {
+        const FSlowHeartBeatScope SuspendHeartBeat;
+        for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+        {
+            OutDisplayNames.Add(Index, AIDisplayName(LoadAISpawnerData(SpawnerData[Index])));
+        }
+    }
+    // The classes the others derive from carry placeholder names and gear: only by their own name.
+    const auto IsBase = [&SpawnerData](int32_t Index) { return SpawnerData[Index].Name.EndsWith(TEXT("_Base"), ESearchCase::IgnoreCase); };
+    for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+    {
+        if (!IsBase(Index) && Simplified(OutDisplayNames.FindChecked(Index)).Equals(WantedSimplified, ESearchCase::CaseSensitive))
+        {
+            Found.Add(Index);
+        }
+    }
+    if (Found.Num() > 0)
+    {
+        return Found;
+    }
+    for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+    {
+        if (!IsBase(Index) && (Simplified(SpawnerData[Index].Name).Contains(WantedSimplified, ESearchCase::CaseSensitive)
+            || Simplified(OutDisplayNames.FindChecked(Index)).Contains(WantedSimplified, ESearchCase::CaseSensitive)))
+        {
+            Found.Add(Index);
+        }
+    }
+    return Found;
+}
+
+// The AI pawn Blueprints Query means, for AI that have no spawner data (Bud the Mushroom, whose spawner names his pawn): the
+// whole name, else the end of it ("bud"), else a part.
+static TArray<UClass*> FindAIPawnClasses(const FString& Query, bool& bOutListRead)
+{
+    TArray<UClass*> Found;
+    const FString Wanted = Simplified(Query.EndsWith(TEXT("_C"), ESearchCase::IgnoreCase) ? Query.LeftChop(2) : Query);
+    const TArray<FCheatAsset>& Listed = ListPawnBlueprints(bOutListRead);
+    if (Wanted.IsEmpty() || !AFortAIPawn::StaticClass())
+    {
+        return Found;
+    }
+    int32_t FoundScore = 0;
+    const auto Consider = [&](const FString& Name, const auto& GetClass)
+    {
+        const FString Candidate = Simplified(Name);
+        const int32_t Score = Candidate.Equals(Wanted, ESearchCase::CaseSensitive) ? 3 : Candidate.EndsWith(*Wanted, ESearchCase::CaseSensitive) ? 2
+            : Candidate.Contains(Wanted, ESearchCase::CaseSensitive) ? 1 : 0;
+        UClass* const Class = Score > 0 && Score >= FoundScore ? GetClass() : nullptr;
+        if (!Class || !Class->IsChildOf(AFortAIPawn::StaticClass()) || IsNativeClass(Class) || IsLeftoverClass(Class->GetName()) || Found.Contains(Class))
+        {
+            return;
+        }
+        if (Score > FoundScore)
+        {
+            Found.Reset();
+            FoundScore = Score;
+        }
+        Found.Add(Class);
+    };
+    const FSlowHeartBeatScope SuspendHeartBeat;
+    for (const FCheatAsset& Asset : Listed)
+    {
+        Consider(Asset.Name, [&Asset]() { return LoadPawnBlueprint(Asset); });
+    }
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        UClass* const Class = *It;
+        if (Class->IsChildOf(AFortAIPawn::StaticClass()) && Class->GetName().EndsWith(TEXT("_C"), ESearchCase::CaseSensitive))
+        {
+            Consider(Class->GetName().LeftChop(2), [Class]() { return Class; });
+        }
+    }
+    return Found;
+}
+
+// UAIBlueprintHelperLibrary::SpawnAIFromClass, with the pawn's own behaviour tree: how Bud's spawner makes him. He comes with his
+// controller; his tree runs once he is fed.
+static APawn* SpawnAIFromClass(UWorld* World, UClass* PawnClass, const FVector& Location, const FRotator& Rotation)
+{
+    static UClass* const HelperClass = FindObject<UClass>(nullptr, L"/Script/AIModule.AIBlueprintHelperLibrary");
+    UObject* const Helper = HelperClass ? HelperClass->GetDefaultObject() : nullptr;
+    UFunction* const Function = Helper ? Helper->FindFunction(FName(L"SpawnAIFromClass", FNAME_Find)) : nullptr;
+    if (!Function)
+    {
+        return nullptr;
+    }
+    Reflection::FParams Params(Function, true);
+    Params.Set(L"WorldContextObject", reinterpret_cast<UObject*>(World));
+    Params.Set(L"PawnClass", PawnClass);
+    UObject* const PawnDefault = PawnClass->GetDefaultObject();
+    if (UProperty* const BehaviorTree = PawnClass->FindPropertyByName(FName(L"BehaviorTree", FNAME_Find)))
+    {
+        Params.Set(L"BehaviorTree", *BehaviorTree->ContainerPtrToValuePtr<UObject*>(PawnDefault));
+    }
+    Params.Set(L"Location", Location);
+    Params.Set(L"Rotation", Rotation);
+    Params.Set(L"bNoCollisionFail", true);
+    return Params.Call(Helper) ? Params.Take<APawn*>(L"ReturnValue") : nullptr;
+}
+
+// The ground where the player looks, up to 100 m away; a wall brings it to the wall's foot on the player's side.
+static bool GroundLookedAt(AFortPlayerController* PlayerController, APawn* Pawn, FVector& OutGround)
+{
+    constexpr float Reach = 10000.0f;
+    constexpr float NothingHit = 1000.0f;
+    constexpr float WallClearance = 100.0f;
+    TArray<AActor*> Ignored;
+    AFortPlayerPawn* const PlayerPawn = Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(Pawn));
+    if (AActor* const Vehicle = PlayerPawn ? PlayerPawn->GetVehicleActor() : nullptr)
+    {
+        Ignored.Add(Vehicle);
+    }
+    // The server has no camera of the player's (GetPlayerViewPoint's cache is the client's): from the pawn's head, the way
+    // their moves say they look.
+    FVector Origin;
+    FVector Extent;
+    Pawn->GetActorBounds(true, Origin, Extent);
+    const FVector Head(Origin.X, Origin.Y, Origin.Z + Extent.Z);
+    const FVector Direction = PlayerController->GetControlRotation().Vector();
+    FVector Hit;
+    FVector Normal(0.0f, 0.0f, 1.0f);
+    UObject* HitActor = nullptr;
+    UObject* HitComponent = nullptr;
+    const bool bHit = UKismetSystemLibrary::LineTraceSingle(Pawn, Head, Head + Direction * Reach, 0, false, true, Hit, HitActor, HitComponent, &Normal, Ignored);
+    if (!bHit)
+    {
+        Hit = Head + Direction * NothingHit;
+    }
+    else if (Normal.Z < 0.7f)
+    {
+        Hit = Hit + Normal * WallClearance;
+    }
+    return UKismetSystemLibrary::LineTraceSingle(Pawn, Hit + FVector(0.0f, 0.0f, 100.0f), Hit - FVector(0.0f, 0.0f, 100000.0f), 0, false, true, OutGround, Ignored);
+}
+
+// 12.x's henchmen take their faction's outfit from their spawner (BP_MANG_Spawner's SpawnerFactionTag): the nearest one's.
+static FGameplayTag NearestSpawnerFactionTag(const UWorld* World, const FVector& Location)
+{
+    FGameplayTag Tag;
+    UClass* const SpawnerClass = FindObject<UClass>(ANY_PACKAGE, L"BP_MANG_Spawner_C");
+    UProperty* const FactionTag = FindReflected(SpawnerClass, L"SpawnerFactionTag", CASTCLASS_UStructProperty);
+    if (!FactionTag || FactionTag->ElementSize != static_cast<int32_t>(sizeof(FGameplayTag)))
+    {
+        return Tag;
+    }
+    float Nearest = 0.0f;
+    for (AActor* const Spawner : UGameplayStatics::GetAllActorsOfClass(World, SpawnerClass))
+    {
+        const float Distance = (Spawner->GetTransform().GetLocation() - Location).Size();
+        if (Tag.TagName.IsNone() || Distance < Nearest)
+        {
+            Tag = *FactionTag->ContainerPtrToValuePtr<FGameplayTag>(Spawner);
+            Nearest = Distance;
+        }
+    }
+    return Tag;
+}
+#endif
+
+void UFortCheatManager::SpawnAI(const FString& Arguments)
+{
+#if WITH_SERVER_CODE
+    // 21.40's cheat managers have nothing for it: UFortCheatManager_LivingWorldManager's LivingWorldManagerSpawn(FString
+    // EventDataName) and its SpawnAtLocation are the nearest, by the living world's events, whose bodies (0x1448464e0,
+    // 0x144846500; 14.40's exec 0xA8CC00) are compiled out.
+    constexpr int32_t MaxListed = 20;
+    const bool bSpawnerData = UFortAthenaAISpawnerData::HasCreateComponentListFromClass() && UFortServerBotManagerAthena::HasSpawnAI();
+    if (!bSpawnerData && !(UFortServerBotManagerAthena::HasSpawnBot() && UFortAthenaAIBotCustomizationData::IsAvailable()))
+    {
+        Reply(TEXT("This build has no AI spawner data: spawnai needs 12.00 or later"));
+        return;
+    }
+    AFortPlayerController* const PlayerController = GetPlayerController();
+    if (!AFortGameModeAthena::GetCurrent(PlayerController))
+    {
+        Reply(TEXT("spawnai is for Battle Royale (Save the World's is spawnaigroup)"));
+        return;
+    }
+    const TArray<FCheatAISpawnerData> SpawnerData = ListAISpawnerData();
+    if (SpawnerData.Num() == 0)
+    {
+        Reply(TEXT("No AI spawner data was found in this build"));
+        return;
+    }
+    TMap<int32_t, FString> DisplayNames;
+    const auto ReplyList = [&](const TArray<int32_t>& Indices)
+    {
+        for (int32_t Listed = 0; Listed < Indices.Num() && Listed < MaxListed; ++Listed)
+        {
+            const FCheatAISpawnerData& Data = SpawnerData[Indices[Listed]];
+            const FString* const Known = DisplayNames.Find(Indices[Listed]);
+            const FString DisplayName = Known ? *Known : AIDisplayName(FindObject<UObject>(nullptr, *Data.Path));
+            Reply(DisplayName.IsEmpty() ? FString::Printf(TEXT("  %s"), *Data.Name) : FString::Printf(TEXT("  %s (%s)"), *Data.Name, *DisplayName));
+        }
+        if (Indices.Num() > MaxListed)
+        {
+            Reply(FString::Printf(TEXT("  and %d more"), Indices.Num() - MaxListed));
+        }
+    };
+
+    const FString Query = Trim(Unquoted(Trim(Arguments)));
+    if (Query.IsEmpty())
+    {
+        Reply(TEXT("Usage: spawnai <name>, a henchman, boss or other AI where you look, by the name over its head or its AI spawner data, all or part of it. Some of this build's:"));
+        TArray<int32_t> All;
+        for (int32_t Index = 0; Index < SpawnerData.Num(); ++Index)
+        {
+            All.Add(Index);
+        }
+        ReplyList(All);
+        return;
+    }
+    const TArray<int32_t> Found = FindAISpawnerData(SpawnerData, Query, DisplayNames);
+    bool bPawnListRead = true;
+    const TArray<UClass*> PawnClasses = Found.Num() == 0 ? FindAIPawnClasses(Query, bPawnListRead) : TArray<UClass*>();
+    if (PawnClasses.Num() > 1)
+    {
+        Reply(FString::Printf(TEXT("'%s' is %d of this build's AI, name one of them:"), *Query, PawnClasses.Num()));
+        for (int32_t Listed = 0; Listed < PawnClasses.Num() && Listed < MaxListed; ++Listed)
+        {
+            Reply(FString::Printf(TEXT("  %s"), *PawnClasses[Listed]->GetName().LeftChop(2)));
+        }
+        return;
+    }
+    UClass* const PawnClass = PawnClasses.Num() == 1 ? PawnClasses[0] : nullptr;
+    if (Found.Num() != 1 && !PawnClass)
+    {
+        Reply(Found.Num() == 0 ? FString::Printf(TEXT("No AI called '%s' in this build (\"cheat spawnai\" lists some)%s"), *Query,
+                bPawnListRead ? TEXT("") : TEXT("; its file list can't be read, so AI without spawner data are only found once loaded"))
+            : FString::Printf(TEXT("'%s' is %d of this build's AI, name one of them:"), *Query, Found.Num()));
+        ReplyList(Found);
+        return;
+    }
+
+    APawn* const Pawn = LivePawnOf(PlayerController);
+    UWorld* const World = Pawn ? Pawn->GetWorld() : nullptr;
+    if (!World)
+    {
+        Reply(TEXT("You have no pawn to spawn an AI in front of"));
+        return;
+    }
+    // As for SpawnBot: an island's game can't start with a bot's player state in the match.
+    if (AFortPlayerControllerAthena::IsCreativeMatch(reinterpret_cast<UObject*>(World)))
+    {
+        Reply(TEXT("spawnai is for Battle Royale matches: Creative's island games can't take bots"));
+        return;
+    }
+    UFortServerBotManagerAthena* const BotManager = UFortServerBotManagerAthena::GetServerBotManager(reinterpret_cast<UObject*>(World));
+    if (!BotManager && !PawnClass)
+    {
+        Reply(TEXT("This match has no AI manager yet: try again when the match has started"));
+        return;
+    }
+    FVector Ground;
+    if (!GroundLookedAt(PlayerController, Pawn, Ground))
+    {
+        Reply(TEXT("There's no ground where you look"));
+        return;
+    }
+    const FCheatAISpawnerData Data = PawnClass ? FCheatAISpawnerData{ PawnClass->GetName().LeftChop(2), PawnClass->GetPathName() } : SpawnerData[Found[0]];
+    UObject* const Loaded = PawnClass ? PawnClass : LoadAISpawnerData(Data);
+    if (!Loaded)
+    {
+        Reply(FString::Printf(TEXT("%s doesn't load in this build"), *Data.Name));
+        return;
+    }
+
+    // Facing the player. Both spawns turn a zero rotation down.
+    const FVector PawnLocation = Pawn->GetTransform().GetLocation();
+    const float Yaw = FMath::Atan2(PawnLocation.Y - Ground.Y, PawnLocation.X - Ground.X) * 180.0f / 3.14159265f;
+    const FRotator Rotation(0.0f, FMath::Abs(Yaw) < 1.0f ? 1.0f : Yaw, 0.0f);
+    APawn* AIPawn = nullptr;
+    if (PawnClass)
+    {
+        const float Up = static_cast<const ACharacter*>(PawnClass->GetDefaultObject())->GetDefaultHalfHeight() + 2.0f;
+        AIPawn = SpawnAIFromClass(World, PawnClass, Ground + FVector(0.0f, 0.0f, Up), Rotation);
+    }
+    else if (bSpawnerData)
+    {
+        UObject* const ComponentList = UFortAthenaAISpawnerData::CreateComponentListFromClass(static_cast<UClass*>(Loaded), reinterpret_cast<UObject*>(BotManager));
+        AIPawn = ComponentList ? BotManager->SpawnAI(Ground, Rotation, ComponentList) : nullptr;
+    }
+    else
+    {
+        AIPawn = BotManager->SpawnBot(Ground, Rotation, reinterpret_cast<UFortAthenaAIBotCustomizationData*>(Loaded), NearestSpawnerFactionTag(World, Ground));
+    }
+    if (!AIPawn)
+    {
+        UE_LOG(LogFortCheats, Warning, TEXT("SpawnAI: %s spawned nothing at %.0f, %.0f, %.0f"), *Data.Path, Ground.X, Ground.Y, Ground.Z);
+        Reply(FString::Printf(TEXT("%s couldn't be spawned there"), *Data.Name));
+        return;
+    }
+    // The spawn's own ground snap can end on what is over the point (SpawnBot above): back down to the ground looked at. By
+    // the capsule: an animal's bounds take its bite and sight volumes in (14.40's shark: 14 m).
+    const ACharacter* const AICharacter = Cast<ACharacter>(reinterpret_cast<UObject*>(AIPawn));
+    const float HalfHeight = AICharacter ? AICharacter->GetDefaultHalfHeight() : 0.0f;
+    if (HalfHeight > 0.0f && FMath::Abs(AIPawn->GetTransform().GetLocation().Z - HalfHeight - Ground.Z) > 150.0f)
+    {
+        AIPawn->TeleportTo(FVector(Ground.X, Ground.Y, Ground.Z + HalfHeight + 2.0f), Rotation);
+    }
+    UAthenaNavSystem::RegisterCreatureNavigationInvoker(reinterpret_cast<AActor*>(AIPawn));
+
+    const FString DisplayName = PawnClass ? FString() : AIDisplayName(Loaded);
+    const FVector At = AIPawn->GetTransform().GetLocation();
+    UE_LOG(LogFortCheats, Log, TEXT("SpawnAI: %s spawned %s (%s, \"%s\") at %.0f, %.0f, %.0f, the ground looked at %.0f, %.0f, %.0f, controller %s"), *GetNameSafe(PlayerController), *AIPawn->GetName(),
+        *Data.Path, *DisplayName, At.X, At.Y, At.Z, Ground.X, Ground.Y, Ground.Z, *GetNameSafe(static_cast<AController*>(AIPawn->Controller)));
+    Reply(DisplayName.IsEmpty() ? FString::Printf(TEXT("Spawned %s"), *Data.Name) : FString::Printf(TEXT("Spawned %s (%s)"), *DisplayName, *Data.Name));
+#endif
+}
+
 void UFortCheatManager::Bring(const FString& Arguments)
 {
 #if WITH_SERVER_CODE
@@ -3030,7 +3856,7 @@ void UFortCheatManager::Bring(const FString& Arguments)
         for (int32_t Index = 0; PlayerArray && Index < PlayerArray->Num(); ++Index)
         {
             APlayerState* PlayerState = (*PlayerArray)[Index];
-            AController* Controller = PlayerState ? Cast<AController>(reinterpret_cast<UObject*>(PlayerState->GetOwner())) : nullptr;
+            AController* Controller = PlayerState ? PlayerState->GetOwningController() : nullptr;
             if (Controller && reinterpret_cast<UObject*>(Controller) != reinterpret_cast<UObject*>(PlayerController))
             {
                 Targets.Add(Controller);
@@ -4963,6 +5789,35 @@ namespace
 
 static TArray<FSpeedPlayer> SpeedPlayers;
 
+// The movement set's SpeedMultiplier, through Epic's setter. Both sides multiply the pawn's speed by it (14.40
+// AFortPlayerPawnAthena::GetMovementSpeed 0x2B051E0) and it replicates, but the server's set also makes it the pawn's and
+// its weapon's CustomTimeDilation (UFortMovementSet::PreAttributeChange 0x22E6210). The owning client only follows that
+// while an effect holds the attribute (OnRep_SpeedMultiplier 0x22DE400 leaves a player's own pawn alone, its ability system
+// replicates Mixed), so its moves come at normal time. The server then expected Multiplier times as much time from them:
+// UFortMovementComp_Character::ProcessClientTimeStampForTimeDiscrepancy (0x28CFB50) takes a falling pawn a second behind
+// for a stalled one and moves it on by itself, down to the ground (#1239), and a forced position update after a hitch put
+// the client's clock Multiplier times too far ahead ("TimeStamp expired"). So the server's dilation goes back.
+static void SetPlayerSpeedMultiplier(AFortPawn* Pawn, float Multiplier)
+{
+    UFortMovementSet* const Set = Pawn->MovementSet;
+    const bool bHasEffect = Set && UFortMovementSet::HasSpeedMultiplier()
+        && FMath::Abs(static_cast<float>(Set->SpeedMultiplier.CurrentValue) - static_cast<float>(Set->SpeedMultiplier.BaseValue)) > 0.001f;
+    AFortWeapon* const Weapon = Pawn->CurrentWeapon;
+    const float PawnDilation = Pawn->CustomTimeDilation;
+    const float WeaponDilation = Weapon ? static_cast<float>(Weapon->CustomTimeDilation) : 1.0f;
+    Pawn->SetMovementSpeedMultiplier(Multiplier);
+    // With an effect on the attribute the owning client dilates its pawn too.
+    if (bHasEffect)
+    {
+        return;
+    }
+    Pawn->CustomTimeDilation = PawnDilation;
+    if (Weapon)
+    {
+        Weapon->CustomTimeDilation = WeaponDilation;
+    }
+}
+
 static void KeepSpeed(FSpeedPlayer& Entry)
 {
     AFortPlayerController* PlayerController = Entry.Player.Get();
@@ -4972,7 +5827,7 @@ static void KeepSpeed(FSpeedPlayer& Entry)
         if (Pawn && Pawn != Entry.Pawn.Get() && !Pawn->IsDead())
         {
             Entry.Pawn = Pawn;
-            Pawn->SetMovementSpeedMultiplier(Entry.Multiplier);
+            SetPlayerSpeedMultiplier(Pawn, Entry.Multiplier);
         }
     }
     else if (Pawn && Pawn != Entry.Pawn.Get() && !Pawn->IsDead() && Pawn->MovesWithMovementSet())
@@ -6353,7 +7208,7 @@ void UFortCheatManager::Speed(const FString& Arguments)
     Pawn->SetCheatSpeedMultiplier(1.0f);
     if (bHadNativeSpeed)
     {
-        Pawn->SetMovementSpeedMultiplier(1.0f);
+        SetPlayerSpeedMultiplier(Pawn, 1.0f);
     }
     if (bReset || Multiplier.GetValue() == 1.0f)
     {
@@ -6365,7 +7220,7 @@ void UFortCheatManager::Speed(const FString& Arguments)
     // stats row's scaling below stay for the older ones.
     if (AFortPawn::FindStaticFunction_SetMovementSpeedMultiplier())
     {
-        Pawn->SetMovementSpeedMultiplier(Multiplier.GetValue());
+        SetPlayerSpeedMultiplier(Pawn, Multiplier.GetValue());
         FSpeedPlayer& Entry = SpeedPlayers[SpeedPlayers.Emplace()];
         Entry.Player = PlayerController;
         Entry.Pawn = Pawn;
@@ -7022,6 +7877,11 @@ FString UFortCheatManager::ResolveCommandName(APlayerController* PlayerControlle
             return Prefix + Lowered;
         }
     }
+    // Core's own short name (#1205).
+    if (Lowered.Equals(TEXT("tp")) && IsCommand(TEXT("teleport")))
+    {
+        return TEXT("teleport");
+    }
     return Lowered;
 }
 
@@ -7440,6 +8300,14 @@ DEFINE_FUNCTION(UFortCheatManager::execLoadMission)
     P_FINISH;
     P_NATIVE_BEGIN;
     static_cast<UFortCheatManager*>(Context)->LoadMission(Z_Param_MissionName);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(UFortCheatManager::execTeleportToMapMarker)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<UFortCheatManager*>(Context)->TeleportToMapMarker();
     P_NATIVE_END;
 }
 
@@ -7925,9 +8793,7 @@ static bool RestoreStubbedOverride(UClass* BaseClass, int32_t Index, void* Hook,
 
 UFunction* UFortCheatManager::AddDelegateNative(UClass* Class, const wchar_t* Name, FNativeFuncPtr Native, UClass* DelegateClass, const wchar_t* DelegateName)
 {
-    const UProperty* Property = Class && DelegateClass ? DelegateClass->FindPropertyByName(FName(DelegateName, FNAME_Find)) : nullptr;
-    const UFunction* Signature = Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-        ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
+    const UFunction* Signature = Class && DelegateClass ? DelegateClass->FindDelegateSignature(DelegateName) : nullptr;
     UFunction* Function = Signature ? Class->AddNativeFunction(Name, Native, Signature) : nullptr;
     if (!Function)
     {
@@ -7999,10 +8865,10 @@ static bool IsCompiledOutCheat(UClass* Class, UFunction* Function)
     return VTable && Finder::IsStubFunction(reinterpret_cast<uintptr_t>(VTable[Index]));
 }
 
-// 12.21 as shipped never creates its child cheat managers (UFortCheatManager::CreateChildCheatManagers), so every command
-// on them was "Command not recognized". Core creates them for the cheats it gives a body; their other compiled-out exec
-// functions stop being exec functions, so UObject::ProcessConsoleExec doesn't take the command and do nothing: it goes on
-// to the next child, UFortCheatManager's own and the rest, and still says "Command not recognized" when none has it.
+// 12.21 as shipped never creates its child cheat managers (UFortCheatManager::InitCheatManager is stripped), so every
+// command on them was "Command not recognized". Core creates them (InitCheatManager, CreateChildCheatManagers) for the
+// cheats it gives a body; their other compiled-out exec functions stop being exec functions, so
+// UObject::ProcessConsoleExec doesn't take the command and do nothing: it goes on to the next child, UFortCheatManager's own and the rest, and still says "Command not recognized" when none has it.
 // Intact ones (UFortCheatManagerMissions::DumpAllDisplayedMissions) and Core's natives stay.
 static void HideCompiledOutChildCheats()
 {
@@ -8023,7 +8889,7 @@ static void HideCompiledOutChildCheats()
     }
 }
 
-void UFortCheatManager::HookNatives()
+TArray<TTuple<UFunction*, FNativeFuncPtr, const wchar_t*>> UFortCheatManager::RestoredCheats()
 {
     // Each of these is stripped on 1.2, 1.7.2 and 1.8 alike (Cheats.md): GiveWeapon, GiveAmmo, GiveTrap, GiveGadget(s),
     // GiveSpecificItem only free their string (1.7.2 0x7D01A0), GiveResources/Wood/Stone/Metal, GiveWeapons, GiveAllTraps,
@@ -8035,51 +8901,129 @@ void UFortCheatManager::HookNatives()
     // reads its argument the same way. A build without one of them (1.1 and 1.2 have no Battle Royale safe zone cheats,
     // CoreV2 #118; 1.1 no TestInfJumps or DumpAllActiveMissions) skips it instead of stopping the server.
     // CountPlayerBuiltBuildingActors keeps its body, but it only writes to the server's log, so Core's answers the player.
+    return {
+        MakeTuple(FindStaticFunction_GiveWeapon(), &execGiveWeapon, L"UFortCheatManager::GiveWeapon"),
+        MakeTuple(FindStaticFunction_GiveAmmo(), &execGiveAmmo, L"UFortCheatManager::GiveAmmo"),
+        MakeTuple(FindStaticFunction_GiveTrap(), &execGiveTrap, L"UFortCheatManager::GiveTrap"),
+        MakeTuple(FindStaticFunction_GiveGadget(), &execGiveGadget, L"UFortCheatManager::GiveGadget"),
+        MakeTuple(FindStaticFunction_GiveGadgets(), &execGiveGadgets, L"UFortCheatManager::GiveGadgets"),
+        MakeTuple(FindStaticFunction_GiveSpecificItem(), &execGiveSpecificItem, L"UFortCheatManager::GiveSpecificItem"),
+        MakeTuple(FindStaticFunction_GiveResources(), &execGiveResources, L"UFortCheatManager::GiveResources"),
+        MakeTuple(FindStaticFunction_GiveWood(), &execGiveWood, L"UFortCheatManager::GiveWood"),
+        MakeTuple(FindStaticFunction_GiveStone(), &execGiveStone, L"UFortCheatManager::GiveStone"),
+        MakeTuple(FindStaticFunction_GiveMetal(), &execGiveMetal, L"UFortCheatManager::GiveMetal"),
+        MakeTuple(FindStaticFunction_GiveWeapons(), &execGiveWeapons, L"UFortCheatManager::GiveWeapons"),
+        MakeTuple(FindStaticFunction_GiveAllMelee(), &execGiveAllMelee, L"UFortCheatManager::GiveAllMelee"),
+        MakeTuple(FindStaticFunction_GiveAllPistols(), &execGiveAllPistols, L"UFortCheatManager::GiveAllPistols"),
+        MakeTuple(FindStaticFunction_GiveAllRifles(), &execGiveAllRifles, L"UFortCheatManager::GiveAllRifles"),
+        MakeTuple(FindStaticFunction_GiveAllShotguns(), &execGiveAllShotguns, L"UFortCheatManager::GiveAllShotguns"),
+        MakeTuple(FindStaticFunction_GiveAllWeapons(), &execGiveAllWeapons, L"UFortCheatManager::GiveAllWeapons"),
+        MakeTuple(FindStaticFunction_GiveAllTraps(), &execGiveAllTraps, L"UFortCheatManager::GiveAllTraps"),
+        MakeTuple(FindStaticFunction_GiveAllConsumables(), &execGiveAllConsumables, L"UFortCheatManager::GiveAllConsumables"),
+        MakeTuple(FindStaticFunction_GiveAllIngredients(), &execGiveAllIngredients, L"UFortCheatManager::GiveAllIngredients"),
+        MakeTuple(FindStaticFunction_GiveUsefulThings(), &execGiveUsefulThings, L"UFortCheatManager::GiveUsefulThings"),
+        MakeTuple(FindStaticFunction_GiveCheatInventory(), &execGiveCheatInventory, L"UFortCheatManager::GiveCheatInventory"),
+        MakeTuple(FindStaticFunction_WannaGun(), &execWannaGun, L"UFortCheatManager::WannaGun"),
+        MakeTuple(FindStaticFunction_TeleportToLocation(), &execTeleportToLocation, L"UFortCheatManager::TeleportToLocation"),
+        MakeTuple(FindStaticFunction_SetSafeZoneLocationToPlayer(), &execSetSafeZoneLocationToPlayer, L"UFortCheatManager::SetSafeZoneLocationToPlayer"),
+        MakeTuple(FindStaticFunction_SetSafeZoneRadius(), &execSetSafeZoneRadius, L"UFortCheatManager::SetSafeZoneRadius"),
+        MakeTuple(FindStaticFunction_RespawnPlayerServer(), &execRespawnPlayerServer, L"UFortCheatManager::RespawnPlayerServer"),
+        MakeTuple(FindStaticFunction_TestInfJumps(), &execTestInfJumps, L"UFortCheatManager::TestInfJumps"),
+        MakeTuple(FindStaticFunction_GiveBluGlo(), &execGiveBluGlo, L"UFortCheatManager::GiveBluGlo"),
+        MakeTuple(FindStaticFunction_SpawnAIGroup(), &execSpawnAIGroup, L"UFortCheatManager::SpawnAIGroup"),
+        MakeTuple(FindStaticFunction_SpawnAIGroupFromExternalSpawner(), &execSpawnAIGroupFromExternalSpawner, L"UFortCheatManager::SpawnAIGroupFromExternalSpawner"),
+        MakeTuple(FindStaticFunction_SendMissionEvent(), &execSendMissionEvent, L"UFortCheatManager::SendMissionEvent"),
+        MakeTuple(FindStaticFunction_LoadMission(), &execLoadMission, L"UFortCheatManager::LoadMission"),
+        MakeTuple(FindStaticFunction_TeleportToMissionActor(), &execTeleportToMissionActor, L"UFortCheatManager::TeleportToMissionActor"),
+        MakeTuple(FindStaticFunction_DumpAllActiveMissions(), &execDumpAllActiveMissions, L"UFortCheatManager::DumpAllActiveMissions"),
+        MakeTuple(FindStaticFunction_SimulateLoot(), &execSimulateLoot, L"UFortCheatManager::SimulateLoot"),
+        MakeTuple(FindStaticFunction_ToggleInvincibleCornerstones(), &execToggleInvincibleCornerstones, L"UFortCheatManager::ToggleInvincibleCornerstones"),
+        MakeTuple(FindStaticFunction_SetCapturePercentage(), &execSetCapturePercentage, L"UFortCheatManager::SetCapturePercentage"),
+        MakeTuple(FindStaticFunction_CountPlayerBuiltBuildingActors(), &execCountPlayerBuiltBuildingActors, L"UFortCheatManager::CountPlayerBuiltBuildingActors"),
+    };
+}
+
+bool UFortCheatManager::IsCompiledOutCommand(APlayerController* PlayerController, const FString& Command)
+{
+    // A joined client only: in the lobby, and on a host, there is no other game to run it. By the controller's role, as
+    // TeleportToMapMarker.
+    if (!PlayerController || static_cast<ENetRole>(PlayerController->Role) == ROLE_Authority || !AFortPlayerController::FindStaticFunction_Cheat())
+    {
+        return false;
+    }
+    const TArray<FString> Words = SplitWords(Command);
+    const FName FunctionName = Words.Num() > 0 ? FName(*Words[0], FNAME_Find) : FName();
+    if (FunctionName.IsNone())
+    {
+        return false;
+    }
+
+    // Where the console looks (APlayerController::ProcessConsoleExec). One body left in any of them runs here, as typed
+    // (#75): the camera cheats, and the flags this game predicts with (infinite stamina, ammo).
+    UObject* const CheatManagerObject = static_cast<UObject*>(PlayerController->CheatManager);
+    APawn* const Pawn = PlayerController->GetPawn();
+    TArray<UClass*> Classes = {
+        PlayerController->GetClass(),
+        CheatManagerObject ? CheatManagerObject->GetClass() : UFortCheatManager::StaticClass(),
+        Pawn ? Pawn->GetClass() : nullptr,
+        // GiveAthenaXp (12.21+): the console lists it, but the server passes it on (AFortPlayerController::RunServerCheat).
+        UFortQuestManager::FindStaticFunction_GiveAthenaXp() ? UFortQuestManager::StaticClass() : nullptr,
+    };
+    // A client has no child cheat managers (12.21+): only the server makes them.
+    Classes.Append(ChildCheatManagerClasses());
+
+    const auto Restored = RestoredCheats();
+    bool bCompiledOut = false;
+    for (UClass* const Class : Classes)
+    {
+        UFunction* const Function = Class ? Class->FindFunctionByName(FunctionName) : nullptr;
+        if (!Function || !Function->HasAnyFunctionFlags(FUNC_Exec))
+        {
+            continue;
+        }
+        // Older builds' GiveAllRifles and its kind keep a body, which only calls the empty one (1.7.2 0x7CFB00).
+        const bool bRestored = Restored.ContainsByPredicate([Function](const auto& Cheat) { return Cheat.template Get<0>() == Function; });
+        if (!bRestored && !IsCompiledOutCheat(Class, Function))
+        {
+            return false;
+        }
+        bCompiledOut = true;
+    }
+    if (bCompiledOut)
+    {
+        UE_LOG(LogFortCheat, Log, TEXT("%s is compiled out of this game: it goes to the server"), *Words[0]);
+    }
+    return bCompiledOut;
+}
+
+void UFortCheatManager::HookClientNatives()
+{
+    UConsole::IsServerCommand = &IsCompiledOutCommand;
+    if (!Natives::FFrame_Step && !Finder::ResolveScriptFrame())
+    {
+        return;
+    }
+    for (const auto& [Function, Native] : {
+             MakeTuple(FindStaticFunction_TeleportToMapMarker(), &execTeleportToMapMarker),
+             MakeTuple(AFortPlayerControllerAthena::FindStaticFunction_TeleportToMapMarker(), &AFortPlayerControllerAthena::execTeleportToMapMarker),
+         })
+    {
+        if (ExecJumpsToStub(Function))
+        {
+            Function->SetNativeFunc(Native);
+            UE_LOG(LogFortCheat, Log, TEXT("Hook TeleportToMapMarker: native"));
+        }
+    }
+}
+
+void UFortCheatManager::HookNatives()
+{
     if (!Natives::FFrame_Step && !Finder::ResolveScriptFrame())
     {
         return;
     }
 
-    for (const auto& [Function, Native, Name] : {
-             MakeTuple(FindStaticFunction_GiveWeapon(), &execGiveWeapon, L"UFortCheatManager::GiveWeapon"),
-             MakeTuple(FindStaticFunction_GiveAmmo(), &execGiveAmmo, L"UFortCheatManager::GiveAmmo"),
-             MakeTuple(FindStaticFunction_GiveTrap(), &execGiveTrap, L"UFortCheatManager::GiveTrap"),
-             MakeTuple(FindStaticFunction_GiveGadget(), &execGiveGadget, L"UFortCheatManager::GiveGadget"),
-             MakeTuple(FindStaticFunction_GiveGadgets(), &execGiveGadgets, L"UFortCheatManager::GiveGadgets"),
-             MakeTuple(FindStaticFunction_GiveSpecificItem(), &execGiveSpecificItem, L"UFortCheatManager::GiveSpecificItem"),
-             MakeTuple(FindStaticFunction_GiveResources(), &execGiveResources, L"UFortCheatManager::GiveResources"),
-             MakeTuple(FindStaticFunction_GiveWood(), &execGiveWood, L"UFortCheatManager::GiveWood"),
-             MakeTuple(FindStaticFunction_GiveStone(), &execGiveStone, L"UFortCheatManager::GiveStone"),
-             MakeTuple(FindStaticFunction_GiveMetal(), &execGiveMetal, L"UFortCheatManager::GiveMetal"),
-             MakeTuple(FindStaticFunction_GiveWeapons(), &execGiveWeapons, L"UFortCheatManager::GiveWeapons"),
-             MakeTuple(FindStaticFunction_GiveAllMelee(), &execGiveAllMelee, L"UFortCheatManager::GiveAllMelee"),
-             MakeTuple(FindStaticFunction_GiveAllPistols(), &execGiveAllPistols, L"UFortCheatManager::GiveAllPistols"),
-             MakeTuple(FindStaticFunction_GiveAllRifles(), &execGiveAllRifles, L"UFortCheatManager::GiveAllRifles"),
-             MakeTuple(FindStaticFunction_GiveAllShotguns(), &execGiveAllShotguns, L"UFortCheatManager::GiveAllShotguns"),
-             MakeTuple(FindStaticFunction_GiveAllWeapons(), &execGiveAllWeapons, L"UFortCheatManager::GiveAllWeapons"),
-             MakeTuple(FindStaticFunction_GiveAllTraps(), &execGiveAllTraps, L"UFortCheatManager::GiveAllTraps"),
-             MakeTuple(FindStaticFunction_GiveAllConsumables(), &execGiveAllConsumables, L"UFortCheatManager::GiveAllConsumables"),
-             MakeTuple(FindStaticFunction_GiveAllIngredients(), &execGiveAllIngredients, L"UFortCheatManager::GiveAllIngredients"),
-             MakeTuple(FindStaticFunction_GiveUsefulThings(), &execGiveUsefulThings, L"UFortCheatManager::GiveUsefulThings"),
-             MakeTuple(FindStaticFunction_GiveCheatInventory(), &execGiveCheatInventory, L"UFortCheatManager::GiveCheatInventory"),
-             MakeTuple(FindStaticFunction_WannaGun(), &execWannaGun, L"UFortCheatManager::WannaGun"),
-             MakeTuple(FindStaticFunction_TeleportToLocation(), &execTeleportToLocation, L"UFortCheatManager::TeleportToLocation"),
-             MakeTuple(FindStaticFunction_SetSafeZoneLocationToPlayer(), &execSetSafeZoneLocationToPlayer, L"UFortCheatManager::SetSafeZoneLocationToPlayer"),
-             MakeTuple(FindStaticFunction_SetSafeZoneRadius(), &execSetSafeZoneRadius, L"UFortCheatManager::SetSafeZoneRadius"),
-             MakeTuple(FindStaticFunction_RespawnPlayerServer(), &execRespawnPlayerServer, L"UFortCheatManager::RespawnPlayerServer"),
-             MakeTuple(FindStaticFunction_TestInfJumps(), &execTestInfJumps, L"UFortCheatManager::TestInfJumps"),
-             MakeTuple(FindStaticFunction_GiveBluGlo(), &execGiveBluGlo, L"UFortCheatManager::GiveBluGlo"),
-             MakeTuple(FindStaticFunction_SpawnAIGroup(), &execSpawnAIGroup, L"UFortCheatManager::SpawnAIGroup"),
-             MakeTuple(FindStaticFunction_SpawnAIGroupFromExternalSpawner(), &execSpawnAIGroupFromExternalSpawner, L"UFortCheatManager::SpawnAIGroupFromExternalSpawner"),
-             MakeTuple(FindStaticFunction_SendMissionEvent(), &execSendMissionEvent, L"UFortCheatManager::SendMissionEvent"),
-             MakeTuple(FindStaticFunction_LoadMission(), &execLoadMission, L"UFortCheatManager::LoadMission"),
-             MakeTuple(FindStaticFunction_TeleportToMissionActor(), &execTeleportToMissionActor, L"UFortCheatManager::TeleportToMissionActor"),
-             MakeTuple(FindStaticFunction_DumpAllActiveMissions(), &execDumpAllActiveMissions, L"UFortCheatManager::DumpAllActiveMissions"),
-             MakeTuple(FindStaticFunction_SimulateLoot(), &execSimulateLoot, L"UFortCheatManager::SimulateLoot"),
-             MakeTuple(FindStaticFunction_ToggleInvincibleCornerstones(), &execToggleInvincibleCornerstones, L"UFortCheatManager::ToggleInvincibleCornerstones"),
-             MakeTuple(FindStaticFunction_SetCapturePercentage(), &execSetCapturePercentage, L"UFortCheatManager::SetCapturePercentage"),
-             MakeTuple(FindStaticFunction_CountPlayerBuiltBuildingActors(), &execCountPlayerBuiltBuildingActors, L"UFortCheatManager::CountPlayerBuiltBuildingActors"),
-         })
+    for (const auto& [Function, Native, Name] : RestoredCheats())
     {
         if (Function)
         {
@@ -8108,6 +9052,9 @@ void UFortCheatManager::HookNatives()
              MakeTuple(FindStaticFunction_ToggleInfiniteStamina(), &execToggleInfiniteStamina, L"UFortCheatManager::ToggleInfiniteStamina"),
              // MakeBuildingActorsGod (4.1 0xF36C40) too.
              MakeTuple(FindStaticFunction_MakeBuildingActorsGod(), &execMakeBuildingActorsGod, L"UFortCheatManager::MakeBuildingActorsGod"),
+             // TeleportToMapMarker, empty in every build that has it; one exec shared by all the empty ones (14.10 0xA51C30).
+             MakeTuple(FindStaticFunction_TeleportToMapMarker(), &execTeleportToMapMarker, L"UFortCheatManager::TeleportToMapMarker"),
+             MakeTuple(AFortPlayerControllerAthena::FindStaticFunction_TeleportToMapMarker(), &AFortPlayerControllerAthena::execTeleportToMapMarker, L"AFortPlayerControllerAthena::TeleportToMapMarker"),
          })
     {
         if (ExecJumpsToStub(Function))

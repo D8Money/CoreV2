@@ -4,9 +4,12 @@
 #include "AttributeSet.h"
 #include "Delegates/Delegate.h"
 #include "GameplayAbilitySpec.h"
+#include "GameplayCueInterface.h"
 #include "GameplayEffect.h"
+#include "GameplayEffectTypes.h"
 #include "GameplayPrediction.h"
 #include "GameplayTasksComponent.h"
+#include "Misc/Optional.h"
 #include "Natives.h"
 
 class AActor;
@@ -40,6 +43,15 @@ public:
     DefineNativeObject(FGenericAbilityDelegate, AbilityCommittedCallbacks, UAbilitySystemComponent_AbilityCommittedCallbacks)
     DefineUStructProperty(FActiveGameplayEffectsContainer, ActiveGameplayEffects)
     DefineUStructProperty(FGameplayAbilitySpecContainer, ActivatableAbilities)
+    // The tags of its effects, for the clients that don't get the effects (the mode Mixed or Minimal).
+    DefineUStructProperty(FMinimalReplicationTagCountMap, MinimalReplicationTags)
+    static bool HasMinimalReplicationTags() { return Member_MinimalReplicationTags.IsAvailable() && FMinimalReplicationTagCountMap::HasOwner(); }
+    // The cues its abilities added, and those of its effects for the clients that don't get the effects.
+    DefineUStructProperty(FActiveGameplayCueContainer, ActiveGameplayCues)
+    static bool HasActiveGameplayCues() { return Member_ActiveGameplayCues.IsAvailable(); }
+    DefineUStructProperty(FActiveGameplayCueContainer, MinimalReplicationGameplayCues)
+    static bool HasMinimalReplicationGameplayCues() { return Member_MinimalReplicationGameplayCues.IsAvailable(); }
+    static ptrdiff_t MinimalReplicationGameplayCuesOffset() { return HasMinimalReplicationGameplayCues() ? Member_MinimalReplicationGameplayCues.GetOffsetChecked() : 0; }
     DefineUProperty(AActor*, OwnerActor)
     // Reflected from UE 4.21 (5.0) on; older builds keep them unreflected (IsAvailable).
     DefineUProperty(AActor*, AvatarActor)
@@ -50,6 +62,14 @@ public:
     DefineUFunction(ClientActivateAbilityFailed)
     DefineUFunction(ServerTryActivateAbility)
     DefineUFunction(ServerSetInputReleased)
+    DefineUFunction(ServerSetReplicatedEvent)
+    DefineUFunction(MakeEffectContext)
+    DefineUFunction(MakeOutgoingSpec)
+    DefineUFunction(BP_ApplyGameplayEffectToSelf)
+    DefineUFunction(BP_ApplyGameplayEffectToTarget)
+    DefineUFunction(BP_ApplyGameplayEffectSpecToSelf)
+    DefineUFunction(RemoveActiveGameplayEffect)
+    DefineUFunction(RemoveActiveEffectsWithTags)
     DefineUFunction(RemoveActiveGameplayEffectBySourceEffect)
     DefineUFunction(GetGameplayEffectCount)
     DefineUFunction(SetActiveGameplayEffectLevelUsingQuery)
@@ -72,6 +92,11 @@ public:
     // The engine's inline AddLooseGameplayTag (UpdateTagMap): the tag's count on GameplayTagCountContainer goes up, and
     // OnTagUpdated runs when the tag is new. Server side; nothing where Finder::ResolveAshtonTeamTagLive found no parts.
     void AddLooseGameplayTag(const FGameplayTag& GameplayTag, int32_t Count = 1);
+    // Epic's names. The cue stays in ActiveGameplayCues until it is removed, with default parameters: the clients run its
+    // WhileActive on the avatar as it arrives and its Removed as it goes. Without Epic's extra multicast, which runs the cue's
+    // OnActive for who is there as it starts. Server side; nothing where the build doesn't reflect the container.
+    void AddGameplayCue(const FGameplayTag& GameplayCueTag);
+    void RemoveGameplayCue(const FGameplayTag& GameplayCueTag);
     static bool CanAddLooseGameplayTags()
     {
         return Natives::FGameplayTagCountContainer_UpdateTagCount && Natives::UAbilitySystemComponent_GameplayTagCountContainer > 0 && Natives::UAbilitySystemComponent_OnTagUpdatedIndex > 0;
@@ -80,7 +105,7 @@ public:
     FGameplayAbilitySpec* FindAbilitySpecFromHandle(FGameplayAbilitySpecHandle Handle);
     // The spec whose ability is AbilityClass's default object, or null.
     FGameplayAbilitySpec* FindAbilitySpecFromClass(UClass* AbilityClass);
-    void MarkAbilitySpecDirty(FGameplayAbilitySpec& Spec);
+    void MarkAbilitySpecDirty(FGameplayAbilitySpec& Spec, bool WasAddOrChange = false);
     // Gives the ability and activates it once; the spec is removed when that activation ends. Server only.
     FGameplayAbilitySpecHandle GiveAbilityAndActivateOnce(const FGameplayAbilitySpec& Spec);
     // The engine's GiveAbility: adds the spec to ActivatableAbilities (replicated to the owner) and returns its handle; an
@@ -95,8 +120,17 @@ public:
     bool TryActivateAbilitiesByTag(const FGameplayTagContainer& GameplayTagContainer, bool bAllowRemoteActivation = true);
     // Cancels every active ability whose AbilityTags have all of WithTags and none of WithoutTags, Ignore aside. The build's
     // own where Core found it (Finder::ResolveDBNOReviveLive); otherwise the engine's CancelAbilitySpec per spec: each
-    // instance's CancelAbility on its current activation (K2_CancelAbility), replicated to the owner's client.
+    // instance's CancelAbility on its current activation (K2_CancelAbility; K2_EndAbility where the build doesn't reflect it),
+    // replicated to the owner's client.
     void CancelAbilities(const FGameplayTagContainer* WithTags = nullptr, const FGameplayTagContainer* WithoutTags = nullptr, UGameplayAbility* Ignore = nullptr);
+    // The engine's, each with a context of its own (MakeEffectContext). The effect's handle, whether it went on or not; unset
+    // where the call couldn't be made. Server only.
+    TOptional<FActiveGameplayEffectHandle> BP_ApplyGameplayEffectToSelf(UClass* GameplayEffectClass, float Level);
+    TOptional<FActiveGameplayEffectHandle> BP_ApplyGameplayEffectToTarget(UClass* GameplayEffectClass, UAbilitySystemComponent* Target, float Level);
+    // Removes StacksToRemove stacks (-1: all) of the effect. Server only.
+    bool RemoveActiveGameplayEffect(FActiveGameplayEffectHandle Handle, int32_t StacksToRemove = -1);
+    // Removes the effects that have any of the tags, and gives their number. Server only.
+    int32_t RemoveActiveEffectsWithTags(const FGameplayTagContainer& Tags);
     // Removes StacksToRemove stacks (-1: all) of every active effect of the class, from any instigator. Server only; false
     // when the build reflects no such function.
     bool RemoveActiveGameplayEffectBySourceEffect(UClass* GameplayEffect, UAbilitySystemComponent* InstigatorAbilitySystemComponent = nullptr, int32_t StacksToRemove = -1);
@@ -109,6 +143,9 @@ public:
     // The ability's input was let go (a server RPC: on the server it runs here, AbilitySpecInputReleased): an active
     // ability waiting for its release (an automatic weapon's fire) ends.
     void ServerSetInputReleased(FGameplayAbilitySpecHandle AbilityHandle);
+    // The ability tasks' generic events (WaitInputRelease): the delegate bound for the event, the spec and the activation's
+    // prediction key runs. A server RPC: on the server it runs here.
+    void ServerSetReplicatedEvent(EAbilityGenericReplicatedEvent::Type EventType, FGameplayAbilitySpecHandle AbilityHandle, const FPredictionKey& AbilityOriginalPredictionKey, const FPredictionKey& CurrentPredictionKey);
     void ClientActivateAbilityFailed(FGameplayAbilitySpecHandle AbilityToActivate, int16_t PredictionKey);
     void InternalServerTryActiveAbility(FGameplayAbilitySpecHandle AbilityToActivate, bool InputPressed, const FPredictionKey& PredictionKey, const FGameplayEventData* TriggerEventData);
 
@@ -139,7 +176,8 @@ public:
 
 private:
     // Why the native InternalTryActivateAbility refused a client's activation, from the state its checks read (actor
-    // info, the avatar's role, UserAbilityActivationInhibited, input blocking, the ability's tag requirements).
+    // info, the avatar's role, UserAbilityActivationInhibited, input blocking, the ability's tag requirements, its blocked
+    // tags and what can block them: the active abilities, the owned tags, the movement mode).
     FString DescribeActivationFailure(const FGameplayAbilitySpec& Spec) const;
 
     static void InternalServerTryActiveAbilityHK(UAbilitySystemComponent* This, FGameplayAbilitySpecHandle AbilityToActivate, bool InputPressed, const FPredictionKey& PredictionKey, const FGameplayEventData* TriggerEventData);

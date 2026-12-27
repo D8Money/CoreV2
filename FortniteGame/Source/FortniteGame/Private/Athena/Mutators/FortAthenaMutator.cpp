@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Athena/Mutators/FortAthenaMutator.h"
+#include "Abilities/FortAbilitySet.h"
 #include "Containers/Set.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
 #include "Athena/FortGameModeAthena.h"
@@ -10,15 +11,21 @@
 #include "Finder.h"
 #include "FortKismetLibrary.h"
 #include "FortTeamInfo.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Hooks.h"
 #include "Natives.h"
 #include "ObjectLayout.h"
 #include "Items/FortItemDefinition.h"
 #include "Pawns/FortPawn.h"
 #include "Player/FortPlayerController.h"
+#include "Templates/Function.h"
 
 #include <cmath>
 #include "Logging/LogMacros.h"
+#if WITH_SERVER_CODE
+#include "FortAthenaMutator_InventoryOverride_CobaltHighTower.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFort)
@@ -76,13 +83,13 @@ int32_t AFortAthenaMutator::OnMutatorItemSelectedIndex()
 #endif
 }
 
-void AFortAthenaMutator::OnMutatorItemSelected(AFortPlayerControllerAthena* Controller, int32_t ItemIndex)
+void AFortAthenaMutator::OnMutatorItemSelected(AFortPlayerControllerAthena* Controller, int32_t ItemIndex, int32_t PayloadData)
 {
 #if WITH_SERVER_CODE
-    // 21.40's third int isn't in 12.21's (PerkSystemMutator's override reads the controller and the index only).
+    // PayloadData is 13.20's (CL-13777676); older overrides read the controller and the index only.
     if (const int32_t Index = OnMutatorItemSelectedIndex(); Index >= 0)
     {
-        CallVirtual<void>(this, Index, Controller, ItemIndex, 0);
+        CallVirtual<void>(this, Index, Controller, ItemIndex, PayloadData);
     }
 #endif
 }
@@ -120,6 +127,17 @@ void AFortAthenaMutator::FortGameStateAthena_OnPostEarnedKill(AActor* KillEarner
 #endif
 }
 
+uint8_t AFortAthenaMutator::FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired()
+{
+#if WITH_SERVER_CODE
+    if (Natives::AFortAthenaMutator_OnMutatorControlledWinConditionTimeExpiredIndex > 0)
+    {
+        return CallVirtual<uint8_t>(this, Natives::AFortAthenaMutator_OnMutatorControlledWinConditionTimeExpiredIndex);
+    }
+#endif
+    return 0;
+}
+
 uint8_t AFortAthenaMutator::FortGameModeAthena_CheckWinConditionOnPlayerRemoval(AFortPlayerControllerAthena* Player, APlayerState* KillerPlayerState, int32_t PlayersLeft,
     APawn* FinisherPawn, const UFortWeaponItemDefinition* FinishingWeapon, uint8_t DeathCause)
 {
@@ -127,6 +145,17 @@ uint8_t AFortAthenaMutator::FortGameModeAthena_CheckWinConditionOnPlayerRemoval(
     if (Finder::ResolveCheckWinConditionOnPlayerRemovalLive())
     {
         return CallVirtual<uint8_t>(this, Natives::AFortAthenaMutator_CheckWinConditionOnPlayerRemovalIndex, Player, KillerPlayerState, PlayersLeft, FinisherPawn, FinishingWeapon, DeathCause);
+    }
+#endif
+    return 0;
+}
+
+uint8_t AFortAthenaMutator::FortGameModeAthena_ShouldRemoveFromAlivePlayers(bool& bShouldRemove)
+{
+#if WITH_SERVER_CODE
+    if (Finder::ResolveCheckWinConditionOnPlayerRemovalLive() && Natives::AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex >= 0)
+    {
+        return CallVirtual<uint8_t>(this, Natives::AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex, &bShouldRemove);
     }
 #endif
     return 0;
@@ -153,6 +182,40 @@ uint8_t AFortAthenaMutator::FortGameStateAthena_AdjustResourcesEarned(APawn* Paw
     }
 #endif
     return 0;
+}
+
+uint8_t AFortAthenaMutator_GameDifficulty::FortGameStateAthena_OnMutatorAdded(AFortGameStateAthena& GameState)
+{
+#if WITH_SERVER_CODE
+    if (Finder::ResolveMutatorOnMutatorAddedLive())
+    {
+        return CallVirtual<uint8_t>(this, Natives::AFortAthenaMutator_OnMutatorAddedIndex, &GameState);
+    }
+#endif
+    return 0;
+}
+
+void AFortAthenaMutator_EnvironmentalDamage::OnGameModeMutatorRegistered()
+{
+#if WITH_SERVER_CODE
+    if (Member_DamageMultiplier.IsAvailable() && Finder::ResolveMutatorOnGameModeMutatorRegisteredLive(Member_DamageMultiplier.GetOffsetChecked()))
+    {
+        CallVirtual<void>(this, Natives::AFortGameplayMutator_OnGameModeMutatorRegisteredIndex);
+        UE_LOG(LogFort, Log, TEXT("%s registered with the game mode: environment damage x%.2f%s"), *GetName(), static_cast<float>(DamageMultiplier),
+            DamageMultiplier == 0.0f ? L", vehicles break nothing" : L"");
+    }
+#endif
+}
+
+bool AFortAthenaMutator::FortGameStateAthena_IsBlockingXP()
+{
+#if WITH_SERVER_CODE
+    if (Finder::ResolveMutatorIsBlockingXPLive())
+    {
+        return CallVirtual<bool>(this, Natives::AFortAthenaMutator_IsBlockingXPIndex);
+    }
+#endif
+    return false;
 }
 
 bool FFortMutatorIterator::IsAvailable()
@@ -206,11 +269,15 @@ int32_t AFortAthenaMutator::GiveItemToAllPlayers(UFortWorldItemDefinition* ItemD
         return 0;
     }
     int32_t Given = 0;
+    // The big team glider: ApplyGadgetData gives a gadget nothing (no charges, no ability) without a pawn, so it isn't
+    // given to a player on the bus where ApplyInventoryGadgetData can't do it with the next pawn.
+    const UFortGadgetItemDefinition* const Gadget = Cast<UFortGadgetItemDefinition>(ItemDefinition);
+    const bool bNeedsPawn = Gadget && UFortGadgetItemDefinition::HasTrackedAttributes() && Gadget->TrackedAttributes.Num() > 0 && !AFortPlayerControllerZone::CanApplyInventoryGadgetData();
     const TArray<AFortPlayerControllerAthena*>& Alive = GameMode->AlivePlayers;
     for (int32_t Index = 0; Index < Alive.Num(); ++Index)
     {
         AFortPlayerControllerAthena* PlayerController = Alive[Index];
-        if (!PlayerController || PlayerController->IsPendingKill())
+        if (!PlayerController || PlayerController->IsPendingKill() || (bNeedsPawn && !PlayerController->MyFortPawn))
         {
             continue;
         }
@@ -266,6 +333,8 @@ void AFortAthenaMutator_TDM::ScoreBotKill(AFortGameStateAthena* GameState, AFort
 
 bool AFortAthenaMutator_TDM::HasUpdateTeamScore()
 {
+    // The search for the OnPostEarnedKill override finds this slot too, on its first call.
+    HasOnPostEarnedKill();
     return Natives::AFortAthenaMutator_TDM_UpdateTeamScoreIndex >= 0;
 }
 
@@ -346,7 +415,69 @@ bool AFortAthenaMutator_InventoryOverride::ShouldDropBotItem(const UFortItemDefi
 #endif
 }
 
-bool AFortAthenaMutator_InventoryOverride::HasActiveLoadouts(const AFortGameStateAthena* GameState)
+AFortAthenaMutator_InventoryOverride_CobaltHighTower* AFortAthenaMutator_InventoryOverride::GetHighTowerLoadouts(AFortAthenaMutator_InventoryOverride* Mutator)
+{
+#if WITH_SERVER_CODE
+    return AFortAthenaMutator_InventoryOverride_CobaltHighTower::IsAvailable() ? Cast<AFortAthenaMutator_InventoryOverride_CobaltHighTower>(reinterpret_cast<UObject*>(Mutator)) : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+#if WITH_SERVER_CODE
+static bool IsPower(const UFortGadgetItemDefinition* Gadget)
+{
+    UFortAbilitySet* const AbilitySet = Gadget && UFortGadgetItemDefinition::HasAbilitySet() ? static_cast<const TAssetPtr<UFortAbilitySet>&>(Gadget->AbilitySet).LoadSynchronous() : nullptr;
+    return AbilitySet && AbilitySet->AbilityActivatedByInputTag.TagName.ToString().StartsWith(L"Trait.HighTower.Power.");
+}
+#endif
+
+bool AFortAthenaMutator_InventoryOverride::GivesPowers() const
+{
+#if WITH_SERVER_CODE
+    if (GetHighTowerLoadouts(const_cast<AFortAthenaMutator_InventoryOverride*>(this)))
+    {
+        return true;
+    }
+    if (!FItemLoadoutContainer::HasLoadoutList() || !UFortAbilitySet::HasAbilitiesActivatedByInput() || !Member_bSelectRandomLoadoutPerPlayer.IsAvailable()
+        || static_cast<const FScalableFloat&>(bSelectRandomLoadoutPerPlayer).GetValueAtLevel(0.0f) == 0.0f)
+    {
+        return false;
+    }
+    const TStructArray<FItemLoadoutContainer>& Loadouts = InventoryLoadouts;
+    for (int32_t Index = 0; Index < Loadouts.Num(); ++Index)
+    {
+        for (const UFortGadgetItemDefinition* const Gadget : AFortAthenaMutator_InventoryOverride_CobaltHighTower::GetGadgets(Loadouts[Index]))
+        {
+            if (IsPower(Gadget))
+            {
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+TArray<UFortGadgetItemDefinition*> AFortAthenaMutator_InventoryOverride::GetPowersForBot(const AController* Bot)
+{
+#if WITH_SERVER_CODE
+    if (AFortAthenaMutator_InventoryOverride_CobaltHighTower* const HighTower = GetHighTowerLoadouts(this))
+    {
+        const FItemLoadoutContainer* const Loadout = HighTower->GetLoadoutForPlayer(Bot);
+        return Loadout ? AFortAthenaMutator_InventoryOverride_CobaltHighTower::GetGadgets(*Loadout) : TArray<UFortGadgetItemDefinition*>();
+    }
+    const int32_t Index = GivesPowers() && GetRandomEnabledLoadoutOG ? GetRandomEnabledLoadout(this, Bot) : -1;
+    const TStructArray<FItemLoadoutContainer>& Loadouts = InventoryLoadouts;
+    if (Index >= 0 && Index < Loadouts.Num())
+    {
+        return AFortAthenaMutator_InventoryOverride_CobaltHighTower::GetGadgets(Loadouts[Index]);
+    }
+#endif
+    return TArray<UFortGadgetItemDefinition*>();
+}
+
+AFortAthenaMutator_InventoryOverride* AFortAthenaMutator_InventoryOverride::GetActiveLoadoutMutator(const AFortGameStateAthena* GameState)
 {
 #if WITH_SERVER_CODE
     UClass* const OverrideClass = StaticClass();
@@ -358,23 +489,24 @@ bool AFortAthenaMutator_InventoryOverride::HasActiveLoadouts(const AFortGameStat
         {
             continue;
         }
-        const AFortAthenaMutator_InventoryOverride* Override = reinterpret_cast<const AFortAthenaMutator_InventoryOverride*>(Mutator);
+        AFortAthenaMutator_InventoryOverride* const Override = reinterpret_cast<AFortAthenaMutator_InventoryOverride*>(Mutator);
         const TStructArray<FItemLoadoutContainer>& Loadouts = Override->InventoryLoadouts;
-        if (Loadouts.Num() > 0)
+        // 14.10's Marvel Knockout has its loadouts in LoadoutBuckets, and InventoryLoadouts is empty.
+        if (Loadouts.Num() > 0 || GetHighTowerLoadouts(Override))
         {
-            return true;
+            return Override;
         }
     }
 #endif
-    return false;
+    return nullptr;
 }
 
-bool AFortAthenaMutator_InventoryOverride::GetInventoryOverrideForBot(bool bInitialSpawn, uint8_t TeamIndex, const AFortGameStateAthena* GameState, TArray<const FItemAndCount*>& OutItems) const
+int32_t AFortAthenaMutator_InventoryOverride::GetLoadoutIndexForBot(bool bInitialSpawn, uint8_t TeamIndex, const AFortGameStateAthena* GameState) const
 {
 #if WITH_SERVER_CODE
     if (!HasInventoryLoadouts())
     {
-        return false;
+        return -1;
     }
     const uint8_t Always = EAthenaInventorySpawnOverride::GetAlways();
     const uint8_t InitialSpawn = EAthenaInventorySpawnOverride::GetIntialSpawn();
@@ -382,7 +514,7 @@ bool AFortAthenaMutator_InventoryOverride::GetInventoryOverrideForBot(bool bInit
     const uint8_t ForceDrop = EAthenaLootDropOverride::GetForceDrop();
     if (Always == Reflection::InvalidEnumValue || ForceDrop == Reflection::InvalidEnumValue)
     {
-        return false;
+        return -1;
     }
     const TStructArray<FItemLoadoutContainer>& Loadouts = InventoryLoadouts;
     uint8_t UpdateOverride = InventoryUpdateOverride;
@@ -407,17 +539,92 @@ bool AFortAthenaMutator_InventoryOverride::GetInventoryOverrideForBot(bool bInit
     }
     if (LoadoutIndex < 0)
     {
-        LoadoutIndex = InventoryLoadoutIndex;
+        // 13.40 (0x2064640): the one picked at random for everyone comes first.
+        const bool bRandomForAll = HasLoadoutRandomization() && static_cast<const FScalableFloat&>(bSelectRandomLoadoutForAll).GetValueAtLevel(0.0f) != 0.0f;
+        LoadoutIndex = bRandomForAll ? GetRandomLoadoutIndexForAll() : static_cast<int32_t>(InventoryLoadoutIndex);
         if (LoadoutIndex < 0 || LoadoutIndex >= Loadouts.Num())
         {
-            return false;
+            return -1;
+        }
+        if (!bRandomForAll && FItemLoadoutContainer::HasEnabled() && static_cast<const FScalableFloat&>(Loadouts[LoadoutIndex].bEnabled).GetValueAtLevel(0.0f) == 0.0f)
+        {
+            return -1;
         }
     }
     const bool bAircraftPhase = GameState && AFortGameStateAthena::StaticClass() && GameState->GamePhase == EAthenaGamePhase::GetAircraft();
     if (DropAll == ForceDrop || (UpdateOverride != Always && !(bInitialSpawn && UpdateOverride == InitialSpawn) && !(UpdateOverride == AircraftPhaseOnly && bAircraftPhase)))
     {
+        return -1;
+    }
+    return LoadoutIndex;
+#else
+    return -1;
+#endif
+}
+
+// Every item a loadout gives, with its count: Loadout's, then LoadoutList's where the build has it.
+static void ForEachLoadoutItem(const TStructArray<FItemLoadoutContainer>& Loadouts, int32_t LoadoutIndex, TFunctionRef<void(UFortItemDefinition* Item, int32_t Count)> Visit)
+{
+    if (LoadoutIndex < 0 || LoadoutIndex >= Loadouts.Num())
+    {
+        return;
+    }
+    const TStructArray<FItemAndCount>& Items = Loadouts[LoadoutIndex].Loadout;
+    for (int32_t Index = 0; Index < Items.Num(); ++Index)
+    {
+        Visit(Items[Index].Item, Items[Index].Count);
+    }
+    if (FItemLoadoutContainer::HasLoadoutList())
+    {
+        const TStructArray<FHotfixableInventoryOverrideItem>& List = Loadouts[LoadoutIndex].LoadoutList;
+        for (int32_t Index = 0; Index < List.Num(); ++Index)
+        {
+            Visit(List[Index].Item, static_cast<int32_t>(static_cast<const FScalableFloat&>(List[Index].Count).GetValueAtLevel(0.0f)));
+        }
+    }
+}
+
+TArray<UFortWeaponItemDefinition*> AFortAthenaMutator_InventoryOverride::GetLoadoutWeapons(int32_t LoadoutIndex) const
+{
+    TArray<UFortWeaponItemDefinition*> Weapons;
+#if WITH_SERVER_CODE
+    ForEachLoadoutItem(InventoryLoadouts, LoadoutIndex, [&Weapons](UFortItemDefinition* Item, int32_t)
+    {
+        if (UFortWeaponItemDefinition* const Weapon = Cast<UFortWeaponItemDefinition>(Item))
+        {
+            Weapons.AddUnique(Weapon);
+        }
+    });
+#endif
+    return Weapons;
+}
+
+TArray<UFortAmmoItemDefinition*> AFortAthenaMutator_InventoryOverride::GetLoadoutAmmo(int32_t LoadoutIndex, TArray<int32_t>& OutCounts) const
+{
+    TArray<UFortAmmoItemDefinition*> Ammo;
+#if WITH_SERVER_CODE
+    ForEachLoadoutItem(InventoryLoadouts, LoadoutIndex, [&Ammo, &OutCounts](UFortItemDefinition* Item, int32_t Count)
+    {
+        UFortAmmoItemDefinition* const AmmoItem = Cast<UFortAmmoItemDefinition>(Item);
+        if (AmmoItem && Count > 0)
+        {
+            Ammo.Add(AmmoItem);
+            OutCounts.Add(Count);
+        }
+    });
+#endif
+    return Ammo;
+}
+
+bool AFortAthenaMutator_InventoryOverride::GetInventoryOverrideForBot(bool bInitialSpawn, uint8_t TeamIndex, const AFortGameStateAthena* GameState, TArray<const FItemAndCount*>& OutItems) const
+{
+#if WITH_SERVER_CODE
+    const int32_t LoadoutIndex = GetLoadoutIndexForBot(bInitialSpawn, TeamIndex, GameState);
+    if (LoadoutIndex < 0)
+    {
         return false;
     }
+    const TStructArray<FItemLoadoutContainer>& Loadouts = InventoryLoadouts;
     const TStructArray<FItemAndCount>& Items = Loadouts[LoadoutIndex].Loadout;
     for (int32_t Index = 0; Index < Items.Num(); ++Index)
     {
@@ -426,6 +633,135 @@ bool AFortAthenaMutator_InventoryOverride::GetInventoryOverrideForBot(bool bInit
     return true;
 #else
     return false;
+#endif
+}
+
+bool AFortAthenaMutator_InventoryOverride::HasLoadoutRandomization()
+{
+    // The class ends with LoadoutRandomizationForAll right after its last map; a build that keeps more there is left alone.
+    // The map's elements follow the struct's size.
+    static const UScriptStruct* const RandomizationStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.InventoryOverrideLoadoutRandomization");
+    return RandomizationStruct && RandomizationStruct->GetStructureSize() == sizeof(FInventoryOverrideLoadoutRandomization)
+        && StaticClass() && Member_bSelectRandomLoadoutForAll.IsAvailable() && Member_bNoRepeat.IsAvailable() && Member_LoadoutRandomizationPerPlayer.IsAvailable()
+        && Member_InventoryLoadouts.IsAvailable() && FItemLoadoutContainer::StaticStruct() && FItemLoadoutContainer::HasEnabled()
+        && StaticClass()->GetPropertiesSize() == GetLoadoutRandomizationForAllOffset() + static_cast<int32_t>(sizeof(FInventoryOverrideLoadoutRandomization));
+}
+
+int32_t AFortAthenaMutator_InventoryOverride::GetLoadoutRandomizationForAllOffset()
+{
+    const int32_t LastMap = Member_LoadoutIndexMap.IsAvailable() ? Member_LoadoutIndexMap.GetOffsetChecked() : Member_LoadoutRandomizationPerPlayer.GetOffsetChecked();
+    return LastMap + static_cast<int32_t>(sizeof(FScriptMap));
+}
+
+int32_t& AFortAthenaMutator_InventoryOverride::GetRandomLoadoutIndexForAll() const
+{
+    return *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(this) + Member_LoadoutRandomizationPerPlayer.GetOffsetChecked() - 8);
+}
+
+FInventoryOverrideLoadoutRandomization& AFortAthenaMutator_InventoryOverride::GetLoadoutRandomizationForAll() const
+{
+    return *reinterpret_cast<FInventoryOverrideLoadoutRandomization*>(reinterpret_cast<uintptr_t>(this) + GetLoadoutRandomizationForAllOffset());
+}
+
+int32_t AFortAthenaMutator_InventoryOverride::GetRandomEnabledLoadout(AFortAthenaMutator_InventoryOverride* This, const AController* Controller)
+{
+    // The build's own picks one without bNoRepeat. With it, it only adds the player to the map and returns -1.
+    const int32_t Picked = GetRandomEnabledLoadoutOG(This, Controller);
+#if WITH_SERVER_CODE
+    if (Picked >= 0 || static_cast<const FScalableFloat&>(This->bNoRepeat).GetValueAtLevel(0.0f) == 0.0f)
+    {
+        return Picked;
+    }
+    FInventoryOverrideLoadoutRandomization* Randomization = Controller ? nullptr : &This->GetLoadoutRandomizationForAll();
+    if (Controller)
+    {
+        for (TPair<const AController*, FInventoryOverrideLoadoutRandomization>& Player : reinterpret_cast<TMap<const AController*, FInventoryOverrideLoadoutRandomization>&>(This->LoadoutRandomizationPerPlayer))
+        {
+            Randomization = Player.Key == Controller ? &Player.Value : Randomization;
+        }
+    }
+    if (!Randomization)
+    {
+        return Picked;
+    }
+    // Best guess at the stripped rest, from the struct's members: every enabled loadout once, in a random order, then again.
+    TArray<int32_t>& Indices = Randomization->LoadoutIndices;
+    if (Randomization->Index >= Indices.Num())
+    {
+        const int32_t Last = Indices.Num() > 0 ? Indices[Indices.Num() - 1] : -1;
+        Indices.Empty();
+        Randomization->Index = 0;
+        const TStructArray<FItemLoadoutContainer>& Loadouts = This->InventoryLoadouts;
+        for (int32_t Index = 0; Index < Loadouts.Num(); ++Index)
+        {
+            if (static_cast<const FScalableFloat&>(Loadouts[Index].bEnabled).GetValueAtLevel(0.0f) != 0.0f)
+            {
+                Indices.Add(Index);
+            }
+        }
+        const auto Swap = [&Indices](int32_t A, int32_t B)
+        {
+            const int32_t Index = Indices[A];
+            Indices[A] = Indices[B];
+            Indices[B] = Index;
+        };
+        for (int32_t Index = Indices.Num() - 1; Index > 0; --Index)
+        {
+            Swap(Index, FMath::RandHelper(Index + 1));
+        }
+        if (Indices.Num() > 1 && Indices[0] == Last)
+        {
+            Swap(0, Indices.Num() - 1);
+        }
+    }
+    return Indices.Num() > 0 ? Indices[Randomization->Index++] : -1;
+#else
+    return Picked;
+#endif
+}
+
+void AFortAthenaMutator_InventoryOverride::HookNatives()
+{
+#if WITH_SERVER_CODE
+    if (!HasLoadoutRandomization())
+    {
+        return;
+    }
+    // 13.40 (CL-14113327 0x206DEB0), called from BeginPlay (0x205E267) and FortGameStateAthena_GetInventoryOverride
+    // (0x2064711).
+    TSet<uintptr_t> Functions;
+    for (const uintptr_t Reference : Finder::StringRefs(L"AFortAthenaMutator_InventoryOverride::GetRandomEnabledLoadout: InventoryLoadouts is empty"))
+    {
+        if (const uintptr_t Start = Finder::FunctionStart(Reference))
+        {
+            Functions.Add(Start);
+        }
+    }
+    if (Functions.Num() != 1)
+    {
+        UE_LOG(LogFort, Error, TEXT("Finder: AFortAthenaMutator_InventoryOverride::GetRandomEnabledLoadout not found (%d candidates), Knockout: Shuffle gives no weapons"), Functions.Num());
+        return;
+    }
+    for (const uintptr_t Function : Functions)
+    {
+        GetRandomEnabledLoadoutOG = reinterpret_cast<decltype(GetRandomEnabledLoadoutOG)>(Function);
+        for (const uintptr_t Site : Finder::CallsTo(Function, false))
+        {
+            Hooks::RedirectCall(L"AFortAthenaMutator_InventoryOverride::GetRandomEnabledLoadout", reinterpret_cast<uint8_t*>(Site), reinterpret_cast<void*>(&GetRandomEnabledLoadout));
+        }
+    }
+#endif
+}
+
+void AFortAthenaMutator_InventoryOverride::SelectRandomLoadoutForAll()
+{
+#if WITH_SERVER_CODE
+    if (!GetRandomEnabledLoadoutOG || static_cast<const FScalableFloat&>(bSelectRandomLoadoutForAll).GetValueAtLevel(0.0f) == 0.0f)
+    {
+        return;
+    }
+    GetRandomLoadoutIndexForAll() = GetRandomEnabledLoadout(this, nullptr);
+    UE_LOG(LogFort, Log, TEXT("%s: loadout %d for everyone"), *GetName(), GetRandomLoadoutIndexForAll());
 #endif
 }
 

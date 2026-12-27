@@ -21,8 +21,8 @@ Looking for the original Core? Core V1 is still available at [PongooDev/Core](ht
 
 | Status | Fortnite versions |
 | --- | --- |
-| Full support ✅ | 1.1 – 12.41 |
-| In development 🚧 | 12.50 |
+| Full support ✅ | 1.1 – 15.00 |
+| In development 🚧 | 15.10 |
 
 Core moves forward one build at a time and skips builds nobody has a copy of, so full support is always one range: every build from the first version to the last one listed. Fortnite 3.4, 4.3 and 12.20 are not supported: nobody has a copy of them, so the range skips them.
 
@@ -130,7 +130,23 @@ Core moves forward one build at a time and skips builds nobody has a copy of, so
 | 12.30 | Release-12.30 CL-12624643 | Full support ✅ |
 | 12.40 | Release-12.40 CL-12837456 | Full support ✅ |
 | 12.41 | Release-12.41 CL-12905909 | Full support ✅ |
-| 12.50 | Release-12.50 CL-13137020 | In development 🚧 |
+| 12.50 | Release-12.50 CL-13137020 | Full support ✅ |
+| 12.60 | Release-12.60 CL-13315662 | Full support ✅ |
+| 12.61 | Release-12.61 CL-13498980 | Full support ✅ |
+| 13.00 | Release-13.00 CL-13649278 | Full support ✅ |
+| 13.20 | Release-13.20 CL-13777676 | Full support ✅ |
+| 13.30 | Release-13.30 CL-13884634 | Full support ✅ |
+| 13.40 | Release-13.40 CL-14113327 | Full support ✅ |
+| 14.00 | Release-14.00 CL-14211474 | Full support ✅ |
+| 14.10 | Release-14.10 CL-14312695 | Full support ✅ |
+| 14.20 | Release-14.20 CL-14354056 | Full support ✅ |
+| 14.30 | Release-14.30 CL-14456520 | Full support ✅ |
+| 14.40 | Release-14.40 CL-14550713 | Full support ✅ |
+| 14.50 | Release-14.50 CL-14643651 | Full support ✅ |
+| 14.60 | Release-14.60 CL-14786821 | Full support ✅ |
+| 15.00 | Release-15.00 CL-14835335 | Full support ✅ |
+| 15.10 | Release-15.10 CL-14937640 | In development 🚧 |
+| 15.10 | Release-15.10 CL-15014719 | In development 🚧 |
 
 </details>
 
@@ -232,5 +248,4 @@ For more help, join the [Core Discord](https://discord.gg/auzEaKs7AS).
 
 Core V2 is licensed under the [GNU General Public License v3.0](LICENSE).
 
----
-If you use Core in another project, please credit the Core project.
+Core is made by the Core team (discord.gg/coreuni). If you use or change this project, please keep the Core credits and links.

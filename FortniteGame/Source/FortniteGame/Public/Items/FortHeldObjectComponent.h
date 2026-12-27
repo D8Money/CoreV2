@@ -71,9 +71,12 @@ public:
     DefineUProperty(FMulticastScriptDelegate, OnHeldObjectDropped)
     DefineUProperty(FMulticastScriptDelegate, OnHeldObjectThrown)
     DefineUProperty(FMulticastScriptDelegate, OnHeldObjectDestroy)
-    DefineUProperty(uint32_t, ReplicateAttachToOwningPawn)
+    // Gone from 13.20 (CL-13777676): the attachment replicates by itself.
+    DefineOptionalUProperty(uint32_t, ReplicateAttachToOwningPawn)
     DefineBitfieldUProperty(bDroppedFromWeaponSwap)
     DefineUProperty(EHeldObjectState, HeldObjectState)
+    // A TWeakObjectPtr up to 14.10, from 14.20 (CL-14354056) a plain pointer of the same size: read and written only through
+    // GetOwningPawn and SetOwningPawn.
     DefineUProperty(TWeakObjectPtr<AFortPlayerPawn>, OwningPawn)
     DefineUProperty(TWeakObjectPtr<AFortPlayerPawn>, PreviousOwningPawn)
     DefineUStructProperty(FHeldObjectMovementReplicatedData, HeldObjectMovementReplicatedData)
@@ -108,12 +111,16 @@ public:
     static void HookNatives();
 
 private:
-    // Core's names (21.40 names no such steps). The holder lets go of the object: it leaves the pawn with Velocity, and the
-    // pawn's granted weapon goes.
+    // The holder lets go of the object: it leaves the pawn with Velocity. 21.40's DetachFromOwningPawn takes nothing and only
+    // takes the object off the pawn; its callers do the rest, which Core has here in one place.
     void DetachFromOwningPawn(const FVector& DetachLocation, const FRotator& DetachRotation, const FVector& Velocity, EHeldObjectState NewState);
+    // Core's names, this one and BindOwningPawnWeaponUnequipped: the pawn's granted weapon goes.
     void RemoveGrantedWeapon(AFortPlayerController* Controller);
     void AttachToOwningPawn();
     void BindOwningPawnWeaponUnequipped(bool bBind);
-    void OnRep_OwningPawn();
+    // LastOwningPawn: a parameter from 14.20, whose body (0x23D05D0) tells that pawn it no longer holds the object.
+    void OnRep_OwningPawn(AFortPlayerPawn* LastOwningPawn);
+    AFortPlayerPawn* GetOwningPawn() const;
+    void SetOwningPawn(AFortPlayerPawn* Pawn);
     AFortPlayerController* GetOwningController() const;
 };

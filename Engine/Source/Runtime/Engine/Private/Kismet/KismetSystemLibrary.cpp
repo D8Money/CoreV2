@@ -50,14 +50,14 @@ bool UKismetSystemLibrary::DoesImplementInterface(UObject* TestObject, UClass* I
         && Params.Call(StaticClass()->GetDefaultObject()) && Params.Take<bool>(L"ReturnValue");
 }
 
-bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint)
+bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, const TArray<AActor*>& ActorsToIgnore)
 {
     UObject* Actor = nullptr;
     UObject* Component = nullptr;
-    return LineTraceSingle(WorldContextObject, Start, End, TraceChannel, bTraceComplex, bIgnoreSelf, OutImpactPoint, Actor, Component);
+    return LineTraceSingle(WorldContextObject, Start, End, TraceChannel, bTraceComplex, bIgnoreSelf, OutImpactPoint, Actor, Component, nullptr, ActorsToIgnore);
 }
 
-bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, UObject*& OutActor, UObject*& OutComponent, FVector* OutImpactNormal)
+bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, UObject*& OutActor, UObject*& OutComponent, FVector* OutImpactNormal, const TArray<AActor*>& ActorsToIgnore)
 {
     OutActor = nullptr;
     OutComponent = nullptr;
@@ -78,6 +78,10 @@ bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FV
     Params.Set(L"TraceChannel", TraceChannel);
     Params.Set(L"bTraceComplex", bTraceComplex);
     Params.Set(L"bIgnoreSelf", bIgnoreSelf);
+    if (ActorsToIgnore.Num() > 0)
+    {
+        Params.Set(L"ActorsToIgnore", ActorsToIgnore);
+    }
     TArray<uint8_t> Hit;
     Hit.AddZeroed(OutHitProperty->ElementSize);
     if (!Params.Call(StaticClass()->GetDefaultObject()) || !Params.Take<bool>(L"ReturnValue") || !Params.Relocate(L"OutHit", Hit.GetData(), static_cast<size_t>(Hit.Num())))
@@ -109,6 +113,31 @@ bool UKismetSystemLibrary::LineTraceSingle(UObject* WorldContextObject, const FV
     return true;
 }
 
+bool UKismetSystemLibrary::LineTraceSingleByProfile(UObject* WorldContextObject, const FVector& Start, const FVector& End, FName ProfileName, bool bTraceComplex, FVector& OutImpactPoint)
+{
+    UFunction* const Function = FindStaticFunction_LineTraceSingleByProfile();
+    const UStructProperty* const OutHitProperty = Function ? static_cast<const UStructProperty*>(Function->FindPropertyByName(FName(L"OutHit", FNAME_Find))) : nullptr;
+    const UProperty* const ImpactPointProperty = OutHitProperty && OutHitProperty->Struct ? OutHitProperty->Struct->FindPropertyByName(FName(L"ImpactPoint", FNAME_Find)) : nullptr;
+    if (!WorldContextObject || !ImpactPointProperty || ImpactPointProperty->ElementSize != sizeof(FVector))
+    {
+        return false;
+    }
+    Reflection::FParams Params(Function, true);
+    Params.Set(L"WorldContextObject", WorldContextObject);
+    Params.Set(L"Start", Start);
+    Params.Set(L"End", End);
+    Params.Set(L"ProfileName", ProfileName);
+    Params.Set(L"bTraceComplex", bTraceComplex);
+    TArray<uint8_t> Hit;
+    Hit.AddZeroed(OutHitProperty->ElementSize);
+    if (!Params.Call(StaticClass()->GetDefaultObject()) || !Params.Take<bool>(L"ReturnValue") || !Params.Relocate(L"OutHit", Hit.GetData(), static_cast<size_t>(Hit.Num())))
+    {
+        return false;
+    }
+    OutImpactPoint = *reinterpret_cast<const FVector*>(Hit.GetData() + ImpactPointProperty->GetOffset_ForInternal());
+    return true;
+}
+
 TArray<AActor*> UKismetSystemLibrary::CapsuleOverlapActors(UObject* WorldContextObject, const FVector& CapsulePos, float Radius, float HalfHeight, const TArray<uint8_t>& ObjectTypes, UClass* ActorClassFilter, const TArray<AActor*>& ActorsToIgnore)
 {
     // ObjectTypes is a TArray<TEnumAsByte<EObjectTypeQuery>>, a byte each.
@@ -128,6 +157,18 @@ TArray<AActor*> UKismetSystemLibrary::SphereOverlapActors(UObject* WorldContextO
     UFunction* Function = FindStaticFunction_SphereOverlapActors();
     Reflection::FParams Params(Function, true);
     if (!Function || !WorldContextObject || !Params.Set(L"WorldContextObject", WorldContextObject) || !Params.Set(L"SpherePos", SpherePos) || !Params.Set(L"SphereRadius", SphereRadius)
+        || !Params.Set(L"ObjectTypes", ObjectTypes) || !Params.Set(L"ActorClassFilter", ActorClassFilter) || !Params.Set(L"ActorsToIgnore", ActorsToIgnore) || !Params.Call(StaticClass()->GetDefaultObject()))
+    {
+        return TArray<AActor*>();
+    }
+    return Params.Take<TArray<AActor*>>(L"OutActors");
+}
+
+TArray<AActor*> UKismetSystemLibrary::BoxOverlapActors(UObject* WorldContextObject, const FVector& BoxPos, const FVector& BoxExtent, const TArray<uint8_t>& ObjectTypes, UClass* ActorClassFilter, const TArray<AActor*>& ActorsToIgnore)
+{
+    UFunction* Function = FindStaticFunction_BoxOverlapActors();
+    Reflection::FParams Params(Function, true);
+    if (!Function || !WorldContextObject || !Params.Set(L"WorldContextObject", WorldContextObject) || !Params.Set(L"BoxPos", BoxPos) || !Params.Set(L"BoxExtent", BoxExtent)
         || !Params.Set(L"ObjectTypes", ObjectTypes) || !Params.Set(L"ActorClassFilter", ActorClassFilter) || !Params.Set(L"ActorsToIgnore", ActorsToIgnore) || !Params.Call(StaticClass()->GetDefaultObject()))
     {
         return TArray<AActor*>();

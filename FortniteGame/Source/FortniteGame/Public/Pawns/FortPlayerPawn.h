@@ -2,6 +2,7 @@
 
 #include "GameplayEffect.h"
 #include "GameplayTagContainer.h"
+#include "Engine/NetSerialization.h"
 #include "Pawns/FortPawn.h"
 #include "Templates/SubclassOf.h"
 #include "UObject/Stack.h"
@@ -38,12 +39,21 @@ struct FZiplinePawnState
     DefineUnrealStruct(FZiplinePawnState, FortniteGame)
 
 public:
+    DefineUProperty(AActor*, Zipline)
     DefineUProperty(bool, bIsZiplining)
     DefineUProperty(bool, bJumped)
     DefineUProperty(int32_t, AuthoritativeValue)
     DefineUProperty(float, TimeZipliningBegan)
     DefineUProperty(float, TimeZipliningEndedFromJump)
+    static bool HasZipline() { return Member_Zipline.IsAvailable(); }
     static bool HasRideTimes() { return Member_TimeZipliningBegan.IsAvailable() && Member_TimeZipliningEndedFromJump.IsAvailable(); }
+};
+
+// How hard ServerOnExitVehicle tries (10.40+; before, it takes nothing).
+class ETryExitVehicleBehavior
+{
+    DefineUnrealEnum(ETryExitVehicleBehavior, FortniteGame)
+    DefineUEnumValue(ForceAlways)
 };
 
 // The pawn's vehicle seat (AFortPlayerPawn::VehicleStateRep / VehicleStateLocal, 3.5+; 11.00 CL-9603448: 0x20 bytes, the
@@ -57,6 +67,38 @@ public:
     static bool HasVehicle() { return Member_Vehicle.IsAvailable(); }
 };
 
+// 13.20 (CL-13777676): what the client asks for with a pickup, the one parameter struct that took the place of
+// ServerHandlePickup's, ServerHandlePickupWithSwap's and ServerHandlePickupWithRequestedSwap's own parameters (0x24 bytes).
+struct FFortPickupRequestInfo
+{
+    DefineUnrealStruct(FFortPickupRequestInfo, FortniteGame)
+
+public:
+    DefineUProperty(FGuid, SwapWithItem)
+    DefineUProperty(float, FlyTime)
+    DefineUProperty(FVector, Direction)
+    DefineBitfieldUProperty(bPlayPickupSound)
+    DefineBitfieldUProperty(bUseRequestedSwap)
+};
+
+// 12.00+: the stats a pawn's cosmetics show (a progressive outfit's level), replicated to every client. The pawn registers the
+// names its cosmetics watch (13.00 0x2798030 -> 0x21EBAA0, values 0) and possession by a player hands the array that
+// player's StatManager, which fills the values (0x21EC130). A bot's controller has no StatManager.
+struct FFortClientObservedStat : public FFastArraySerializerItem
+{
+    DefineUnrealStruct(FFortClientObservedStat, FortniteGame)
+    DefineUProperty(FName, StatName)
+    DefineUProperty(int32_t, StatValue)
+    static bool IsWritable() { return Member_StatName.IsAvailable() && Member_StatValue.IsAvailable(); }
+};
+
+struct FFortClientObservedStatArray : public FFastArraySerializer
+{
+    DefineUnrealStruct(FFortClientObservedStatArray, FortniteGame)
+    DefineUStructArrayProperty(FFortClientObservedStat, ObservedStats)
+    static bool IsWritable() { return Member_ObservedStats.IsAvailable() && FFortClientObservedStat::IsWritable(); }
+};
+
 class AFortPlayerPawn : public AFortPawn
 {
     DefineUnrealClass(AFortPlayerPawn, FortniteGame)
@@ -68,21 +110,31 @@ class AFortPlayerPawn : public AFortPawn
     DefineUFunction(ServerHandlePickupWithSwap)
     // 8.50 (CL-6058028).
     DefineUFunction(ServerHandlePickupWithRequestedSwap)
+    // 13.20 (CL-13777676): the only pickup RPC. ServerHandlePickup stays as a plain native that sends it.
+    DefineUFunction(ServerHandlePickupInfo)
     DefineUFunction(IsUsingPersonalVehicle)
     // 9.10 on.
     DefineUFunction(GetVehicleActor)
+    DefineUFunction(GetVehicle)
+    DefineUFunction(ServerOnExitVehicle)
+    // 13.00 on.
+    DefineUFunction(GetTetherPawn)
     DefineUFunction(PushAnimBPOverride)
     DefineUFunction(PopAnimBPOverride)
     DefineUFunction(PushFootstepBankOverride)
     DefineUFunction(PopFootstepBankOverride)
     DefineUFunction(OnRep_AnimBPOverride)
     DefineUFunction(OnRep_FootstepBankOverride)
+    DefineUFunction(SetClientObservedStatsFromAnotherPawn)
     // 8.20 on.
     DefineUFunction(UpdateGameStateModifiedGravity)
     // 11.00 on (synced emotes).
     DefineUFunction(PlayGroupEmote)
     // 10.30 on.
     DefineUFunction(ForceOpenParachuteAndOverrideGlider)
+    // 12.00 on: carrying a downed player.
+    DefineUFunction(ServerThrowCarriedPlayer)
+    DefineUFunction(LocalThrowCarriedPlayer)
 
 public:
     DefineUProperty(FGuid, LastEquippedWeaponGUID)
@@ -120,12 +172,15 @@ public:
     // mesh's anim class, keeping OriginalAnimBP, and the footsteps' bank, on the server and each client).
     DefineUProperty(UClass*, AnimBPOverride)
     DefineUProperty(UObject*, FootstepBankOverride)
+    DefineUStructProperty(FFortClientObservedStatArray, ClientObservedStats)
     // 11.00 on: the synced emote's partner (GAB_GroupEmoteRequest sets it on both pawns).
     DefineUProperty(AFortPlayerPawn*, GroupEmoteLookTarget)
     // The gliders that take the place of the loadout's, the last on top (replicated; OnRep_GliderOverride), and whether
     // the landing pops the top one (10.31 0x198C3B0 does it and clears the flag).
     DefineUProperty(TArray<UAthenaGliderItemDefinition*>, GliderOverrideStack)
     DefineUProperty(bool, bResetGliderOverrideOnLanding)
+    // 12.00 on: the downed player this pawn carries (null on builds without carrying).
+    DefineOptionalUProperty(AFortPlayerPawn*, DBNOHoistee)
 
     // From 6.00: the equipped pet's server side (null without a pet).
     DefineUProperty(AFortPlayerPetRepState*, PetState)
@@ -147,6 +202,10 @@ public:
     // dismounts the personal vehicle VehicleItem, through its PersonalVehicleAbility.
     void TogglePersonalVehicle(bool bOn, UFortPersonalVehicleItem* VehicleItem);
     AActor* GetVehicleActor() const;
+    // The build's own (14.10 0x2A361B0; a native, not an RPC): out of the vehicle, whatever is in the way, and next to it.
+    void ServerOnExitVehicle();
+    // 13.00 and later: the pawn this one is tethered to (the Loot Shark it rides), null where the build has no such function.
+    AActor* GetTetherPawn() const;
     // A long interaction's animation (holding interact on a container or a downed teammate), which the controller's
     // long-interaction start asks of its pawn after OnStartLongInteract unless that skips it: the pawn's virtual (5.30
     // AFortPlayerPawnAthena slot 0x1B8, 0x117EAE0; 5.40 slot 0x1C4, 0x118B8E0) activates the abilities tagged
@@ -178,6 +237,8 @@ public:
     // in place of ServerHandlePickup while the controller's bTryPickupSwap is set (interact held), Swap being the held
     // weapon's ItemEntryGuid: the held item goes even when the backpack has room.
     void ServerHandlePickupWithRequestedSwap_Implementation(AFortPickup* Pickup, const FGuid& Swap, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound);
+    // 13.20's pickup RPC (CL-13777676: the shared empty function, slot 0x1ED), which carries what the three above did.
+    void ServerHandlePickupInfo_Implementation(AFortPickup* Pickup, const FFortPickupRequestInfo& Params);
     // Whether Pickup was taken with ServerHandlePickupWithRequestedSwap; asked once, when it arrives
     // (AFortPickup::GivePickupToPlayer).
     static bool ConsumeRequestedSwap(const AFortPickup* Pickup);
@@ -194,11 +255,13 @@ public:
     void PopAnimBPOverride(int32_t Priority, UClass* InAnimBPOverride);
     void PushFootstepBankOverride(int32_t Priority, UObject* InFootstepBankOverride);
     void PopFootstepBankOverride(int32_t Priority, UObject* InFootstepBankOverride);
+    void SetClientObservedStatsFromAnotherPawn(AFortPlayerPawn* OtherPawn);
 
     // From 7.00 (ziplines): the ride's state, replicated (OnRep_ZiplineState sets the zipline movement), and the jump off
     // it, which the server launches as the client does. The jump's two are curve table rows (7.10 +0x1268, 7.20 +0x1270),
     // not scalable floats; 7.00 has neither.
     DefineUStructProperty(FZiplinePawnState, ZiplineState)
+    static bool HasZiplineState() { return Member_ZiplineState.IsAvailable(); }
     DefineUStructProperty(FCurveTableRowHandle, ZiplineJumpDampening)
     DefineUStructProperty(FCurveTableRowHandle, ZiplineJumpStrength)
     static bool HasZiplineJump() { return Member_ZiplineJumpDampening.IsAvailable() && Member_ZiplineJumpStrength.IsAvailable(); }
@@ -231,6 +294,12 @@ public:
     void UpdateGameStateModifiedGravity(float GravityMultiplier);
     DECLARE_FUNCTION(execUpdateGameStateModifiedGravity);
     static void HookGameStateModifiedGravityNative();
+
+    // 12.00 on: the client's request to throw the downed player it carries. The build's implementation is whole (it
+    // starts GAB_ThrowPlayer); the native runs it and then makes the throw the ability's task waits on the client for
+    // (see the .cpp). Core's stand-in for a trigger that doesn't arrive, not a restored function.
+    DECLARE_FUNCTION(execServerThrowCarriedPlayer);
+    static void HookServerThrowCarriedPlayerNative();
 
     // 11.00+: a synced emote's partner has joined. GAB_GroupEmoteRequest (the dance's CustomDanceAbility, waiting on the
     // pawn's OnEmoteInteracted) calls it on the leader and on the partner with the dance's GroupEmoteToStart* emote.
@@ -274,11 +343,14 @@ private:
     DECLARE_FUNCTION(execPopAnimBPOverride);
     DECLARE_FUNCTION(execPushFootstepBankOverride);
     DECLARE_FUNCTION(execPopFootstepBankOverride);
+    DECLARE_FUNCTION(execSetClientObservedStatsFromAnotherPawn);
     static void PushAnimBPOverrideHK(AFortPlayerPawn* This, int32_t Priority, UClass* InAnimBPOverride);
     static void PopAnimBPOverrideHK(AFortPlayerPawn* This, int32_t Priority, UClass* InAnimBPOverride);
     static void PushFootstepBankOverrideHK(AFortPlayerPawn* This, int32_t Priority, UObject* InFootstepBankOverride);
     static void PopFootstepBankOverrideHK(AFortPlayerPawn* This, int32_t Priority, UObject* InFootstepBankOverride);
     static void ServerHandlePickup_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound);
+    // Params is by value in the build (21.40's signature): 0x24 bytes, so the caller passes its copy's address.
+    static void ServerHandlePickupInfo_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, const FFortPickupRequestInfo* Params);
     static void ServerHandlePickupWithSwap_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, const FGuid& Swap, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound);
     static void ServerHandlePickupWithRequestedSwap_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, const FGuid& Swap, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound);
 };

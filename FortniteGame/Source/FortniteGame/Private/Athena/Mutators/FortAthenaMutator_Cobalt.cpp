@@ -1,29 +1,43 @@
 #include "pch.h"
 #include "Athena/Mutators/FortAthenaMutator_Cobalt.h"
 #include "Athena/Mutators/FortAthenaMutator_PerkSystemMutator.h"
+#include "Athena/Mutators/FortAthenaMutator_SynchronizedTeleport.h"
+#include "Athena/Mutators/FortAthenaMutatorUtilities.h"
+#include "Athena/FortAthenaMapInfo.h"
+#include "Athena/FortAthenaSupplyDrop.h"
+#include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
+#include "Player/FortControllerComponent_PerkSystem.h"
 #include "Athena/FortPlayerPawnAthena.h"
 #include "Athena/FortPlayerStateAthena.h"
 #include "Athena/FortPlaylistAthena.h"
 #include "Algo/Sort.h"
+#include "Components/CapsuleComponent.h"
 #include "Athena/FortPoiVolume.h"
 #include "Engine/World.h"
 #include "Finder.h"
+#include "FortAthenaMutator_CobaltHighTower.h"
+#include "FortAthenaMutator_InventoryOverride_CobaltHighTower.h"
 #include "FortTeamInfo.h"
+#include "GameFramework/Character.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Hooks.h"
+#include "Items/FortInventory.h"
+#include "Items/FortItemDefinition.h"
 #include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Math/Rotator.h"
 #include "Math/Transform.h"
 #include "Math/UnrealMathUtility.h"
 #include "Natives.h"
+#include "Packed.h"
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
 #include "TimerManager.h"
@@ -44,6 +58,8 @@ struct FCobaltMatchState
     FTimerHandle RoundTimerHandle;
     FTimerHandle TeleportTimerHandle;
     FTimerHandle RoundEndTimerHandle;
+    // Core's, for bUseStrictBracketStructure: the teams as the first round drew them.
+    TArray<uint8_t> BracketTeams;
 };
 static FCobaltMatchState CobaltMatchState;
 
@@ -81,11 +97,6 @@ static int32_t RoundsToDecide(int32_t NumTeams)
     return Rounds;
 }
 
-static AController* ControllerOf(AFortPlayerStateAthena* PlayerState)
-{
-    return PlayerState ? Cast<AController>(reinterpret_cast<UObject*>(reinterpret_cast<AActor*>(PlayerState)->GetOwner())) : nullptr;
-}
-
 // The base's OnGamePhaseChanged (AFortAthenaMutator_GameModeBase's slot), which the restored override calls first.
 static void (*OnGamePhaseChangedSuper)(AFortAthenaMutator_Cobalt* This, uint8_t NewPhase) = nullptr;
 
@@ -119,6 +130,12 @@ void AAthenaCobaltStormShield::StormShieldShrinkTimerComplete()
     Params.Call(this);
 }
 
+AFortAthenaMutator_Cobalt* AFortAthenaMutator_Cobalt::GetCurrent(const UObject* WorldContextObject)
+{
+    const TArray<AActor*> Mutators = WorldContextObject && IsAvailable() ? UGameplayStatics::GetAllActorsOfClass(WorldContextObject, StaticClass()) : TArray<AActor*>();
+    return Mutators.Num() > 0 ? static_cast<AFortAthenaMutator_Cobalt*>(reinterpret_cast<UObject*>(Mutators[0])) : nullptr;
+}
+
 bool AFortAthenaMutator_Cobalt::IsAvailable()
 {
     static const bool bAvailable = []
@@ -128,7 +145,8 @@ bool AFortAthenaMutator_Cobalt::IsAvailable()
             && Member_FirstRound.IsAvailable() && Member_TeamWinners.IsAvailable() && Member_TeamLosers.IsAvailable() && Member_StormShieldClass.IsAvailable()
             && Member_RoundDuration.IsAvailable() && Member_bIsCobaltFinished.IsAvailable() && Member_bTeleportComplete.IsAvailable()
             && Member_HeightOfSpawnIntoNewStormShield.IsAvailable() && AFortMissionStormShield::FindStaticFunction_InitializeRadiusValue()
-            && AFortMissionStormShield::FindStaticFunction_DestroyStormShield();
+            && AFortMissionStormShield::FindStaticFunction_DestroyStormShield()
+            && (Member_StormShieldRadius.IsAvailable() || (Member_StormShieldRadiusMultiplierPerPlayer.IsAvailable() && Member_StormShieldMinRadiusMultiplier.IsAvailable()));
     }();
     return bAvailable;
 }
@@ -159,12 +177,81 @@ TArray<AFortPlayerStateAthena*> AFortAthenaMutator_Cobalt::GetPlayerStatesForTea
     for (APlayerState* State : static_cast<TArray<APlayerState*>&>(GameState->PlayerArray))
     {
         AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State));
-        if (AthenaState && static_cast<uint8_t>(AthenaState->TeamIndex) == Team && ControllerOf(AthenaState))
+        if (AthenaState && static_cast<uint8_t>(AthenaState->TeamIndex) == Team && AthenaState->GetOwningController())
         {
             States.Add(AthenaState);
         }
     }
     return States;
+}
+
+AAthenaCobaltStormShield* AFortAthenaMutator_Cobalt::GetStormShieldForTeam(uint8_t Team) const
+{
+    TStructArray<FCobaltCombatStormShieldDataEntry>& Entries = static_cast<FCobaltCombatStormShieldArray&>(CombatStormShieldArray).Entries;
+    for (int32_t Index = 0; Index < Entries.Num(); ++Index)
+    {
+        FCobaltCombatStormShieldDataEntry& Entry = Entries[Index];
+        if (static_cast<int8_t>(Entry.RoundIndex) == ActiveRound && Entry.bStormShieldActive && static_cast<TArray<uint8_t>&>(Entry.Teams).Contains(Team))
+        {
+            return Cast<AAthenaCobaltStormShield>(reinterpret_cast<UObject*>(static_cast<AActor*>(Entry.StormShieldActor)));
+        }
+    }
+    return nullptr;
+}
+
+float AFortAthenaMutator_Cobalt::GetStormShieldRadiusForTeams(const TArray<uint8_t>& FightTeams) const
+{
+    if (Member_StormShieldRadius.IsAvailable())
+    {
+        return static_cast<const FScalableFloat&>(StormShieldRadius).GetValueAtLevel(0.0f);
+    }
+    // 13.00's setup is stripped like 12.21's, so its use of the two is a best guess: the per-player radius for every
+    // player of the fight's teams, and never under StormShieldMinRadiusMultiplier of a full fight's (two full teams).
+    const float PerPlayer = static_cast<const FScalableFloat&>(StormShieldRadiusMultiplierPerPlayer).GetValueAtLevel(0.0f);
+    const float MinMultiplier = static_cast<const FScalableFloat&>(StormShieldMinRadiusMultiplier).GetValueAtLevel(0.0f);
+    int32_t NumPlayers = 0;
+    for (uint8_t Team : FightTeams)
+    {
+        NumPlayers += GetPlayerStatesForTeam(Team).Num();
+    }
+    AFortGameStateAthena* GameState = GetWorld() ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GetWorld()->GetGameState())) : nullptr;
+    UFortPlaylistAthena* Playlist = GameState && UFortPlaylistAthena::HasTeamSizes() ? GameState->GetCurrentPlaylist() : nullptr;
+    const int32_t FullFight = 2 * FMath::Max(Playlist ? static_cast<int32_t>(Playlist->MaxTeamSize) : 1, 1);
+    return FMath::Max(PerPlayer * NumPlayers, MinMultiplier * PerPlayer * FullFight);
+}
+
+FVector AFortAthenaMutator_Cobalt::KeepInsideWalls(const FVector& Middle, const FVector& Place) const
+{
+#if WITH_SERVER_CODE
+    // 14.40's Helicarrier stands in a box of blocking volumes (Apollo_BR_Boundary; 14.60 BlockingVolume6 and 15 to 17), solid,
+    // 12000 thick and nearer than the shield's radius: 13275 west of the POI, 20133 east, 17925 south, 22192 north. A team that
+    // came in behind one fell into the sea and died in the storm, and TeleportTo refused a place inside one (#1247). Traced
+    // at the height a round's players come in from, over all terrain, as the pawn's capsule collides; the engine's Pawn
+    // profile for a capsule whose responses are its own (Custom).
+    static const FName Profile = []()
+    {
+        const ACharacter* const Default = AFortPlayerPawnAthena::StaticClass() ? reinterpret_cast<const ACharacter*>(AFortPlayerPawnAthena::StaticClass()->GetDefaultObject()) : nullptr;
+        const UCapsuleComponent* const Capsule = Default ? static_cast<UCapsuleComponent*>(Default->CapsuleComponent) : nullptr;
+        return Capsule ? Capsule->GetCollisionProfileName() : FName();
+    }();
+    const float Height = FMath::Max(static_cast<const FScalableFloat&>(HeightOfSpawnIntoNewStormShield).GetValueAtLevel(0.0f), Place.Z);
+    const FVector Start(Middle.X, Middle.Y, Height);
+    FVector Wall;
+    UObject* const Self = const_cast<UObject*>(reinterpret_cast<const UObject*>(this));
+    const FVector End(Place.X, Place.Y, Height);
+    if (!(!Profile.IsNone() && UKismetSystemLibrary::LineTraceSingleByProfile(Self, Start, End, Profile, false, Wall))
+        && !UKismetSystemLibrary::LineTraceSingleByProfile(Self, Start, End, FName(L"Pawn"), false, Wall))
+    {
+        return Place;
+    }
+    const FVector ToPlace(Place.X - Middle.X, Place.Y - Middle.Y, 0.0f);
+    const float ToWall = FVector(Wall.X - Middle.X, Wall.Y - Middle.Y, 0.0f).Size();
+    // Room for a team side by side (TeleportPlayersToStormShields).
+    const float Part = FMath::Max(ToWall - 1500.0f, ToWall * 0.5f) / FMath::Max(ToPlace.Size(), 1.0f);
+    return FVector(Middle.X + ToPlace.X * Part, Middle.Y + ToPlace.Y * Part, Place.Z);
+#else
+    return Place;
+#endif
 }
 
 // Core's: the teams still in the bracket that have a player state, in team order.
@@ -178,7 +265,7 @@ static TArray<uint8_t> GetAdvancingTeams(const AFortAthenaMutator_Cobalt* Mutato
     {
         AFortPlayerStateAthena* AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State));
         const uint8_t Team = AthenaState ? static_cast<uint8_t>(AthenaState->TeamIndex) : 0;
-        if (AthenaState && Team >= FirstTeam && ControllerOf(AthenaState) && !Losers.Contains(Team) && !Teams.Contains(Team))
+        if (AthenaState && Team >= FirstTeam && AthenaState->GetOwningController() && !Losers.Contains(Team) && !Teams.Contains(Team))
         {
             Teams.Add(Team);
         }
@@ -192,6 +279,12 @@ void AFortAthenaMutator_Cobalt::OnGamePhaseChanged(uint8_t NewPhase)
     // Core's choice of moment: Knockout skips the aircraft (bSkipAircraft, StartsWithNoAirCraft), so the game goes from the
     // warmup to the safe zones, and the bracket starts there, once.
     FCobaltMatchState& State = MatchStateOf(this);
+    if (NewPhase == static_cast<uint8_t>(EAthenaGamePhase::GetEndGame()) && !bIsFinishedDisplayingRoundEndUI)
+    {
+        // Core's: the match ended outside a round's end (the other teams left), so no result is up to wait for.
+        bIsFinishedDisplayingRoundEndUI = true;
+        ForceNetUpdate();
+    }
     if (NewPhase < static_cast<uint8_t>(EAthenaGamePhase::GetSafeZones()) || NewPhase >= static_cast<uint8_t>(EAthenaGamePhase::GetEndGame()) || State.bCobaltStarted)
     {
         return;
@@ -203,6 +296,10 @@ void AFortAthenaMutator_Cobalt::OnGamePhaseChanged(uint8_t NewPhase)
         return;
     }
     State.bCobaltStarted = true;
+    if (AFortAthenaMutator_CobaltHighTower* const HighTower = AFortAthenaMutator_CobaltHighTower::IsAvailable() ? Cast<AFortAthenaMutator_CobaltHighTower>(reinterpret_cast<UObject*>(this)) : nullptr)
+    {
+        HighTower->AllowBuilding();
+    }
     // The bracket's first round is the one that leaves one team after the last round: 16 squads start at round 0, 3
     // squads at FinalRound - 1 (one has a bye), so the two teams' round is GetFinalRoundIndex(): the clients' round name
     // is UCobaltWidgetBase::GetRoundNameIndex (12.21 0xFFFF800962132820: RoundNames.Num() + Max(ActiveRound, 0) -
@@ -231,7 +328,7 @@ void AFortAthenaMutator_Cobalt::OnGamePhaseChanged(uint8_t NewPhase)
             Seat.Team = Team;
             for (AFortPlayerStateAthena* const PlayerState : GetPlayerStatesForTeam(Team))
             {
-                Seat.bHasHuman = Seat.bHasHuman || Cast<APlayerController>(reinterpret_cast<UObject*>(ControllerOf(PlayerState))) != nullptr;
+                Seat.bHasHuman = Seat.bHasHuman || Cast<APlayerController>(reinterpret_cast<UObject*>(PlayerState->GetOwningController())) != nullptr;
                 ++Seat.Players;
             }
         }
@@ -282,11 +379,26 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
         return;
     }
     TArray<uint8_t> Teams = GetAdvancingTeams(this);
-    // Core's: the pairs are drawn at random (21.40's bUseStrictBracketStructure keeps the bracket's tree, which 12.21 has no
-    // trace of).
-    for (int32_t Index = Teams.Num() - 1; Index > 0; --Index)
+    // Core's: the pairs are drawn at random. With bUseStrictBracketStructure (14.10+) only the first round's are; from then on
+    // the winners of two neighbouring fights meet, as the clients' bracket shows.
+    TArray<uint8_t>& BracketTeams = MatchStateOf(this).BracketTeams;
+    if (UsesStrictBracketStructure() && BracketTeams.Num() > 0)
     {
-        SwapElements(Teams, Index, FMath::RandHelper(Index + 1));
+        TArray<uint8_t> Ordered = BracketTeams;
+        Ordered.RemoveAll([&Teams](uint8_t Team) { return !Teams.Contains(Team); });
+        for (const uint8_t Team : Teams)
+        {
+            Ordered.AddUnique(Team);
+        }
+        Teams = Ordered;
+    }
+    else
+    {
+        for (int32_t Index = Teams.Num() - 1; Index > 0; --Index)
+        {
+            SwapElements(Teams, Index, FMath::RandHelper(Index + 1));
+        }
+        BracketTeams = Teams;
     }
     const int32_t NumFights = (Teams.Num() + 1) / 2;
 
@@ -334,7 +446,6 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
         return;
     }
 
-    const float Radius = static_cast<const FScalableFloat&>(StormShieldRadius).GetValueAtLevel(0.0f);
     const float RespawnRatio = static_cast<const FScalableFloat&>(RadiusRatioForRespawn).GetValueAtLevel(0.0f);
     const float MinOffset = static_cast<const FScalableFloat&>(StormShieldShrinkLocationMinOffset).GetValueAtLevel(0.0f);
     const float MaxOffset = static_cast<const FScalableFloat&>(StormShieldShrinkLocationMaxOffset).GetValueAtLevel(0.0f);
@@ -344,6 +455,12 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
     {
         const FTaggedPOI& POI = POIs[Candidates[Chosen[Fight]]];
         const FVector Location = CandidateLocations[Chosen[Fight]];
+        TArray<uint8_t> FightTeams;
+        for (int32_t Slot = Fight * 2; Slot < FMath::Min(Fight * 2 + 2, Teams.Num()); ++Slot)
+        {
+            FightTeams.Add(Teams[Slot]);
+        }
+        const float Radius = GetStormShieldRadiusForTeams(FightTeams);
 
         FActorSpawnParameters SpawnParameters;
         SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -397,18 +514,41 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
         Entry.StormShieldPOILocation = Location;
         Entry.POITag = POI.POITag;
         Entry.RoundIndex = ActiveRound;
-        Entry.Team0RespawnPoint = FVector2D(Location.X + Direction.X, Location.Y + Direction.Y);
-        Entry.Team1RespawnPoint = FVector2D(Location.X - Direction.X, Location.Y - Direction.Y);
+        const FVector Team0Point = KeepInsideWalls(Location, Location + FVector(Direction.X, Direction.Y, 0.0f));
+        const FVector Team1Point = KeepInsideWalls(Location, Location - FVector(Direction.X, Direction.Y, 0.0f));
+        Entry.Team0RespawnPoint = FVector2D(Team0Point.X, Team0Point.Y);
+        Entry.Team1RespawnPoint = FVector2D(Team1Point.X, Team1Point.Y);
         Array.MarkItemDirty(Entry);
         if (EntryTeams.Num() > 1)
         {
-            UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, teams %d and %d fight at %s (%.0f, %.0f, %.0f), radius %.0f"), static_cast<int32_t>(ActiveRound),
-                static_cast<int32_t>(EntryTeams[0]), static_cast<int32_t>(EntryTeams[1]), *POI.POITag.TagName.ToString(), Location.X, Location.Y, Location.Z, Radius);
+            UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, teams %d and %d fight at %s (%.0f, %.0f, %.0f), radius %.0f; they come in at (%.0f, %.0f) and (%.0f, %.0f)"), static_cast<int32_t>(ActiveRound),
+                static_cast<int32_t>(EntryTeams[0]), static_cast<int32_t>(EntryTeams[1]), *POI.POITag.TagName.ToString(), Location.X, Location.Y, Location.Z, Radius, Team0Point.X, Team0Point.Y, Team1Point.X,
+                Team1Point.Y);
         }
         else
         {
             UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, team %d has a bye at %s (%.0f, %.0f, %.0f), radius %.0f"), static_cast<int32_t>(ActiveRound),
                 static_cast<int32_t>(EntryTeams[0]), *POI.POITag.TagName.ToString(), Location.X, Location.Y, Location.Z, Radius);
+        }
+    }
+    // Marvel Knockout's Helicarrier (its POI: Coral Cove's tag, a SpawnOffset off the island, the deck at 21120). The intact
+    // CalculateRespawnData (14.60 0x21BB2F0) finds no place of the island there and AdjustLocationToValidHeight (0x21B1F30)
+    // falls back to RespawnFallbackHeight, 15000, under the deck: who was eliminated fell into the sea below it and the fight
+    // had no opponents left (#1247). Core's: such a round falls back to the height its players came in from.
+    if (const AFortAthenaMutator_Cobalt* const Defaults = HasRespawnFallbackHeight() ? reinterpret_cast<const AFortAthenaMutator_Cobalt*>(reinterpret_cast<UObject*>(this)->GetClass()->GetDefaultObject()) : nullptr)
+    {
+        float FallbackHeight = static_cast<float>(Defaults->RespawnFallbackHeight);
+        for (int32_t Fight = 0; Fight < NumFights; ++Fight)
+        {
+            if (CandidateLocations[Chosen[Fight]].Z > static_cast<float>(Defaults->RespawnFallbackHeight))
+            {
+                FallbackHeight = FMath::Max(FallbackHeight, static_cast<const FScalableFloat&>(HeightOfSpawnIntoNewStormShield).GetValueAtLevel(0.0f));
+            }
+        }
+        if (static_cast<float>(RespawnFallbackHeight) != FallbackHeight)
+        {
+            RespawnFallbackHeight = FallbackHeight;
+            UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, a respawn off the island comes in from %.0f"), static_cast<int32_t>(ActiveRound), FallbackHeight);
         }
     }
     const bool bFirstRound = ActiveRound == FirstRound;
@@ -446,27 +586,45 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
     // finished (Round0Intro, a 5 s Delay, Round0Outro, then OnPerkIntroFinished): set at the first round's drop, the hide
     // came 0.2 s after the show, before the Intro, so the screen came up after its hide and stayed (CoreV2 #1120).
     const FWeakObjectPtr WeakThis(reinterpret_cast<UObject*>(this));
-    if (bFirstRound)
+    // Marvel Knockout's players wait over their fight in every round, so they go there before the versus screen's time.
+    const bool bTeleportFirst = bFirstRound || GetHoldingTeleportMutator() != nullptr;
+    if (bTeleportFirst)
     {
-        World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis]()
+        World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis, bFirstRound]()
         {
             if (AFortAthenaMutator_Cobalt* Mutator = reinterpret_cast<AFortAthenaMutator_Cobalt*>(WeakThis.Get()))
             {
+                if (!bFirstRound)
+                {
+                    DestroyStormShields(Mutator);
+                }
                 Mutator->TeleportPlayersToStormShields();
             }
         }));
     }
     const float Delay = FMath::Max(static_cast<const FScalableFloat&>(MinimumVersusScreenDuration).GetValueAtLevel(0.0f), 0.1f);
-    World->GetTimerManager().SetTimer(MatchStateOf(this).TeleportTimerHandle, FTimerDelegate::CreateLambda([WeakThis, bFirstRound]()
+    // The screen has no way out but bTeleportComplete's OnRep, so it is shown only where the players are held for its time and
+    // that time spans many net updates (6 s in 14.10's and 14.20's data). Elsewhere they are already dropping behind it.
+    if (GetHoldingTeleportMutator() && Delay >= 1.0f)
+    {
+        UpdateWidgetRoundData();
+    }
+    World->GetTimerManager().SetTimer(MatchStateOf(this).TeleportTimerHandle, FTimerDelegate::CreateLambda([WeakThis, bTeleportFirst]()
     {
         if (AFortAthenaMutator_Cobalt* Mutator = reinterpret_cast<AFortAthenaMutator_Cobalt*>(WeakThis.Get()))
         {
-            if (!bFirstRound)
+            if (!bTeleportFirst)
             {
                 DestroyStormShields(Mutator);
                 Mutator->TeleportPlayersToStormShields();
             }
+            if (AFortAthenaMutator_SynchronizedTeleport* const Teleport = Mutator->GetHoldingTeleportMutator())
+            {
+                const int32_t Released = Teleport->ReleasePlayersInStasis();
+                UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, %d players let go"), static_cast<int32_t>(Mutator->ActiveRound), Released);
+            }
             Mutator->bTeleportComplete = true;
+            Mutator->CloseWidgetRoundData();
             Mutator->bRoundStartWidgetSequenceRunning = false;
             Mutator->ForceNetUpdate();
             Mutator->BeginRoundTimer();
@@ -475,14 +633,112 @@ void AFortAthenaMutator_Cobalt::SetupStormShieldsForNextRound_Bracket()
 #endif
 }
 
+// Best guess at Epic's moment: the code that filled it is stripped, and the screen it shows is the one bTeleportComplete's
+// OnRep hides, so it goes out in the net update that clears bTeleportComplete.
+void AFortAthenaMutator_Cobalt::UpdateWidgetRoundData()
+{
+#if WITH_SERVER_CODE
+    if (!Member_WidgetRoundData.IsAvailable() || !FCobaltWidgetRoundData::StaticStruct() || !FCobaltWidgetMatchData::StaticStruct())
+    {
+        return;
+    }
+    FCobaltWidgetRoundData& RoundData = WidgetRoundData;
+    RoundData.RoundNumber = ActiveRound;
+    RoundData.FirstRound = FirstRound;
+    // Empty in the first round. The clients' GetWinningTeam (14.20 0x21641B0) looks up the round before RoundNumber here.
+    TArray<uint8_t>& PreviousWinners = RoundData.PreviousRoundWinners;
+    PreviousWinners.Empty();
+    for (const uint8_t Team : static_cast<TArray<uint8_t>&>(TeamWinners))
+    {
+        PreviousWinners.Add(Team);
+    }
+    TStructArray<FCobaltWidgetMatchData>& Matches = RoundData.CurrentRoundMatches;
+    Matches.Empty();
+    TStructArray<FCobaltCombatStormShieldDataEntry>& Entries = static_cast<FCobaltCombatStormShieldArray&>(CombatStormShieldArray).Entries;
+    for (int32_t Index = 0; Index < Entries.Num(); ++Index)
+    {
+        FCobaltCombatStormShieldDataEntry& Entry = Entries[Index];
+        if (static_cast<int8_t>(Entry.RoundIndex) != ActiveRound)
+        {
+            continue;
+        }
+        FCobaltWidgetMatchData& Match = Matches.AddDefaulted();
+        TArray<uint8_t>& MatchTeams = Match.Teams;
+        for (const uint8_t Team : static_cast<TArray<uint8_t>&>(Entry.Teams))
+        {
+            MatchTeams.Add(Team);
+        }
+        Match.POITag = Entry.POITag;
+    }
+    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, the versus screen is up: %d fights, %d winners of the round before (round data %d, bTeleportComplete %d)"),
+        static_cast<int32_t>(ActiveRound), Matches.Num(), PreviousWinners.Num(), static_cast<int32_t>(RoundData.RoundNumber), bTeleportComplete ? 1 : 0);
+#endif
+}
+
+// Core's: a client that gets the round data only now (it joined late, or lost every packet of the screen's time) would show
+// the screen with no hide to follow. The OnRep shows nothing for a round past GetFinalRoundIndex (14.20 0x216C090, 14.10
+// 0x210FEF0), so the round number leaves the bracket in the same net update that sets bTeleportComplete.
+void AFortAthenaMutator_Cobalt::CloseWidgetRoundData()
+{
+#if WITH_SERVER_CODE
+    if (!Member_WidgetRoundData.IsAvailable() || !FCobaltWidgetRoundData::StaticStruct() || static_cast<TStructArray<FCobaltWidgetMatchData>&>(WidgetRoundData.CurrentRoundMatches).Num() == 0)
+    {
+        return;
+    }
+    WidgetRoundData.RoundNumber = INT8_MAX;
+    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, the versus screen is down (round data %d, bTeleportComplete %d)"), static_cast<int32_t>(ActiveRound),
+        static_cast<int32_t>(WidgetRoundData.RoundNumber), bTeleportComplete ? 1 : 0);
+#endif
+}
+
+AFortAthenaMutator_SynchronizedTeleport* AFortAthenaMutator_Cobalt::GetHoldingTeleportMutator()
+{
+    if (!Member_TeleportMutator.IsAvailable() || !AFortAthenaMutator_SynchronizedTeleport::IsAvailable() || !AFortAthenaMutator_CobaltHighTower::IsAvailable()
+        || !Cast<AFortAthenaMutator_CobaltHighTower>(reinterpret_cast<UObject*>(this)))
+    {
+        return nullptr;
+    }
+    // As in AFortAthenaMutator_Uranium: what sets TeleportMutator is in the stripped server code.
+    AFortAthenaMutator_SynchronizedTeleport* Teleport = TeleportMutator;
+    if (!Teleport)
+    {
+        const TArray<AActor*> Mutators = UGameplayStatics::GetAllActorsOfClass(this, AFortAthenaMutator_SynchronizedTeleport::StaticClass());
+        Teleport = Mutators.Num() > 0 ? static_cast<AFortAthenaMutator_SynchronizedTeleport*>(reinterpret_cast<UObject*>(Mutators[0])) : nullptr;
+        TeleportMutator = Teleport;
+    }
+    return Teleport;
+}
+
 void AFortAthenaMutator_Cobalt::TeleportPlayersToStormShields()
 {
 #if WITH_SERVER_CODE
     // Each team's players skydive in over their side of the shield, side by side. A player without a pawn comes back
-    // through the respawn, which the intact CalculateRespawnData (slot 0xE7) puts in their fight's shield.
+    // through the respawn, which the intact CalculateRespawnData (slot 0xE7) puts in their fight's shield: the last round's
+    // for one who died before ActiveRound changed, as the death stores the place, so theirs is stored anew.
     const float Height = static_cast<const FScalableFloat&>(HeightOfSpawnIntoNewStormShield).GetValueAtLevel(0.0f);
-    const float Spacing = static_cast<const FScalableFloat&>(DistanceBetweenPlayersOfSameTeamDuringRespawn).GetValueAtLevel(0.0f);
+    const float TeamSpacing = static_cast<const FScalableFloat&>(DistanceBetweenPlayersOfSameTeamDuringRespawn).GetValueAtLevel(0.0f);
+    float Spacing = TeamSpacing;
     int32_t Teleported = 0;
+    // Best guess at Epic's site for the two: no build on hand keeps their caller.
+    const bool bResetInventory = ActiveRound != FirstRound && HasInventoryReset() && static_cast<const FScalableFloat&>(ResetPlayerInventoryBetweenRounds).GetValueAtLevel(0.0f) != 0.0f;
+    AFortAthenaMutator_InventoryOverride* const LoadoutMutator = ActiveRound != FirstRound
+        ? AFortAthenaMutator_InventoryOverride::GetActiveLoadoutMutator(Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GetWorld() ? GetWorld()->GetGameState() : nullptr))) : nullptr;
+    if (LoadoutMutator)
+    {
+        // 13.40's Knockout: Shuffle; the first round has the loadout the mutator's BeginPlay picked. Marvel Knockout's next hero.
+        if (AFortAthenaMutator_InventoryOverride_CobaltHighTower* const HighTowerLoadouts = AFortAthenaMutator_InventoryOverride::GetHighTowerLoadouts(LoadoutMutator))
+        {
+            HighTowerLoadouts->ResetInventories();
+        }
+        else
+        {
+            LoadoutMutator->SelectRandomLoadoutForAll();
+        }
+    }
+    UClass* const PerkMutatorClass = AFortAthenaMutator_PerkSystemMutator::StaticClass();
+    const TArray<AActor*> PerkMutators = PerkMutatorClass ? UGameplayStatics::GetAllActorsOfClass(this, PerkMutatorClass) : TArray<AActor*>();
+    AFortAthenaMutator_SynchronizedTeleport* const HoldingTeleport = GetHoldingTeleportMutator();
+    TArray<FSynchronizedTeleportPlayer> HeldPlayers;
     TStructArray<FCobaltCombatStormShieldDataEntry>& Entries = static_cast<FCobaltCombatStormShieldArray&>(CombatStormShieldArray).Entries;
     for (int32_t Index = 0; Index < Entries.Num(); ++Index)
     {
@@ -503,16 +759,67 @@ void AFortAthenaMutator_Cobalt::TeleportPlayersToStormShields()
             const TArray<AFortPlayerStateAthena*> States = GetPlayerStatesForTeam(Teams[Side]);
             for (int32_t Member = 0; Member < States.Num(); ++Member)
             {
-                AController* Controller = ControllerOf(States[Member]);
+                AController* Controller = States[Member]->GetOwningController();
+                if (bResetInventory)
+                {
+                    ResetPlayerInventory(Controller);
+                }
+                // A bot's FreeFalling evaluator knows no storm shield: left alone it falls to a place of the whole island, and all
+                // 31 bots of 14.10's Operation: Knockout Duos died outside theirs within 20 s.
+                AFortAthenaAIBotController* const Bot = Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(Controller));
+                if (Bot && HoldingTeleport && !bResetInventory)
+                {
+                    // The first hero's powers: a player has them from the warmup, a bot is told of the match's loadout only here.
+                    Bot->GivePlaylistLoadout(true);
+                }
+                if (Bot)
+                {
+                    Bot->SetCanBeRespawnedOnDeath(RespawnsPlayers());
+                    // Core's: Operation: Knockout's weapons are the perks its players pick (UnlockPerk, as the versus screen begins).
+                    for (AActor* const PerkMutator : PerkMutators)
+                    {
+                        UFortControllerComponent_PerkSystem::PickSpyTechForBot(Bot, static_cast<AFortAthenaMutator_PerkSystemMutator*>(reinterpret_cast<UObject*>(PerkMutator)));
+                    }
+                    Bot->SkydiveIntoStormShield(this);
+                }
                 AFortPlayerPawnAthena* Pawn = Controller ? Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(static_cast<APawn*>(Controller->Pawn))) : nullptr;
-                if (!Pawn)
+                const bool bWaitsToRespawn = !Pawn || Pawn->IsDead();
+                AFortPlayerControllerAthena* const Player = bWaitsToRespawn ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller)) : nullptr;
+                if (bWaitsToRespawn && !Player)
                 {
                     continue;
+                }
+                // The curve tables of 14.10's Operation: Knockout have no row for the distance, so it is the bare 1 there: a team's
+                // third and fourth had no room, TeleportTo refused them and they died where they had stood. No closer than
+                // two pawns wide.
+                if (const UCapsuleComponent* const Capsule = !bWaitsToRespawn ? reinterpret_cast<ACharacter*>(Pawn)->CapsuleComponent : nullptr)
+                {
+                    Spacing = FMath::Max(TeamSpacing, Capsule->GetScaledCapsuleRadius() * 4.0f);
                 }
                 const float Offset = (static_cast<float>(Member) - static_cast<float>(States.Num() - 1) * 0.5f) * Spacing;
                 const FVector Location = FVector(Point.X, Point.Y, Height) + Across * Offset;
                 const FRotator Rotation(0.0f, Yaw, 0.0f);
-                reinterpret_cast<AActor*>(Pawn)->TeleportTo(Location, Rotation);
+                if (Player)
+                {
+                    if (Player->UpdateRespawnPlace(Location, Rotation))
+                    {
+                        UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, %s waits to respawn and comes back at (%.0f, %.0f, %.0f)"), static_cast<int32_t>(ActiveRound), *Player->GetName(), Location.X,
+                            Location.Y, Location.Z);
+                    }
+                    continue;
+                }
+                if (HoldingTeleport)
+                {
+                    FSynchronizedTeleportPlayer& Held = HeldPlayers[HeldPlayers.AddDefaulted()];
+                    Held.FortPlayerState = States[Member];
+                    Held.TeleportLocation = Location;
+                    Held.TeleportYaw = Yaw;
+                    continue;
+                }
+                if (!reinterpret_cast<AActor*>(Pawn)->TeleportTo(Location, Rotation))
+                {
+                    UE_LOG(LogFortCobalt, Warning, TEXT("Knockout: %s can't be teleported into its fight"), *Controller->GetName());
+                }
                 // A player's client learns of a server teleport only from the correction of its next move, a round trip
                 // later, while bIsSkydiving replicates with this frame's update: its pawn began the skydive where it
                 // stood, under the auto-deploy height, opened the glider at once and glided against the server's skydive
@@ -531,9 +838,166 @@ void AFortAthenaMutator_Cobalt::TeleportPlayersToStormShields()
             }
         }
     }
-    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, %d players teleported into their fights"), static_cast<int32_t>(ActiveRound), Teleported);
+    if (HoldingTeleport)
+    {
+        Teleported = HoldingTeleport->BeginGroupTeleport(HeldPlayers);
+    }
+    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, %d players teleported into their fights%s"), static_cast<int32_t>(ActiveRound), Teleported, HoldingTeleport ? L", held there" : L"");
 #endif
 }
+
+void AFortAthenaMutator_Cobalt::ResetPlayerInventory(AController* Controller) const
+{
+#if WITH_SERVER_CODE
+    // The round's list, and the inventory override's own (13.40's Shuffle takes gadgets and consumables too).
+    AFortAthenaMutator_InventoryOverride* const LoadoutMutator = AFortAthenaMutator_InventoryOverride::GetActiveLoadoutMutator(
+        Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GetWorld() ? GetWorld()->GetGameState() : nullptr)));
+    TArray<EFortItemType> ItemTypes = ItemTypesToRemove;
+    if (LoadoutMutator && AFortAthenaMutator_InventoryOverride::HasItemTypesToRemoveOnReset())
+    {
+        for (const EFortItemType ItemType : static_cast<const TArray<EFortItemType>&>(LoadoutMutator->ItemTypesToRemoveOnReset))
+        {
+            ItemTypes.AddUnique(ItemType);
+        }
+    }
+    // Best guess: Epic's bots (13.00+) as the players, so that they don't meet a pistol with the last round's weapons.
+    if (AFortAthenaAIBotController* const Bot = Cast<AFortAthenaAIBotController>(reinterpret_cast<UObject*>(Controller)))
+    {
+        Bot->RemoveItemsOfTypes(ItemTypes);
+        Bot->GivePlaylistLoadout(true);
+        return;
+    }
+    AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Controller));
+    AFortInventory* const Inventory = PlayerController ? static_cast<AFortInventory*>(PlayerController->WorldInventory) : nullptr;
+    AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(PlayerController);
+    if (!Inventory || !GameMode)
+    {
+        return;
+    }
+    // Marvel Knockout's last hero: no list of item types names the powers.
+    AFortAthenaMutator_InventoryOverride_CobaltHighTower* const HighTowerLoadouts = AFortAthenaMutator_InventoryOverride::GetHighTowerLoadouts(LoadoutMutator);
+    const TArray<UFortGadgetItemDefinition*> RemovedGadgets = HighTowerLoadouts ? HighTowerLoadouts->GetGadgetsToRemoveOnReset() : TArray<UFortGadgetItemDefinition*>();
+    TArray<FGuid> Removals;
+    FFortItemList& ItemList = Inventory->Inventory;
+    TArray<UFortWorldItem*>& Instances = ItemList.ItemInstances;
+    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
+    {
+        FFortItemEntry* const Entry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
+        UFortItemDefinition* const ItemDefinition = Entry ? static_cast<UFortItemDefinition*>(Entry->ItemDefinition) : nullptr;
+        if (ItemDefinition && ItemTypes.Contains(ItemDefinition->ItemType))
+        {
+            Removals.Add(Entry->ItemGuid);
+        }
+        else if (Cast<UFortGadgetItemDefinition>(ItemDefinition) && RemovedGadgets.Contains(static_cast<UFortGadgetItemDefinition*>(ItemDefinition)))
+        {
+            Removals.Add(Entry->ItemGuid);
+        }
+    }
+    for (const FGuid& ItemGuid : Removals)
+    {
+        PlayerController->RemoveInventoryItem(ItemGuid, -1, true);
+    }
+    // The loadout again, as at a match's first spawn, also for a player waiting to respawn: a respawn isn't an initial
+    // spawn, and Knockout's loadout is IntialSpawn only. Without a pawn a gadget is left out, as its passive abilities need
+    // one: an Always loadout's comes with the next pawn (AFortGameModeAthena's GiveMutatorStartingItems).
+    if (LoadoutMutator && AFortGameModeZone::HasGetStartingItems())
+    {
+        TStructArray<FItemAndCount> Items;
+        GameMode->GetStartingItems(Items, true, PlayerController);
+        for (int32_t Index = 0; !static_cast<APawn*>(PlayerController->Pawn) && Index < Items.Num(); ++Index)
+        {
+            if (Cast<UFortGadgetItemDefinition>(static_cast<UFortItemDefinition*>(Items[Index].Item)))
+            {
+                Items[Index].Count = 0;
+            }
+        }
+        PlayerController->GiveStartingItems(Items);
+        Items.Empty();
+    }
+#endif
+}
+
+void AFortAthenaMutator_Cobalt::ScheduleSupplyDrop(FCobaltCombatStormShieldDataEntry& Entry)
+{
+#if WITH_SERVER_CODE
+    // Core's: only for a playlist that lists its own supply drops, which of the Knockouts 13.40's Air Raid alone does.
+    // MinSupplyDropSpawnTime and MaxSupplyDropSpawnTime have defaults (30 and 60) in every one.
+    UWorld* const World = GetWorld();
+    AFortGameStateAthena* const GameState = World && HasSupplyDrops() && UFortSupplyDropInfo::HasSupplyDropClass() && UFortPlaylistAthena::HasSupplyDropInfoList()
+        ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    UFortPlaylistAthena* const Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
+    const TArray<uint8_t>& Teams = Entry.Teams;
+    if (!Playlist || static_cast<const TArray<TAssetPtr<UFortSupplyDropInfo>>&>(Playlist->SupplyDropInfoList).Num() == 0 || Teams.Num() < 2)
+    {
+        return;
+    }
+    const float Min = static_cast<const FScalableFloat&>(MinSupplyDropSpawnTime).GetValueAtLevel(0.0f);
+    const float Max = static_cast<const FScalableFloat&>(MaxSupplyDropSpawnTime).GetValueAtLevel(0.0f);
+    const float Delay = RandomRange(Min, FMath::Max(Min, Max));
+    if (Delay <= 0.0f)
+    {
+        return;
+    }
+    Entry.NextSupplyDropSpawnTime = World->GetTimeSeconds() + Delay;
+    const FWeakObjectPtr WeakThis(reinterpret_cast<UObject*>(this));
+    const FWeakObjectPtr WeakShield(reinterpret_cast<UObject*>(static_cast<AActor*>(Entry.StormShieldActor)));
+    FTimerHandle Handle;
+    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakThis, WeakShield]()
+    {
+        AFortAthenaMutator_Cobalt* const Mutator = reinterpret_cast<AFortAthenaMutator_Cobalt*>(WeakThis.Get());
+        AAthenaCobaltStormShield* const Shield = reinterpret_cast<AAthenaCobaltStormShield*>(WeakShield.Get());
+        if (Mutator && Shield)
+        {
+            Mutator->SpawnSupplyDrop(Shield);
+        }
+    }), Delay, false);
+#endif
+}
+
+void AFortAthenaMutator_Cobalt::SpawnSupplyDrop(AAthenaCobaltStormShield* Shield)
+{
+#if WITH_SERVER_CODE
+    // The fight, if it still runs.
+    FCobaltCombatStormShieldDataEntry* Fight = nullptr;
+    TStructArray<FCobaltCombatStormShieldDataEntry>& Entries = static_cast<FCobaltCombatStormShieldArray&>(CombatStormShieldArray).Entries;
+    for (int32_t Index = 0; Index < Entries.Num(); ++Index)
+    {
+        FCobaltCombatStormShieldDataEntry& Entry = Entries[Index];
+        if (static_cast<int8_t>(Entry.RoundIndex) == ActiveRound && Entry.bStormShieldActive && static_cast<AActor*>(Entry.StormShieldActor) == reinterpret_cast<AActor*>(Shield))
+        {
+            Fight = &Entry;
+        }
+    }
+    AFortGameStateAthena* const GameState = GetWorld() ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GetWorld()->GetGameState())) : nullptr;
+    UFortPlaylistAthena* const Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
+    AFortAthenaMapInfo* const MapInfo = GameState ? static_cast<AFortAthenaMapInfo*>(GameState->MapInfo) : nullptr;
+    // HasLlamas finds the map info's supply drop functions.
+    if (!Fight || bIsCobaltFinished || !Playlist || !MapInfo || !AFortAthenaMapInfo::HasSupplyDropPlacementHeights() || !AFortAthenaMapInfo::HasLlamas())
+    {
+        return;
+    }
+    const TArray<TAssetPtr<UFortSupplyDropInfo>>& Infos = Playlist->SupplyDropInfoList;
+    UFortSupplyDropInfo* const Info = Infos.Num() > 0 ? SoftElementAt(Infos, FMath::RandHelper(Infos.Num())).LoadSynchronous() : nullptr;
+    UClass* const SupplyDropClass = Info ? static_cast<UClass*>(Info->SupplyDropClass) : nullptr;
+    if (SupplyDropClass)
+    {
+        // Core's: anywhere in what is left of the shield.
+        const FVector Center = reinterpret_cast<AActor*>(Shield)->GetTransform().GetLocation();
+        const float Radius = AFortMissionStormShield::HasCurrentLocalRadius() && Shield->CurrentLocalRadius > 0.0f ? static_cast<float>(Shield->CurrentLocalRadius) : GetStormShieldRadiusForTeams(Fight->Teams);
+        const FVector Location = MapInfo->PickSupplyDropLocation(Center, Radius);
+        const FRotator Rotation(0.0f, FMath::FRand() * 360.0f, 0.0f);
+        AFortAthenaSupplyDrop* const SupplyDrop = MapInfo->SpawnSupplyDropAtLocation(Location, Rotation, SupplyDropClass, static_cast<const FScalableFloat&>(MapInfo->SupplyDropMaxPlacementHeight).GetValueAtLevel(0.0f),
+            static_cast<const FScalableFloat&>(MapInfo->SupplyDropMinPlacementHeight).GetValueAtLevel(0.0f));
+        const FVector Placed = SupplyDrop ? SupplyDrop->GetTransform().GetLocation() : Location;
+        UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d, supply drop %s at (%.0f, %.0f, %.0f), within %.0f of its fight"), static_cast<int32_t>(ActiveRound), *GetNameSafe(SupplyDrop), Placed.X, Placed.Y, Placed.Z,
+            Radius);
+    }
+    ScheduleSupplyDrop(*Fight);
+#endif
+}
+
+// 14.40, the first build whose AwardTeamScore looks at TeamWinners.
+static constexpr uint32_t FirstTeamWinnersScoreCheckChangelist = 14550713;
 
 void AFortAthenaMutator_Cobalt::BeginRoundTimer()
 {
@@ -565,6 +1029,15 @@ void AFortAthenaMutator_Cobalt::BeginRoundTimer()
                 Target->StormShieldShrinkTimerComplete();
             }
         }), ShrinkDelay, false);
+        ScheduleSupplyDrop(Entry);
+    }
+    // From 14.40 AwardTeamScore (14.60 0x21B2BB0) gives nothing while a team of the fight is in TeamWinners, so with the last
+    // round's winners still there every fight after the first round stayed at 0 to 0 (CoreV2 #1247; 14.10 to 14.30 have no
+    // such check). Best guess at Epic's site, whose round code is stripped: once the versus screen, which shows them, is
+    // down. OnRep_TeamWinners (0x21CEB60) does nothing for an empty list.
+    if (Packed::Changelist() >= FirstTeamWinnersScoreCheckChangelist)
+    {
+        static_cast<TArray<uint8_t>&>(TeamWinners).Empty();
     }
     bClientPlaylistTimerStarted = true;
     ForceNetUpdate();
@@ -581,7 +1054,8 @@ void AFortAthenaMutator_Cobalt::BeginRoundTimer()
 #endif
 }
 
-// Core's: the round's winner of a fight (TeamScores, then TieBreakerTeam, then TotalDamageDealt).
+// Core's: the round's winner of a fight (TeamScores, then TieBreakerTeam, then TotalDamageDealt); 0 when neither team has
+// anyone left in the match.
 static uint8_t DecideFightWinner(const AFortAthenaMutator_Cobalt* Mutator, const FCobaltCombatStormShieldDataEntry& Entry)
 {
     const TArray<uint8_t>& Teams = Entry.Teams;
@@ -595,6 +1069,10 @@ static uint8_t DecideFightWinner(const AFortAthenaMutator_Cobalt* Mutator, const
     if (bFirstPresent != bSecondPresent)
     {
         return bFirstPresent ? Teams[0] : Teams[1];
+    }
+    if (!bFirstPresent)
+    {
+        return 0;
     }
     const TArray<int32_t>& Scores = Entry.TeamScores;
     if (Scores.Num() == 2 && Scores[0] != Scores[1])
@@ -615,11 +1093,38 @@ static uint8_t DecideFightWinner(const AFortAthenaMutator_Cobalt* Mutator, const
     return Teams[FMath::RandHelper(2)];
 }
 
+// Core's: the round's accolades for a team, one for the round and one more for winning it. Which moment Epic gave them at
+// isn't in any image; Operation: Infiltration's intact round end (12.61 0x1AFFF80) gives its two as the round is decided.
+static void GrantRoundAccolades(AFortAthenaMutator_Cobalt* Mutator, uint8_t Team, bool bWonRound)
+{
+#if WITH_SERVER_CODE
+    if (!AFortAthenaMutator_Cobalt::HasRoundAccolades())
+    {
+        return;
+    }
+    for (AFortPlayerStateAthena* State : Mutator->GetPlayerStatesForTeam(Team))
+    {
+        AFortPlayerControllerAthena* const Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwningController()));
+        if (!Controller)
+        {
+            continue;
+        }
+        UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(Mutator, Mutator->RoundCompleteAccoladeTag, Controller);
+        if (bWonRound)
+        {
+            UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(Mutator, Mutator->RoundWinAccoladeTag, Controller);
+        }
+    }
+#endif
+}
+
 void AFortAthenaMutator_Cobalt::OnRoundTimerComplete()
 {
 #if WITH_SERVER_CODE
     UWorld* World = GetWorld();
-    if (!World || bIsCobaltFinished)
+    // The match may have ended without the bracket, the other teams having left.
+    const AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(this);
+    if (!World || bIsCobaltFinished || (GameMode && GameMode->IsInEndGamePhase()))
     {
         return;
     }
@@ -637,7 +1142,10 @@ void AFortAthenaMutator_Cobalt::OnRoundTimerComplete()
             continue;
         }
         const uint8_t Winner = DecideFightWinner(this, Entry);
-        Winners.AddUnique(Winner);
+        if (Winner != 0)
+        {
+            Winners.AddUnique(Winner);
+        }
         for (uint8_t Team : static_cast<TArray<uint8_t>&>(Entry.Teams))
         {
             if (Team != Winner)
@@ -645,12 +1153,13 @@ void AFortAthenaMutator_Cobalt::OnRoundTimerComplete()
                 Losers.AddUnique(Team);
                 AllLosers.AddUnique(Team);
             }
+            GrantRoundAccolades(this, Team, Team == Winner);
         }
         Entry.bStormShieldActive = false;
         Array.MarkItemDirty(Entry);
         const TArray<int32_t>& Scores = Entry.TeamScores;
-        UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d at %s, team %d wins (%d to %d)"), static_cast<int32_t>(ActiveRound), *static_cast<FGameplayTag>(Entry.POITag).TagName.ToString(),
-            static_cast<int32_t>(Winner), Scores.Num() > 0 ? Scores[0] : 0, Scores.Num() > 1 ? Scores[1] : 0);
+        UE_LOG(LogFortCobalt, Log, TEXT("Knockout: round %d at %s, %s (%d to %d)"), static_cast<int32_t>(ActiveRound), *static_cast<FGameplayTag>(Entry.POITag).TagName.ToString(),
+            *(Winner != 0 ? FString::Printf(L"team %d wins", static_cast<int32_t>(Winner)) : FString(L"nobody is left")), Scores.Num() > 0 ? Scores[0] : 0, Scores.Num() > 1 ? Scores[1] : 0);
     }
     // Every team but one is out: the bracket is over (with respawns on, the mutator's CheckWinConditionOnPlayerRemoval
     // keeps the game's own last-team check from ending it).
@@ -658,6 +1167,8 @@ void AFortAthenaMutator_Cobalt::OnRoundTimerComplete()
     {
         bIsCobaltFinished = true;
     }
+    // Cleared only here, not as a round starts, so a loser's post-game screen isn't held back by the next round.
+    bIsFinishedDisplayingRoundEndUI = false;
     ForceNetUpdate();
 
     // The losers' screens show the round's result (OnRep_TeamWinners) before they go to spectate.
@@ -670,6 +1181,9 @@ void AFortAthenaMutator_Cobalt::OnRoundTimerComplete()
         {
             return;
         }
+        // Best guess at Epic's moment (the writer is stripped): the result's time is up as the losers go to spectate.
+        Mutator->bIsFinishedDisplayingRoundEndUI = true;
+        Mutator->ForceNetUpdate();
         EliminateLosers(Mutator, Losers);
         const TArray<uint8_t>& RoundWinners = Mutator->TeamWinners;
         if (Mutator->bIsCobaltFinished)
@@ -716,7 +1230,7 @@ static void EliminateLosers(AFortAthenaMutator_Cobalt* Mutator, const TArray<uin
     {
         for (AFortPlayerStateAthena* State : Mutator->GetPlayerStatesForTeam(Team))
         {
-            AController* Controller = ControllerOf(State);
+            AController* Controller = State->GetOwningController();
             AFortPawn* Pawn = Controller ? Cast<AFortPawn>(reinterpret_cast<UObject*>(static_cast<APawn*>(Controller->Pawn))) : nullptr;
             if (Pawn)
             {
@@ -729,6 +1243,7 @@ static void EliminateLosers(AFortAthenaMutator_Cobalt* Mutator, const TArray<uin
 #endif
 }
 
+// WinningTeam 0: nobody is left of the bracket, the match ends without a winner.
 static void FinishCobalt(AFortAthenaMutator_Cobalt* Mutator, uint8_t WinningTeam)
 {
 #if WITH_SERVER_CODE
@@ -738,29 +1253,17 @@ static void FinishCobalt(AFortAthenaMutator_Cobalt* Mutator, uint8_t WinningTeam
         UE_LOG(LogFortCobalt, Warning, TEXT("Knockout: team %d wins the bracket, but StartEndGamePhase isn't found: the match doesn't end"), static_cast<int32_t>(WinningTeam));
         return;
     }
-    // The winning team takes place 1; the first of its players is the game's winner, the others hear of the team's win.
-    AFortPlayerControllerAthena* Winner = nullptr;
-    TArray<AFortPlayerControllerAthena*> Teammates;
-    for (AFortPlayerStateAthena* State : Mutator->GetPlayerStatesForTeam(WinningTeam))
+    if (GameMode->IsInEndGamePhase())
     {
-        State->Place = 1;
-        reinterpret_cast<AActor*>(State)->ForceNetUpdate();
-        AFortPlayerControllerAthena* Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(ControllerOf(State)));
-        if (Controller && !Winner)
-        {
-            Winner = Controller;
-        }
-        else if (Controller)
-        {
-            Teammates.Add(Controller);
-        }
+        return;
     }
-    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: team %d wins the bracket, the match ends"), static_cast<int32_t>(WinningTeam));
-    Natives::AFortGameModeAthena_StartEndGamePhase(GameMode, Winner, nullptr, nullptr, EDeathCause::GetUnspecified());
-    for (AFortPlayerControllerAthena* Teammate : AFortPlayerControllerAthena::HasClientNotifyTeamWonFinisher() ? Teammates : TArray<AFortPlayerControllerAthena*>())
+    UE_LOG(LogFortCobalt, Log, TEXT("Knockout: %s, the match ends"), *(WinningTeam != 0 ? FString::Printf(L"team %d wins the bracket", static_cast<int32_t>(WinningTeam)) : FString(L"nobody is left in the bracket")));
+    TArray<uint8_t> WinningTeams;
+    if (WinningTeam != 0)
     {
-        Teammate->ClientNotifyTeamWon(nullptr, nullptr, EDeathCause::GetUnspecified());
+        WinningTeams.Add(WinningTeam);
     }
+    GameMode->EndMatchForTeams(WinningTeams);
 #endif
 }
 
@@ -801,19 +1304,114 @@ static void OnGamePhaseChangedHK(AFortAthenaMutator_Cobalt* This, uint8_t NewPha
     This->OnGamePhaseChanged(NewPhase);
 }
 
+// The round's first elimination ("First Score"): the mutator's FortGameStateAthena_OnPostEarnedKill, which
+// AFortGameStateAthena::OnPostEarnedKill calls, is intact (12.61 slot 0x117, 0x1A9A110) up to its call of the stripped
+// UFortAthenaMutatorUtilities::GrantAccoladeToPlayer, whose arguments are still set up: the mutator,
+// FirstEliminationAccoladeTag and the killer's controller.
+//
+// 12.21 (0x19B7170) kept the rest of the handler but not the call: once bAwardedFirstElimination (Core's name: unreflected,
+// the mutator's first elimination of the match, which only sets it) is set, a fight's first elimination just marks the
+// fight. No call to redirect is left, so its slot is swapped and the accolade given where the handler marks one.
+static ptrdiff_t bAwardedFirstElimination = -1;
+static void (*OnPostEarnedKillOG)(AFortAthenaMutator_Cobalt* This, AFortPlayerController* KillEarner) = nullptr;
+
+static int32_t CountFirstEliminations(const AFortAthenaMutator_Cobalt* This)
+{
+    int32_t Count = 0;
+    FCobaltCombatStormShieldArray& Shields = This->CombatStormShieldArray;
+    for (int32_t Index = 0; Index < Shields.Entries.Num(); ++Index)
+    {
+        Count += Shields.Entries[Index].bAwardedFirstEliminationOfRound ? 1 : 0;
+    }
+    return Count;
+}
+
+static void OnPostEarnedKillHK(AFortAthenaMutator_Cobalt* This, AFortPlayerController* KillEarner)
+{
+    const bool bAwardedBefore = *(reinterpret_cast<const uint8_t*>(This) + bAwardedFirstElimination) != 0;
+    const int32_t Before = CountFirstEliminations(This);
+    OnPostEarnedKillOG(This, KillEarner);
+    if (bAwardedBefore && CountFirstEliminations(This) > Before)
+    {
+        UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(This, This->FirstEliminationAccoladeTag, KillEarner);
+    }
+}
+
+// The kill handler whose GrantAccoladeToPlayer call was redirected: a child class has the same one.
+static void* RedirectedKillHandler = nullptr;
+
+static bool RestoreRemovedFirstEliminationAccolade(void** VTable, int32_t Index)
+{
+    if (!VTable || Index < 0 || !AFortAthenaMutator_Cobalt::HasFirstEliminationAccolade())
+    {
+        return false;
+    }
+    const ptrdiff_t Offset = Finder::CobaltFirstEliminationOffset(reinterpret_cast<uintptr_t>(VTable[Index]), FCobaltCombatStormShieldDataEntry::GetAwardedFirstEliminationOffset());
+    if (Offset < 0)
+    {
+        return false;
+    }
+    bAwardedFirstElimination = Offset;
+    OnPostEarnedKillOG = reinterpret_cast<decltype(OnPostEarnedKillOG)>(VTable[Index]);
+    Hooks::SwapVTable(L"AFortAthenaMutator_Cobalt::FortGameStateAthena_OnPostEarnedKill", VTable, Index, reinterpret_cast<void*>(&OnPostEarnedKillHK));
+    UE_LOG(LogFortCobalt, Log, TEXT("Finder: AFortAthenaMutator_Cobalt's kill handler (slot 0x%X) lost its GrantAccoladeToPlayer call, restored (first elimination flag +0x%X)"), Index, static_cast<int32_t>(Offset));
+    return true;
+}
+
+// Where the jumps (jmp rel32) at Address lead.
+static uintptr_t FollowJumps(uintptr_t Address)
+{
+    for (int32_t Jumps = 0; Address && Jumps < 4 && *reinterpret_cast<const uint8_t*>(Address) == 0xE9; ++Jumps)
+    {
+        Address += 5 + *reinterpret_cast<const int32_t*>(Address + 1);
+    }
+    return Address;
+}
+
+static void RestoreFirstEliminationAccolade(void** VTable)
+{
+#if WITH_SERVER_CODE
+    const int32_t Index = AFortAthenaMutator::HasOnPostEarnedKill() ? Natives::AFortAthenaMutator_OnPostEarnedKillIndex : -1;
+    // 14.10's CobaltHighTower has a jmp to Cobalt's (0x12C0DD0 -> 0x2102720).
+    void* const Handler = VTable && Index >= 0 ? reinterpret_cast<void*>(FollowJumps(reinterpret_cast<uintptr_t>(VTable[Index]))) : nullptr;
+    if (Handler && RedirectedKillHandler && Handler == RedirectedKillHandler)
+    {
+        return;
+    }
+    uint8_t* const Call = Handler ? Finder::StrippedCallIn(reinterpret_cast<uintptr_t>(Handler), &Finder::IsStubFunction) : nullptr;
+    if (!Call && RestoreRemovedFirstEliminationAccolade(VTable, Index))
+    {
+        return;
+    }
+    if (!Call)
+    {
+        UE_LOG(LogFortCobalt, Warning, TEXT("Finder: AFortAthenaMutator_Cobalt's stripped GrantAccoladeToPlayer call not found (kill slot %d), a round's first elimination gives no accolade"), Index);
+        return;
+    }
+    RedirectedKillHandler = Handler;
+    Hooks::RedirectCall(L"UFortAthenaMutatorUtilities::GrantAccoladeToPlayer", Call, reinterpret_cast<void*>(&UFortAthenaMutatorUtilities::GrantAccoladeToPlayer));
+#endif
+}
+
 void AFortAthenaMutator_Cobalt::HookVTables()
+{
+    HookVTables(StaticClass());
+}
+
+void AFortAthenaMutator_Cobalt::HookVTables(UClass* Class)
 {
 #if WITH_SERVER_CODE
     // 12.20+ only: the class and its storm shield's members gate it.
     UClass* const BaseClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaMutator_GameModeBase");
-    if (!StaticClass() || !BaseClass || !IsAvailable())
+    if (!Class || !BaseClass || !IsAvailable())
     {
         return;
     }
-    UObject* const Default = StaticClass()->GetDefaultObject(false);
+    UObject* const Default = Class->GetDefaultObject(false);
     UObject* const BaseDefault = BaseClass->GetDefaultObject(false);
     void** const VTable = Default ? *reinterpret_cast<void***>(Default) : nullptr;
     void** const BaseVTable = BaseDefault ? *reinterpret_cast<void***>(BaseDefault) : nullptr;
+    RestoreFirstEliminationAccolade(VTable);
     // The slot is the one the base's OnGamePhaseChanged UFunction calls (12.21 exec 0x26A1F10: call [rax+0xC70], 0x18E).
     UFunction* const Function = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortAthenaMutator_GameModeBase:OnGamePhaseChanged");
     const std::vector<int32_t> Calls = Function && Function->GetNativeFunc() ? Finder::DecodedVirtualCallDisplacements(reinterpret_cast<uintptr_t>(Function->GetNativeFunc())) : std::vector<int32_t>();
@@ -823,16 +1421,15 @@ void AFortAthenaMutator_Cobalt::HookVTables()
         UE_LOG(LogFortCobalt, Warning, TEXT("Finder: AFortAthenaMutator_Cobalt::OnGamePhaseChanged's slot not found, Knockout's rounds aren't restored"));
         return;
     }
-    // Stripped: Cobalt's override is a lone jmp to the base's (12.21 0x19BC750 -> 0x19EA320).
-    const auto* Entry = static_cast<const uint8_t*>(VTable[Index]);
-    const uintptr_t JumpTarget = Entry && Entry[0] == 0xE9 ? reinterpret_cast<uintptr_t>(Entry) + 5 + *reinterpret_cast<const int32_t*>(Entry + 1) : 0;
-    if (VTable[Index] != BaseVTable[Index] && JumpTarget != reinterpret_cast<uintptr_t>(BaseVTable[Index]))
+    // Stripped: Cobalt's override is a lone jmp to the base's (12.21 0x19BC750 -> 0x19EA320), 14.10's CobaltHighTower's a jmp
+    // to Cobalt's (0x12C0F80 -> 0x12CEE70 -> 0x213A300).
+    if (VTable[Index] != BaseVTable[Index] && FollowJumps(reinterpret_cast<uintptr_t>(VTable[Index])) != FollowJumps(reinterpret_cast<uintptr_t>(BaseVTable[Index])))
     {
-        UE_LOG(LogFortCobalt, Log, TEXT("Finder: AFortAthenaMutator_Cobalt::OnGamePhaseChanged (slot 0x%X) has a body, left as it is"), Index);
+        UE_LOG(LogFortCobalt, Log, TEXT("Finder: %s::OnGamePhaseChanged (slot 0x%X) has a body, left as it is"), *Class->GetName(), Index);
         return;
     }
     OnGamePhaseChangedSuper = reinterpret_cast<decltype(OnGamePhaseChangedSuper)>(BaseVTable[Index]);
     Hooks::SwapVTable(L"AFortAthenaMutator_Cobalt::OnGamePhaseChanged", VTable, Index, reinterpret_cast<void*>(&OnGamePhaseChangedHK));
-    UE_LOG(LogFortCobalt, Log, TEXT("Finder: AFortAthenaMutator_Cobalt::OnGamePhaseChanged (slot 0x%X) is stripped, restored (Knockout's rounds)"), Index);
+    UE_LOG(LogFortCobalt, Log, TEXT("Finder: %s::OnGamePhaseChanged (slot 0x%X) is stripped, restored (Knockout's rounds)"), *Class->GetName(), Index);
 #endif
 }

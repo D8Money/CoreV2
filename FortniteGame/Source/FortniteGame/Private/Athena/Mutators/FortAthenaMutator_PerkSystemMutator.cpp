@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Athena/Mutators/FortAthenaMutator_PerkSystemMutator.h"
 #include "Finder.h"
+#include "Natives.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "UObject/UObjectGlobals.h"
@@ -64,6 +65,13 @@ uintptr_t AFortAthenaMutator_PerkSystemMutator::OnClientPawnLoadedOverride()
                 return reinterpret_cast<uintptr_t>(VTable[Slot]);
             }
         }
+        // 14.10 (CL-14312695) no longer has the Goose mutator: the slot from Wick's Bounty's override.
+        if (VTable && !GooseVTable && Finder::ResolveWaxOnClientPawnLoadedLive())
+        {
+            const int32_t Slot = Natives::AFortAthenaMutator_Wax_OnClientPawnLoadedIndex;
+            UE_LOG(LogFortPerkSystem, Log, TEXT("Finder: AFortAthenaMutator::FortGameStateAthena_OnClientPawnLoaded is slot 0x%X"), Slot);
+            return reinterpret_cast<uintptr_t>(VTable[Slot]);
+        }
         return 0;
     }();
     return Override;
@@ -108,6 +116,24 @@ int32_t AFortAthenaMutator_PerkSystemMutator::HandleInitNewPlayerIndex()
     return Index;
 #else
     return -1;
+#endif
+}
+
+void AFortAthenaMutator_PerkSystemMutator::KeepRespawnsBlockedUntilRelease()
+{
+#if WITH_SERVER_CODE
+    if (!Member_MaxTimeAtPerkScreen.IsAvailable() || !Member_MaxTimeToBlockRespawn.IsAvailable())
+    {
+        return;
+    }
+    const float Release = static_cast<const FScalableFloat&>(MaxTimeAtPerkScreen).GetValueAtLevel(0.0f);
+    FScalableFloat& Block = MaxTimeToBlockRespawn;
+    const float BlockTime = Block.GetValueAtLevel(0.0f);
+    if (BlockTime > 0.0f && BlockTime <= Release)
+    {
+        Block.Value = Block.Value * (Release + 1.0f) / BlockTime;
+        UE_LOG(LogFortPerkSystem, Log, TEXT("Perks: respawns stay blocked for %.1f s instead of %.1f, past the perk screen's %.1f"), Block.GetValueAtLevel(0.0f), BlockTime, Release);
+    }
 #endif
 }
 

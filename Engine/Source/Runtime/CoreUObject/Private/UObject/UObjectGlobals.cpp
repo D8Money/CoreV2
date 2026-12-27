@@ -11,6 +11,16 @@ FSimpleMulticastDelegate* FCoreUObjectDelegates::GetPreGarbageCollectDelegate()
     return Finder::ResolvePreGarbageCollectLive() ? static_cast<FSimpleMulticastDelegate*>(Natives::FCoreUObjectDelegates_PreGarbageCollect) : nullptr;
 }
 
+TMulticastDelegate<const FString&>* FCoreUObjectDelegates::GetPreLoadMap()
+{
+    return Finder::ResolveLoadMapDelegatesLive() ? static_cast<TMulticastDelegate<const FString&>*>(Natives::FCoreUObjectDelegates_PreLoadMap) : nullptr;
+}
+
+TMulticastDelegate<UWorld*>* FCoreUObjectDelegates::GetPostLoadMapWithWorld()
+{
+    return Finder::ResolveLoadMapDelegatesLive() ? static_cast<TMulticastDelegate<UWorld*>*>(Natives::FCoreUObjectDelegates_PostLoadMapWithWorld) : nullptr;
+}
+
 bool UObjectInitialized()
 {
     static constinit bool bInitialized = false;
@@ -45,5 +55,8 @@ UObject* StaticLoadObject(UClass* Class, UObject* InOuter, const wchar_t* Name, 
 
 UObject* StaticConstructObject_Internal(UClass* Class, UObject* InOuter, FName Name, EObjectFlags SetFlags, EInternalObjectFlags InternalSetFlags, UObject* Template, bool bCopyTransientsFromClassDefaults, void* InstanceGraph, bool bAssumeTemplateIsArchetype)
 {
-    return Natives::StaticConstructObject_Internal(Class, InOuter, Name, SetFlags, static_cast<int32_t>(InternalSetFlags), Template, bCopyTransientsFromClassDefaults, InstanceGraph, bAssumeTemplateIsArchetype);
+    // 14.00 (CL-14211474 0x35AFC00) added ExternalPackage, the package the object is saved in when that isn't its outer's, and
+    // hands it to StaticAllocateObject; older builds ignore the extra argument. Left out, the object got whatever was on the
+    // stack for its package, and GetOutermost returned that.
+    return Natives::StaticConstructObject_Internal(Class, InOuter, Name, SetFlags, static_cast<int32_t>(InternalSetFlags), Template, bCopyTransientsFromClassDefaults, InstanceGraph, bAssumeTemplateIsArchetype, nullptr);
 }

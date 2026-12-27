@@ -13,6 +13,7 @@
 #include "Items/FortItem.h"
 #include "Items/FortItemDefinition.h"
 #include "Items/FortLootPackage.h"
+#include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Log.h"
 #include "Missions/FortMission.h"
@@ -23,7 +24,7 @@
 #include "Templates/Casts.h"
 #include "TimerManager.h"
 #include "UI/FrontEnd/FortMissionGenerator.h"
-#include "UObject/UObjectIterator.h"
+#include "UObject/StructOnScope.h"
 #include "UObject/WeakObjectPtr.h"
 #include "Logging/LogMacros.h"
 
@@ -188,7 +189,9 @@ UFortMissionGenerator* AFortGameStateZone::GetMissionGenerator() const
 // 0xFFF10), so Core's sends it.
 bool AFortGameStateZone::IsRespawningAllowed(AFortPlayerState* PlayerState) const
 {
-    UFunction* Function = FindStaticFunction_IsRespawningAllowed();
+    // Never asked with no player: the build's own rule says no to that (14.30 0x2085D70), but a mutator's may read the player
+    // unchecked (14.30's AFortAthenaMutator_Argon, 0x1320790).
+    UFunction* Function = PlayerState ? FindStaticFunction_IsRespawningAllowed() : nullptr;
     if (!Function)
     {
         return false;
@@ -288,18 +291,18 @@ static int32_t ApplyGameplayModifiersToReadyActors(AFortGameStateZone* GameState
     TArray<UObject*> Targets;
     Targets.Add(EnvironmentActor);
     UWorld* const World = GameStateZone->GetWorld();
-    for (TObjectIterator<AFortPawn> It; It; ++It)
+    for (AActor* const Actor : UGameplayStatics::GetAllActorsOfClass(World, AFortPawn::StaticClass()))
     {
-        if (static_cast<UAbilitySystemComponent*>(It->AbilitySystemComponent) && It->GetWorld() == World && !It->IsPendingKill())
+        if (static_cast<UAbilitySystemComponent*>(reinterpret_cast<AFortPawn*>(Actor)->AbilitySystemComponent))
         {
-            Targets.Add(reinterpret_cast<UObject*>(*It));
+            Targets.Add(reinterpret_cast<UObject*>(Actor));
         }
     }
-    for (TObjectIterator<ABuildingActor> It; It; ++It)
+    for (AActor* const Actor : UGameplayStatics::GetAllActorsOfClass(World, ABuildingActor::StaticClass()))
     {
-        if (static_cast<UAbilitySystemComponent*>(It->AbilitySystemComponent) && It->GetWorld() == World && !It->IsPendingKill())
+        if (static_cast<UAbilitySystemComponent*>(reinterpret_cast<ABuildingActor*>(Actor)->AbilitySystemComponent))
         {
-            Targets.Add(reinterpret_cast<UObject*>(*It));
+            Targets.Add(reinterpret_cast<UObject*>(Actor));
         }
     }
 
@@ -373,6 +376,63 @@ DEFINE_FUNCTION(AFortGameStateZone::execSetWorldLootLevel)
     P_NATIVE_END;
 }
 
+DEFINE_FUNCTION(AFortGameStateZone::execServerBeginGameplayVote)
+{
+    P_GET_PROPERTY(UByteProperty, Z_Param_VoteType);
+    FStructOnScope Z_Param_PlayerNetId(FUniqueNetIdRepl::StaticStruct());
+    P_STACK.StepCompiledIn<UStructProperty>(Z_Param_PlayerNetId.GetStructMemory());
+    FStructOnScope Z_Param_VoteConfig(FFortVoteConfig::StaticStruct());
+    P_STACK.StepCompiledIn<UStructProperty>(Z_Param_VoteConfig.GetStructMemory());
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortGameStateZone*>(Context)->ServerBeginGameplayVote(EFortVoteType{ Z_Param_VoteType }, *reinterpret_cast<const FUniqueNetIdRepl*>(Z_Param_PlayerNetId.GetStructMemory()),
+        *reinterpret_cast<const FFortVoteConfig*>(Z_Param_VoteConfig.GetStructMemory()));
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortGameStateZone::execServerSubmitGameplayVote)
+{
+    P_GET_PROPERTY(UByteProperty, Z_Param_VoteType);
+    P_GET_PROPERTY(UIntProperty, Z_Param_VoteDecision);
+    FStructOnScope Z_Param_PlayerNetId(FUniqueNetIdRepl::StaticStruct());
+    P_STACK.StepCompiledIn<UStructProperty>(Z_Param_PlayerNetId.GetStructMemory());
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortGameStateZone*>(Context)->ServerSubmitGameplayVote(EFortVoteType{ Z_Param_VoteType }, Z_Param_VoteDecision, *reinterpret_cast<const FUniqueNetIdRepl*>(Z_Param_PlayerNetId.GetStructMemory()));
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortGameStateZone::execServerEndGameplayVote)
+{
+    P_GET_PROPERTY(UByteProperty, Z_Param_VoteType);
+    FStructOnScope Z_Param_PlayerNetId(FUniqueNetIdRepl::StaticStruct());
+    P_STACK.StepCompiledIn<UStructProperty>(Z_Param_PlayerNetId.GetStructMemory());
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortGameStateZone*>(Context)->ServerEndGameplayVote(EFortVoteType{ Z_Param_VoteType }, *reinterpret_cast<const FUniqueNetIdRepl*>(Z_Param_PlayerNetId.GetStructMemory()));
+    P_NATIVE_END;
+}
+
+// Whether the function's exec calls the shared empty function. Not Finder::ExecRunsStub, which only looks at the last call:
+// these execs destroy their FUniqueNetIdRepl after it.
+static bool IsVoteFunctionStripped(UFunction* Function)
+{
+    const uintptr_t Exec = Function ? reinterpret_cast<uintptr_t>(Function->GetNativeFunc()) : 0;
+    const uintptr_t ExecEnd = Exec ? Finder::FunctionEnd(Exec) : 0;
+    if (!ExecEnd)
+    {
+        return false;
+    }
+    for (const auto& [Site, Target] : Finder::DirectCalls(Exec, ExecEnd))
+    {
+        if (Finder::IsStubFunction(Target))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void AFortGameStateZone::HookNatives()
 {
 #if WITH_SERVER_CODE
@@ -382,6 +442,29 @@ void AFortGameStateZone::HookNatives()
         Function->SetNativeFunc(&execSetWorldLootLevel);
         UE_LOG(LogFort, Log, TEXT("Hook AFortGameStateZone::SetWorldLootLevel: native"));
     }
+
+    // Hit the Road votes on a reward after Bridge Out, Minor Delay and Pit Stop: MaydayMission_Parent's EndMission calls the
+    // vote, and only the vote's end (VoteComplete, EndMission again) sends StartVehicle, gives the reward and takes back the
+    // players' and the truck's invulnerability. Mission_Mayday_VotingComp calls ServerBeginGameplayVote on the game state,
+    // whose exec (13.30 0x2EAA170) calls the shared empty function: no vote began, and the truck stood there. The player
+    // controllers' RPCs don't come through here (AFortPlayerControllerZone::HookGameplayVoteVTables).
+    if (!FVoteData::HasVoteConfig() || !FUniqueNetIdRepl::StaticStruct() || !AreGameplayVotesStripped() || !(Natives::FFrame_Step || Finder::ResolveScriptFrame()))
+    {
+        return;
+    }
+    const auto RestoreVoteFunction = [](UFunction* VoteFunction, int32_t NumParms, FNativeFuncPtr Native, const wchar_t* Name)
+    {
+        if (!VoteFunction || VoteFunction->NumParms != NumParms || !IsVoteFunctionStripped(VoteFunction))
+        {
+            UE_LOG(LogFort, Warning, TEXT("AFortGameStateZone::%s: not restored for the missions' own votes (missing, not stripped, or other parameters)"), Name);
+            return;
+        }
+        VoteFunction->SetNativeFunc(Native);
+        UE_LOG(LogFort, Log, TEXT("Hook AFortGameStateZone::%s: native"), Name);
+    };
+    RestoreVoteFunction(FindStaticFunction_ServerBeginGameplayVote(), 3, &execServerBeginGameplayVote, L"ServerBeginGameplayVote");
+    RestoreVoteFunction(FindStaticFunction_ServerEndGameplayVote(), 2, &execServerEndGameplayVote, L"ServerEndGameplayVote");
+    RestoreVoteFunction(FindStaticFunction_ServerSubmitGameplayVote(), 3, &execServerSubmitGameplayVote, L"ServerSubmitGameplayVote");
 #endif
 }
 
@@ -628,7 +711,7 @@ static FVoteData* AddGameplayVote(AFortGameStateZone* GameStateZone, EFortVoteTy
     FVoteData& NewVote = GameStateZone->GameplayVotesArray.AddDefaulted();
     NewVote.VoteType = VoteType;
     NetIdStruct->CopyScriptStruct(&NewVote.GetMember_VoteInstigatorNetId(), &PlayerNetId);
-    NewVote.VoteStartTime = UKismetMathLibrary::UtcNow();
+    NewVote.SetVoteStartTime(UKismetMathLibrary::UtcNow(), GameStateZone->GetServerWorldTimeSeconds());
     NewVote.VoteStatus = EFortVoteStatus::GetBegin();
     NewVote.ResetLastVoteStatus();
 
@@ -826,7 +909,7 @@ void AFortGameStateZone::ServerEndGameplayVote(EFortVoteType VoteType, const FUn
     {
         World->GetTimerManager().ClearTimer(Vote->GetMember_EndVoteTimerHandle());
     }
-    Vote->VoteEndTime = UKismetMathLibrary::UtcNow();
+    Vote->SetVoteEndTime(UKismetMathLibrary::UtcNow(), GetServerWorldTimeSeconds());
     Vote->VoteStatus = EFortVoteStatus::GetEnd();
     const int32_t VoteResult = GetVoteResult(Vote->GetVoteArbitratorType(), Vote->GetNumVoteOptions(), Vote->GetMember_Voters());
     UE_LOG(LogFort, Log, TEXT("Mission Control: the %s vote ends with result %d (%s)"), *VoteType.ToString(), VoteResult, VoteResult == 1 ? L"passed" : L"failed");
@@ -893,21 +976,10 @@ bool AFortGameStateZone::AreGameplayVotesStripped()
     // The votes' functions share one #if: the game state's ServerSubmitGameplayVote is the shared empty function (5.10
     // CL-4240749: its exec, 0x13ACC80, calls nullsub_2; 6.02 CL-4461277: 0x147AB60 calls nullsub_3) wherever the server
     // code is stripped.
-    UFunction* const Submit = FindStaticFunction_ServerSubmitGameplayVote();
-    const uintptr_t Exec = Submit ? reinterpret_cast<uintptr_t>(Submit->GetNativeFunc()) : 0;
-    const uintptr_t ExecEnd = Exec ? Finder::FunctionEnd(Exec) : 0;
-    if (!ExecEnd || !FVoteData::IsAvailable() || !FVoter::StaticStruct() || !FindStaticFunction_OnRep_GameplayVotes())
-    {
-        return false;
-    }
-    for (const auto& [Site, Target] : Finder::DirectCalls(Exec, ExecEnd))
-    {
-        if (Finder::IsStubFunction(Target))
-        {
-            return true;
-        }
-    }
-    return false;
+    // Asked once: HookNatives gives that UFunction Core's native.
+    static const bool bStripped = FVoteData::IsAvailable() && FVoter::StaticStruct() && FindStaticFunction_OnRep_GameplayVotes()
+        && IsVoteFunctionStripped(FindStaticFunction_ServerSubmitGameplayVote());
+    return bStripped;
 }
 
 ptrdiff_t AFortGameState::MissionManagerOffset()

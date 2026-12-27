@@ -22,6 +22,8 @@ class ACharacter : public APawn
     DefineUFunction(ClientCheatFly)
     DefineUFunction(ClientCheatGhost)
     DefineUFunction(Jump)
+    DefineUFunction(Crouch)
+    DefineUFunction(UnCrouch)
     DefineUFunction(PlayAnimMontage)
     DefineUFunction(StopAnimMontage)
 
@@ -32,6 +34,8 @@ public:
     DefineOptionalUProperty(USceneComponent*, Mesh)
     // How many jumps the character may make before landing (replicated; 1 by default).
     DefineUProperty(int32_t, JumpMaxCount)
+    DefineBitfieldUProperty(bIsCrouched)
+    static bool HasIsCrouched() { return Member_bIsCrouched.IsAvailable(); }
 
     // ACharacter::GetDefaultHalfHeight: the half height of the class default's capsule, with its scale (what a spawn
     // raises the pawn's location by); 0 without one.
@@ -41,6 +45,10 @@ public:
     void ApplyCheatMovement(ECheatMovement Movement);
     // The character jumps on its next movement update.
     void Jump();
+    // ACharacter::Crouch / UnCrouch (bool bClientSimulation): asks the movement component to crouch or stand on its next
+    // update (Crouch does nothing unless the character CanCrouch). False when the build has no such UFunction.
+    bool Crouch(bool bClientSimulation = false);
+    bool UnCrouch(bool bClientSimulation = false);
     // ACharacter::PlayAnimMontage (UAnimMontage* AnimMontage, float InPlayRate, FName StartSectionName): the montage's
     // length, 0 when it didn't play. AFortPawn's override plays it through its ability system
     // (UAbilitySystemComponent::PlayMontage), which replicates it to the other players.

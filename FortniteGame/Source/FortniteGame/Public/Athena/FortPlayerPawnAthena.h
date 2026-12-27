@@ -1,11 +1,14 @@
 #pragma once
 
 #include "Athena/FortPlayerControllerAthena.h"
+#include "GameplayCueInterface.h"
+#include "GameplayEffectTypes.h"
 #include "Pawns/FortPlayerPawn.h"
 #include "UObject/ScriptDelegates.h"
 #include "UObject/Stack.h"
 
 class AActor;
+class IRepChangedPropertyTracker;
 class UPrimitiveComponent;
 struct FGameplayTagContainer;
 
@@ -40,11 +43,18 @@ public:
     // 8.20 (CL-5625478): AFortPlayerPawn::CosmeticLoadout (OnRep_CosmeticLoadout), the same loadout; found through the
     // class chain.
     DefineUStructProperty(FFortAthenaLoadout, CosmeticLoadout)
+    // 14.00: the loadout that replicates (OnRep_BaseCosmeticLoadout). CosmeticLoadout no longer does: every side builds its
+    // own from this one and the item swaps in AppliedSwaps (0x29A1A30, which the OnRep and the build's setter 0x2992C70
+    // call), so a direct write to it on the server needs CallCosmeticLoadoutOnRep.
+    DefineUStructProperty(FFortAthenaLoadout, BaseCosmeticLoadout)
+    static bool HasBaseCosmeticLoadout() { return Member_BaseCosmeticLoadout.IsAvailable(); }
     // How many teammates are reviving the pawn (AFortPlayerControllerAthena::ServerDBNOReviveStarted and Interrupted).
     DefineUProperty(uint8_t, DBNORevivalStacking)
     static bool HasDBNORevivalStacking() { return Member_DBNORevivalStacking.IsAvailable(); }
-    // The pawn the death camera turns to (the eliminator's), set by the controller's pawn-death handler.
+    // The pawn the death camera turns to (the eliminator's), set by the controller's pawn-death handler, and who a player
+    // spectating this pawn watches next (AFortGameModeAthena::HandlePawnDied sets a bot's).
     DefineUProperty(APawn*, KillerForSpectatorRotation)
+    static bool HasKillerForSpectatorRotation() { return Member_KillerForSpectatorRotation.IsAvailable(); }
     // The pawn is relevant to its whole team, not only its squad (IsNetRelevantFor, 3.2 0x9EEEA0), so its
     // teammates see it on the map wherever it is. AFortGameModeAthena::FinishRestartPlayer (0x9B6310) sets it on a player's
     // new pawn in a large team game, but not in 50v50.
@@ -64,15 +74,16 @@ public:
     // pawn's distance (AActor::GetDistanceTo), or the fall's when the damage tags hold the falling damage tag.
     static float GetDeathInfoDistance(AFortPawn* Victim, APawn* FinisherPawn, const FGameplayTagContainer& DamageTags);
 
-    bool HasCustomizationLoadout() { return Member_CustomizationLoadout.IsAvailable() || Member_CosmeticLoadout.IsAvailable(); }
-    // The pawn's loadout, whichever the build has; null where it has neither.
+    bool HasCustomizationLoadout() { return Member_CustomizationLoadout.IsAvailable() || Member_BaseCosmeticLoadout.IsAvailable() || Member_CosmeticLoadout.IsAvailable(); }
+    // The pawn's loadout that replicates, whichever the build has; null where it has none.
     FFortAthenaLoadout* GetCosmeticLoadout() const
     {
         return Member_CustomizationLoadout.IsAvailable() ? &static_cast<FFortAthenaLoadout&>(CustomizationLoadout)
+            : Member_BaseCosmeticLoadout.IsAvailable() ? &static_cast<FFortAthenaLoadout&>(BaseCosmeticLoadout)
             : Member_CosmeticLoadout.IsAvailable() ? &static_cast<FFortAthenaLoadout&>(CosmeticLoadout) : nullptr;
     }
-    // The loadout's OnRep, by the build's name.
-    static UFunction* FindCosmeticLoadoutOnRep();
+    // The loadout's OnRep, by the build's name, run on the server too after GetCosmeticLoadout()'s loadout was written.
+    void CallCosmeticLoadoutOnRep();
 
     // The build's BeginSkydiving (Natives::AFortPlayerPawnAthena_BeginSkydiving, 21.40's AFortPlayerPawn::BeginSkydiving),
     // which ExitAircraft calls on a player's new pawn; Core's player bots skydive through it. FortPlayerPawnAthena.cpp:
@@ -124,6 +135,18 @@ public:
     DefineUProperty(bool, bShouldPawnAwardPoints)
     static bool HasShouldPawnAwardPoints() { return Member_bShouldPawnAwardPoints.IsAvailable(); }
 
+    // The pawn's copy of its ability system's MinimalReplicationTags, for every client but its own (COND_SkipOwner). The
+    // ability system itself doesn't reach them: AFortPlayerStateAthena::ReplicateSubobjects (14.00 0x2017DF0) leaves it out
+    // for a connection that neither owns nor spectates the player where its ReplicationProxyEnabled is set.
+    DefineUStructProperty(FMinimalReplicationTagCountMap, FastReplicationMinimalReplicationTags)
+    // Likewise its ability system's ActiveGameplayCues and MinimalReplicationGameplayCues (from 14.00; 13.40 has
+    // SimulatedProxyGameplayCues for the latter, and fills it itself).
+    DefineUStructProperty(FMinimalGameplayCueReplicationProxy, SimulatedProxyActiveGameplayCues)
+    DefineUStructProperty(FMinimalGameplayCueReplicationProxy, SimulatedProxyMinimalReplicationGameplayCues)
+
+    // FortPlayerPawnAthena.cpp: the server part 14.00 cuts out of the build's PreReplication, run right after it.
+    void PreReplication(IRepChangedPropertyTracker& ChangedPropertyTracker);
+
     // FortPlayerPawnAthena.cpp: ForceReviveFromDBNO's exec and its stripped call, then the pickup natives
     // (HookPickupNatives).
     static void HookNatives();
@@ -141,6 +164,13 @@ private:
     static void ForceReviveFromDBNOHK(AFortPlayerPawnAthena* This);
 
     static inline UFunction* HandlePlayerStartDBNOFunction = nullptr;
+
+    // Swaps PreReplication's slot where the build's own doesn't copy the tags or the cues.
+    static void HookPreReplication();
+    static void PreReplicationHK(AFortPlayerPawnAthena* This, IRepChangedPropertyTracker& ChangedPropertyTracker);
+    static inline bool bCopyReplicationTags = false;
+    static inline bool bCopyReplicationCues = false;
+    static inline void (*PreReplicationOG)(AFortPlayerPawnAthena* This, IRepChangedPropertyTracker& ChangedPropertyTracker) = nullptr;
 
     static void StartDBNOHK(AFortPlayerPawnAthena* This);
     static inline void (*StartDBNOOG)(AFortPlayerPawnAthena* This) = nullptr;

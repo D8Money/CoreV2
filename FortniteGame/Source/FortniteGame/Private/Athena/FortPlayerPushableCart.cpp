@@ -2,6 +2,7 @@
 #include "Athena/FortPlayerPushableCart.h"
 #include "Athena/FortCheckPointSplineActor.h"
 #include "Athena/FortPlayerStateAthena.h"
+#include "Components/SceneComponent.h"
 #include "Finder.h"
 #include "HAL/UnrealMemory.h"
 #include "Natives.h"
@@ -51,6 +52,40 @@ static float GetDistanceAlongSplineAtSplinePoint(UObject* Spline, int32_t PointI
     return ReturnValue ? *ReturnValue : 0.0f;
 }
 
+// USplineComponent's own getters, in world space (ESplineCoordinateSpace::World is 1).
+static bool GetSplineLocationAndRotationAtDistance(UObject* Spline, float Distance, FVector& OutLocation, FRotator& OutRotation)
+{
+    UFunction* const LocationFunction = SplineComponentFunction(L"/Script/Engine.SplineComponent:GetLocationAtDistanceAlongSpline");
+    UFunction* const RotationFunction = SplineComponentFunction(L"/Script/Engine.SplineComponent:GetRotationAtDistanceAlongSpline");
+    UFunction* const LengthFunction = SplineComponentFunction(L"/Script/Engine.SplineComponent:GetSplineLength");
+    if (!LocationFunction || !RotationFunction || !LengthFunction)
+    {
+        return false;
+    }
+    Reflection::FParams LengthParams(LengthFunction);
+    LengthParams.Call(Spline);
+    const float* const Length = LengthParams.Get<float>(L"ReturnValue");
+    const float Clamped = FMath::Clamp(Distance, 0.0f, Length ? *Length : 0.0f);
+    const uint8_t World = 1;
+    Reflection::FParams LocationParams(LocationFunction);
+    LocationParams.Set(L"Distance", Clamped);
+    LocationParams.Set(L"CoordinateSpace", World);
+    LocationParams.Call(Spline);
+    Reflection::FParams RotationParams(RotationFunction);
+    RotationParams.Set(L"Distance", Clamped);
+    RotationParams.Set(L"CoordinateSpace", World);
+    RotationParams.Call(Spline);
+    const FVector* const Location = LocationParams.Get<FVector>(L"ReturnValue");
+    const FRotator* const Rotation = RotationParams.Get<FRotator>(L"ReturnValue");
+    if (!Location || !Rotation)
+    {
+        return false;
+    }
+    OutLocation = *Location;
+    OutRotation = *Rotation;
+    return true;
+}
+
 bool AFortPlayerPushableCart::HasRoute()
 {
     return IsAvailable() && Member_MovementComponent.IsAvailable() && Member_SplineComponent.IsAvailable() && Member_SplineCheckPointIndices.IsAvailable()
@@ -95,14 +130,24 @@ bool AFortPlayerPushableCart::SetSpline(AFortCheckPointSplineActor* SplineActor,
         OnCrossed.AddUniqueDynamic(this, Reached->GetFName());
     }
     const float Distance = GetDistanceAlongSplineAtSplinePoint(Spline, Indices[CurrentCheckPoint]);
-    Movement->SetSpline(Spline, Distance);
-    if (UFunction* const SplineSet = FindStaticFunction_OnSplineSet())
+    // Core's: the movement's SetSpline only sets the spline and distance (12.50 0x20C04A0) and its tick moves the cart only
+    // once it has speed, so the cart stayed where it was spawned. The movement's intact multicast teleports it to the
+    // checkpoint on the server and on the clients connected now; clients joining later take it from ReplicatedSplineMovement.
+    Movement->TeleportToDistanceOnSpline(Spline, Distance);
+    // Core's best guess at the stripped server code that let the cart's movement tick: bTickGroundSplineMovement is clear
+    // by default, the cart Blueprint never sets it and 12.50 has no code that does (only its reflected SetBit 0x29B09B0),
+    // so the tick returned at once and the target speeds SetTargetSpeeds gave moved nothing. The cart travels its route
+    // from now on, at the speed its push area asks for.
+    if (UFortMovementComp_GroundSpline::HasTickGroundSplineMovement() && !Movement->bTickGroundSplineMovement)
     {
-        ProcessEvent(SplineSet, nullptr);
+        Movement->bTickGroundSplineMovement = true;
     }
+    OnSplineSet();
     ForceNetUpdate();
-    UE_LOG(LogFortPushableCart, Log, TEXT("Operation: Payload: %s on %s at checkpoint %d of %d (%.0f along it)"), *GetName(), *reinterpret_cast<UObject*>(SplineActor)->GetName(),
-        static_cast<int32_t>(CurrentCheckPoint), Indices.Num(), Distance);
+    USceneComponent* const Root = GetRootComponent();
+    const FVector Location = Root ? Root->GetComponentLocation() : FVector(0.f, 0.f, 0.f);
+    UE_LOG(LogFortPushableCart, Log, TEXT("Operation: Payload: %s on %s at checkpoint %d of %d (%.0f along it), now at (%.0f, %.0f, %.0f)"), *GetName(),
+        *reinterpret_cast<UObject*>(SplineActor)->GetName(), static_cast<int32_t>(CurrentCheckPoint), Indices.Num() - 1, Distance, Location.X, Location.Y, Location.Z);
     return true;
 #else
     return false;
@@ -112,6 +157,17 @@ bool AFortPlayerPushableCart::SetSpline(AFortCheckPointSplineActor* SplineActor,
 void AFortPlayerPushableCart::OnRep_CurrentCheckpoint()
 {
     if (UFunction* const Function = FindStaticFunction_OnRep_CurrentCheckpoint())
+    {
+        ProcessEvent(Function, nullptr);
+    }
+}
+
+void AFortPlayerPushableCart::OnSplineSet()
+{
+    // As Epic's thunk: ProcessEvent(FindFunctionChecked(NAME_...)), so a Blueprint override runs; the class's own
+    // UFunction has no script.
+    UFunction* const Event = FindStaticFunction_OnSplineSet();
+    if (UFunction* const Function = Event ? FindFunction(Event->GetFName()) : nullptr)
     {
         ProcessEvent(Function, nullptr);
     }
@@ -246,6 +302,11 @@ void AFortPlayerPushableCart::UpdatePushers()
     const bool bDefendersChanged = Defenders != TotalActiveDefenders;
     TotalActivePushers = Pushers;
     TotalActiveDefenders = Defenders;
+    if (bPushersChanged || bDefendersChanged)
+    {
+        UE_LOG(LogFortPushableCart, Log, TEXT("Operation: Payload: %s has %d pushers and %d defenders (pushable: %s)"), *GetName(), static_cast<int32_t>(Pushers),
+            static_cast<int32_t>(Defenders), static_cast<bool>(bIsPushable) ? TEXT("yes") : TEXT("no"));
+    }
     // The server runs the OnReps itself; each broadcasts OnPushersOrDefendersChanged (12.50 0x1A26490).
     if (bPushersChanged)
     {
@@ -280,6 +341,53 @@ float AFortPlayerPushableCart::GetDistanceToNextCheckPoint() const
     return ReturnValue ? *ReturnValue : -1.0f;
 }
 
+float AFortPlayerPushableCart::GetCartDistanceAlongSpline() const
+{
+    UFunction* const Function = FindStaticFunction_GetCartDistanceAlongSpline();
+    if (!Function)
+    {
+        return -1.0f;
+    }
+    Reflection::FParams Params(Function);
+    Params.Call(const_cast<AFortPlayerPushableCart*>(this));
+    const float* const ReturnValue = Params.Get<float>(L"ReturnValue");
+    return ReturnValue ? *ReturnValue : -1.0f;
+}
+
+float AFortPlayerPushableCart::GetSplineDistanceAtCheckPoint(int32_t CheckPointIndex) const
+{
+    UFunction* const Function = FindStaticFunction_GetSplineDistanceAtCheckPoint();
+    if (!Function)
+    {
+        return -1.0f;
+    }
+    Reflection::FParams Params(Function);
+    Params.Set(L"CheckPointIndex", CheckPointIndex);
+    Params.Call(const_cast<AFortPlayerPushableCart*>(this));
+    const float* const ReturnValue = Params.Get<float>(L"ReturnValue");
+    return ReturnValue ? *ReturnValue : -1.0f;
+}
+
+float AFortPlayerPushableCart::GetRouteLength() const
+{
+    UObject* const Spline = SplineComponent.Get();
+    UFunction* const Function = Spline ? SplineComponentFunction(L"/Script/Engine.SplineComponent:GetSplineLength") : nullptr;
+    if (!Function)
+    {
+        return -1.0f;
+    }
+    Reflection::FParams Params(Function);
+    Params.Call(Spline);
+    const float* const Length = Params.Get<float>(L"ReturnValue");
+    return Length ? *Length : -1.0f;
+}
+
+bool AFortPlayerPushableCart::GetRouteLocationAtDistance(float DistanceAlongSpline, FVector& OutLocation, FRotator& OutRotation) const
+{
+    UObject* const Spline = SplineComponent.Get();
+    return Spline && GetSplineLocationAndRotationAtDistance(Spline, DistanceAlongSpline, OutLocation, OutRotation);
+}
+
 bool AFortPlayerPushableCart::GetTransformAtCheckPoint(FTransform& OutTransform, int32_t CheckPointIndex) const
 {
     UFunction* const Function = FindStaticFunction_GetTransformAtCheckPoint();
@@ -312,10 +420,17 @@ void AFortPlayerPushableCart::UpdateSpeedData()
     }
     FGroundSplineSpeedData& Speeds = GetSpeedData();
     const float NewSpeed = GetDesiredSpeed();
-    const FScalableFloat& Rate = NewSpeed >= Speeds.Speed ? Acceleration : Deceleration;
+    const float OldSpeed = Speeds.Speed;
+    const FScalableFloat& Rate = NewSpeed >= OldSpeed ? Acceleration : Deceleration;
     Speeds.Speed = NewSpeed;
     Speeds.Acceleration = Rate.GetValueAtLevel(0.0f);
     Movement->SetTargetSpeeds(Speeds);
+    if (NewSpeed != OldSpeed)
+    {
+        UE_LOG(LogFortPushableCart, Log, TEXT("Operation: Payload: %s's target speed %.0f -> %.0f (acceleration %.0f), %s at %.0f along the route of %.0f"), *GetName(),
+            OldSpeed, NewSpeed, Speeds.Acceleration, OldSpeed <= 0.0f ? TEXT("starting") : NewSpeed <= 0.0f ? TEXT("stopping") : TEXT("moving"),
+            GetCartDistanceAlongSpline(), GetRouteLength());
+    }
 }
 
 void AFortPlayerPushableCart::SetIsPlayerPushable(bool bNewPlayerPushable)

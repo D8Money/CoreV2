@@ -1,9 +1,11 @@
 #include "pch.h"
 #include "Boot.h"
+#include "Conversation/FortConversationRequirement.h"
+#include "Conversation/FortConversationTaskNode.h"
+#include "Conversation/FortNPCConversationParticipantComponent.h"
+#include "ConversationInstance.h"
 #include "Configuration.h"
 #include "CrashLog.h"
-#include "Diagnostics.h"
-#include "Diag1157.h"
 #include "Finder.h"
 #include "HAL/ThreadHeartBeat.h"
 #include "GameMapsSettings.h"
@@ -26,6 +28,15 @@
 #include "UObject/Object.h"
 #include "FortAssetManager.h"
 #include "FortGameFeaturePluginManager.h"
+#include "FortAthenaMutator_CobaltHighTower.h"
+#include "FortAthenaMutator_InventoryOverride_CobaltHighTower.h"
+#include "FortAthenaMutator_Argon.h"
+#include "FortAthenaMutator_Hydrogen.h"
+#include "FortAthenaMutator_ArsenicCore.h"
+#include "FortAthenaMutator_Nitrogen.h"
+#include "FortDagwoodVehicle.h"
+#include "FortGameFrameworkComponent_EventMode.h"
+#include "PlayspaceComponent_PlayerSpawning.h"
 #include "FortGameInstance.h"
 #include "FortGameMode.h"
 #include "Templates/Casts.h"
@@ -33,19 +44,24 @@
 #include "FortGameModeZone.h"
 #include "Athena/AthenaFillFloor.h"
 #include "Athena/AthenaMarkerComponent.h"
+#include "Athena/AthenaSpecialActorComponent.h"
 #include "Athena/FortAthenaExitCraftSpawner.h"
 #include "Athena/Mutators/FortAthenaMutator_Ashton.h"
 #include "Athena/Mutators/FortAthenaMutator_DeployToVehicle.h"
+#include "Athena/FortSafeZoneIndicator.h"
 #include "Athena/Mutators/FortAthenaMutator_CenterSafezonesOnPOIs.h"
 #include "Athena/Mutators/FortAthenaMutator_Cobalt.h"
 #include "Athena/Mutators/FortAthenaMutator_DadBro.h"
 #include "Athena/Tutorial/FortAthenaTutorialBase.h"
 #include "Athena/Mutators/FortAthenaMutator_Encounter.h"
 #include "Athena/Mutators/FortAthenaMutator_Wax.h"
+#include "Athena/Mutators/FortAthenaMutator_GameModeBase.h"
 #include "Athena/Mutators/FortAthenaMutator_GG.h"
 #include "Athena/Mutators/FortAthenaMutator_GiveItemsAtGamePhaseStep.h"
+#include "Athena/Mutators/FortAthenaMutator_GiveItemsAtPhase.h"
 #include "Athena/Mutators/FortAthenaMutator_Crucible.h"
 #include "Athena/Mutators/FortAthenaMutator_LoadoutSwap.h"
+#include "Athena/Mutators/FortAthenaMutator_Payback.h"
 #include "Athena/Mutators/FortAthenaMutator_Mash.h"
 #include "Athena/Mutators/FortAthenaMutator_Goose.h"
 #include "Athena/FortAthenaSupplyDrop.h"
@@ -57,21 +73,26 @@
 #include "Athena/FortAthenaVehicleSpawner.h"
 #include "Quests/QuestInteractableComponent.h"
 #include "Athena/NightNightBase.h"
+#include "Athena/FortAthenaFerretVehicle.h"
 #include "Athena/FortOctopusVehicle.h"
 #include "Athena/FortGameModeAthena.h"
+#include "Athena/FortControllerComponent_MapDiscoverability.h"
 #include "Athena/FortIndicatedActorManagementLibrary.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/FortPlayerPawnAthena.h"
 #include "Athena/FortPoiManager.h"
+#include "Athena/LivingWorld/FortAthenaLivingWorldManager.h"
 #include "Misc/CommandLine.h"
 #include "FortVisibilityComponent.h"
 #include "FortPlayerStartupController.h"
+#include "FortTaggedActorsManager.h"
 #include "FortWorldManager.h"
 #include "GameThread.h"
 #include "McpProfileGroup.h"
 #include "Athena/AI/AthenaAIPerceptionComponent.h"
 #include "Athena/AI/AthenaAISense_Hearing.h"
+#include "Athena/AI/FortAthenaAILODComponent.h"
 #include "Camera/FortPlayerCameraZone.h"
 #include "Building/BuildingPropMusicPlayer.h"
 #include "Building/BuildingPropPlaygroundMusicPlayer.h"
@@ -85,12 +106,14 @@
 #include "Creative/FortActorOptionsComponent.h"
 #include "Creative/FortCreativeKeyLockComponent.h"
 #include "Creative/FortControllerComponent_Portal.h"
+#include "Creative/FortMatchmakingActor.h"
 #include "Creative/FortPortalComponent.h"
 #include "Creative/FortGameplayMessageDispatcherComponent.h"
 #include "Creative/FortAthenaCreativePortal.h"
 #include "Creative/FortLevelSaveComponent.h"
 #include "Creative/FortMinigameSettingsBuilding.h"
 #include "Creative/FortVolumeTimeOfDayComponent.h"
+#include "Curie/FortCurieSpatialManager.h"
 #include "Minigame/FortMinigame.h"
 #include "Items/FortPickupInstigatorRegistryComponent.h"
 #include "Minigame/FortMinigameItemListComponent.h"
@@ -105,18 +128,22 @@
 #include "Online/FortGameSession.h"
 #include "Online/FortHotfixManager.h"
 #include "Online/FortMcpProfileWorld.h"
+#include "AI/FortAIBuddy.h"
 #include "AI/FortAIGoalManager.h"
 #include "Building/BGAConsumableSpawner.h"
 #include "Building/BuildingActor.h"
 #include "Building/BuildingContainer.h"
 #include "Building/BuildingFoundation.h"
 #include "Building/BuildingGameplayActorSpawnMachine.h"
+#include "Building/BuildingGameplayActorTransientQuest.h"
 #include "Building/BuildingItemCollectorActor.h"
+#include "Building/BuildingPhoenixItemCollectorActor.h"
 #include "Minigame/FortMinigameScoreRegistry.h"
 #include "Minigame/FortMinigameState.h"
 #include "Building/BuildingStructuralSupportSystem.h"
 #include "Building/BuildingTrap.h"
 #include "Building/BuildingTrapDefender.h"
+#include "Building/FortConstructorBASE.h"
 #include "AI/FortBTContext_SuppressGoalUpdate.h"
 #include "AI/FortBTTask_SetFrustrationDiscouragement.h"
 #include "AI/FortQueryContexts.h"
@@ -127,14 +154,22 @@
 #include "Pawns/FortAIPawn.h"
 #include "Pawns/FortMovementComp_GroundSpline.h"
 #include "Athena/Mutators/FortAthenaMutator_Uranium.h"
+#include "Athena/Mutators/FortAthenaMutator_RespawnWave.h"
+#include "Athena/Mutators/FortAthenaMutator_RoundHelper.h"
+#include "Athena/Mutators/FortAthenaMutator_SpecialEvent.h"
 #include "Athena/Mutators/RegisterWithMutatorComponent.h"
 #include "Pawns/FortPlayerPawn.h"
 #include "Quests/FortQuestManager.h"
 #include "Player/FortControllerComponent_Ghost.h"
+#include "Player/FortControllerComponent_Interaction.h"
 #include "STW/FortGameStateBoss.h"
 #include "Player/FortCheatManager.h"
+#include "Player/FortHostCommands.h"
 #include "Player/FortControllerComponent_Aircraft.h"
 #include "Player/FortControllerComponent_PerkSystem.h"
+#include "Player/FortControllerComponent_Collections.h"
+#include "Player/FortControllerComponent_InventoryService.h"
+#include "Player/FortControllerComponent_RechargeWeapons.h"
 #include "Player/FortPlayerController.h"
 #include "Player/FortPlayerControllerDeployableBase.h"
 #include "DeployableBases/FortDeployableBaseLibrary.h"
@@ -149,13 +184,16 @@
 #include "Abilities/FortGameplayAbility_RangedWeapon.h"
 #include "Abilities/FortGameplayAbilityAthena_PeriodicItemGrant.h"
 #include "Abilities/FortGameplayAbility_SpyTech_GrantItem.h"
+#include "Abilities/FortGameplayAbility_SpyTech_GrantItemMulti.h"
 #include "Items/FortHeldObjectComponent.h"
+#include "Items/InventoryManagementLibrary.h"
 #include "Missions/FortMissionLibrary.h"
 #include "AbilitySystemComponent.h"
 #include "VivoxVoiceChatToken.h"
 #include "Vehicles/FortCharacterVehicle.h"
 #include "Vehicles/FortCharacterVehicle_Ostrich.h"
 #include "Vehicles/FortVehicleSeatWeaponComponent.h"
+#include "Weapons/FortWeapon.h"
 #include "Weapons/FortWeaponRangedMountedCannon.h"
 
 #include <chrono>
@@ -364,6 +402,7 @@ void Boot::Initialize()
 #else
     Log::Info(L"Core V2 starting (a local build)");
 #endif
+    Log::Info(L"Made by Core, https://discord.gg/coreuni");
     DisableOpenSslShaExtensions();
 
     // On a packed build the image is still ciphertext at this point and the stub would overwrite anything patched
@@ -391,6 +430,7 @@ static void Start()
     }
     FCommandLine::ApproveServerSwitches();
     HonourTimerResolution();
+    FortHostCommands::Listen();
 
     // Without its hooks the process would carry on as a game client (a window and a front end, Core-Launcher #4), which
     // the launcher would keep counting as a server: a server that can't start stops.
@@ -410,11 +450,12 @@ static void Start()
         {
             FOnlineSubsystemImpl::BeforeFirstDedicatedCheck = &CombineServerConfig;
         }
+        // 13.00's subsystem can ask IsDedicated 0.3 s after the handover, before this thread has swapped it: the subsystem
+        // went unrecorded, the config merge fell to InstallHooks, the voice interface failed and the MCP services lacked
+        // the server's permission. The voice Init hook (FOnlineVoiceImpl::InitHK), which is in by then, swaps the slots
+        // and runs a merge no ask has run, so Init's own IsDedicated call records the subsystem, as on 12.61.
         FOnlineVoiceImpl::Hook();
-        if (Finder::ResolveOnlineSubsystemIsDedicated())
-        {
-            FOnlineSubsystemImpl::HookVTables();
-        }
+        FOnlineSubsystemImpl::HookVTablesOnce();
     }
 
     if (!Finder::ResolveRuntime())
@@ -512,6 +553,10 @@ static void InstallHooks()
         // 8.40+ reject Core's server assets pak in PreInit (it carries no signature of Epic's), so it goes in here, before
         // UEngine::Init loads anything from it.
         FPakPlatformFile::MountServerAssets();
+        if (!Configuration::Get().IsBattleRoyale())
+        {
+            FPakPlatformFile::MountUnrequestedPaks();
+        }
     }
     else
     {
@@ -538,20 +583,57 @@ static void InstallHooks()
     {
         UWorld::OnBeforeBeginPlay = [](UWorld* World)
         {
+            // Out of the hang detector as the start-up task below is. A build held at UEngine::Start loads its first map with
+            // the detector already running (FEngineLoop::Init ends by starting it): the finders here take 3.6 s on 14.00, and
+            // 54 s on a PC short of processor time, where it ended the server.
+            FSlowHeartBeatScope SuspendHeartBeat;
             AFortGameMode::SetServerMeshNode(World);
             ABuildingFoundation::HookNatives();
             UFortKismetLibrary::HookSpawnPickupNatives();
+            // 15.00+: conversations with characters, their server side (stripped).
+            UConversationInstance::HookNatives();
+            UFortNPCConversationParticipantComponent::HookNatives();
+            UAthenaSpecialActorComponent::HookVTables();
+            UFortConversationRequirement_HasService::HookVTables();
+            UFortConversationTaskNode::HookVTables();
             AFortAthenaVehicleSpawner::HookVTables();
+            // 13.40's cars: their starting fuel (stripped). After the spawners, which find the actors' BeginPlay slot.
+            AFortDagwoodVehicle::HookVTables();
             UQuestInteractableComponent::HookVTables();
+            // 13.00+'s living world, the Loot Sharks: its manager's start, places and spawns (stripped). After the quest
+            // component, which finds the components' BeginPlay slot.
+            UFortAthenaLivingWorldManager::HookVTables();
+            // 12.50+'s Party Royale: the item its Event Mode gives players instead of a pickaxe (stripped). After the quest
+            // component as well.
+            UFortGameFrameworkComponent_EventMode::HookVTables();
+            // 13.00+'s fire: a burning building's look-up of the buildings around it (stripped).
+            UFortCurieSpatialManager::HookCalls();
+            UFortCurieSpatialManager::HookLandscapeFireCalls();
             // 12.10+ Creative: the Matchmaking Portal's island code (ServerSetLinkCode, its _Complete and the player's
             // ServerSetPortalLinkCode, stripped), and its "On With Timeout" lock at the game's start (OnMinigameStarted,
             // and the BeginPlay and EndPlay that bind it, stripped).
             UFortPortalComponent::HookNatives();
             UFortPortalComponent::HookVTables();
             UFortControllerComponent_Portal::HookVTables();
+            // 12.50+'s Party Royale bus: its interaction prompt asks for a party, which a server doesn't have.
+            AFortMatchmakingActor::HookVTables();
             // 12.50's Operation: Payload: the route splines and cameras register with the mutator, and its cart (stripped).
             URegisterWithMutatorComponent::HookVTables();
             AFortAthenaMutator_Uranium::HookVTables();
+            // 13.40's Joy Ride: the way from the warmup to the squads' starts, the countdown and the respawns (stripped).
+            AFortAthenaMutator_Nitrogen::HookVTables();
+            AFortAthenaMutator_ArsenicCore::HookVTables();
+            // 14.10's Marvel Knockout: the rounds and each round's powers (stripped).
+            AFortAthenaMutator_CobaltHighTower::HookVTables();
+            AFortAthenaMutator_InventoryOverride_CobaltHighTower::HookVTables();
+            // 14.20+'s modes with rules of their own: their warmup waits until the mode is set up (stripped).
+            AFortAthenaMutator_GameModeBase::HookVTables();
+            // 14.20's Marvel Takeover: the capture points, the storm circle's way and the win (stripped).
+            AFortAthenaMutator_Hydrogen::HookVTables();
+            // 14.30's Rally Royale: the route, the cars, the start, the race's order and its end (stripped).
+            AFortAthenaMutator_Argon::HookVTables();
+            // Its respawn waves (12.40+'s AFortAthenaMutator_RespawnWave, stripped): a team's dead come back together.
+            AFortAthenaMutator_RespawnWave::HookVTables();
             AFortGameModeZone::HookCreateAIDirector();
             if (Packed::Changelist() >= 5793395)
             {
@@ -573,15 +655,14 @@ static void InstallHooks()
     AFortGameMode::Hook();
     AFortGameModeZone::Hook();
     AFortWorldManager::Hook();
+    UFortTaggedActorsManager::Hook();
     AFortPlayerStartupController::Hook();
     AFortPlayerController::Hook();
     AFortPlayerState::Hook();
-    AFortPlayerControllerOutpost::Hook();
     UFortGlobals::Hook();
     UEngine::Hook();
     UGameEngine::Hook();
     UBuildingStructuralSupportSystem::Hook();
-    Diagnostics::HookLobbyServer();
     if (Configuration::Get().IsBattleRoyale())
     {
         UGameMapsSettings::ModeDefaultMap = &AFortGameModeAthena::DefaultMatchURL;
@@ -589,12 +670,16 @@ static void InstallHooks()
     UFortQuestManager::Hook();
     AFortPlayerPawn::Hook();
     Hooks::EnableAll();
+    // Before the engine's Start is let go: the first map's OnBeforeBeginPlay above suspends the heartbeat.
+    Finder::ResolveThreadHeartBeat();
     if (bHoldCode)
     {
         static constexpr void (*AtStart)() = []
         {
             Hooks::ReleaseCode();
             FEngineLoop::ServerAtStart();
+            UEngine::SuspendHeartBeatDuringLoadMap();
+            UEngine::BindNetworkFailureLog();
             // UGameEngine::Start's StartGameInstance moves a dedicated server's game instance to the DedicatedServer
             // feature (8.30+), which it refuses until the asset manager has it: without these the server stayed in
             // /Temp/Untitled_0, never loaded its map or registered its session.
@@ -603,6 +688,7 @@ static void InstallHooks()
                 UFortGameInstance::InitMissed();
                 UFortAssetManager::StartInitialLoadingMissed();
             }
+            UFortGameFeaturePluginManager::LoadBuiltInGameFeaturePluginsMissed();
         };
         if (!Packed::RunBeforeEngineStart(AtStart))
         {
@@ -611,7 +697,6 @@ static void InstallHooks()
         }
     }
 
-    Finder::ResolveThreadHeartBeat();
     GameThread::Enqueue([]
     {
         // This runs in the engine's first frame with the map (after LoadMap), before its world ticks, and takes seconds
@@ -620,6 +705,10 @@ static void InstallHooks()
         // own slow work is (FSlowHeartBeatScope).
         const auto Start = std::chrono::steady_clock::now();
         FSlowHeartBeatScope SuspendHeartBeat;
+        // A build that isn't held at UEngine::Start loads its first map before the detector starts (FEngineLoop::Init).
+        UEngine::SuspendHeartBeatDuringLoadMap();
+        UEngine::BindNetworkFailureLog();
+        CrashLog::LogEngineHangs();
         FCommandLine::CheckServerSwitches();
         // Battle Royale servers register with the matchmaking service after "Dedicated Server Ready!" (Core-Docs
         // Athena-Boot-1.7.2.md §1 B7).
@@ -663,7 +752,10 @@ static void InstallHooks()
         UFortGameplayAbility::HookNatives();
         UFortGameplayAbilityAthena_PeriodicItemGrant::HookNatives();
         UFortHeldObjectComponent::HookNatives();
+        AFortWeapon::HookNatives();
         AFortPlayerController::HookVTables();
+        // After AFortPlayerController::HookVTables: RemoveItem asks for the RemoveInventoryItem slot found there.
+        UInventoryManagementLibrary::HookNatives();
         AFortPlayerControllerZone::HookVTables();
         // Each player's own camera cache (#567), before ServerUpdateCamera and the replication graph read it.
         AFortPlayerCameraZone::HookVTables();
@@ -695,6 +787,7 @@ static void InstallHooks()
         UFortAIEncounterInfo::HookCallSites();
         UFortBTTask_SetFrustrationDiscouragement::HookVTables();
         UFortQueryGenerator_Enemies::HookVTables();
+        UFortQueryGenerator_LootGoalsAthena::HookCallSites();
         UFortQueryContext_EncounterPrimaryAssignmentGoals::HookVTables();
         // After the two above, which find the EQS slots and the goal checks these need.
         UFortQueryGenerator_AssignmentGoal::HookVTables();
@@ -703,6 +796,8 @@ static void InstallHooks()
         AFortAIPawn::HookVTables();
         AFortAIPawn::HookNatives();
         ABuildingTrapDefender::HookNatives();
+        // The B.A.S.E.'s effects on the traps in its area.
+        AFortConstructorBASE::HookTimers();
         AFortPlayerPawn::HookVTables();
         AFortPlayerPawn::HookPickupVTables();
         AFortPlayerPawn::HookZiplineVTables();
@@ -710,15 +805,18 @@ static void InstallHooks()
         AFortPlayerPawn::HookNatives();
         AFortPlayerPawn::HookManualReviveNative();
         AFortPlayerPawn::HookGameStateModifiedGravityNative();
+        AFortPlayerPawn::HookServerThrowCarriedPlayerNative();
         AFortPlayerPawn::HookGroupEmoteNative();
         AFortPlayerPawn::HookForceOpenParachuteNative();
         AFortPawn::HookEmoteNatives();
+        AFortPawn::HookEquipMontageNatives();
         // 12.40: Ride the Lightning's escort and spotter vehicles' stripped speed setter.
         UFortMovementComp_GroundSpline::HookNatives();
         UNetDriver::AddPreReplicationCallback(&AFortPawn::RemoveDestroyedWeaponsFromLists);
         ACharacter::HookCheatMovement();
         ACharacter::OnCheatMovement = &UFortCheatManager::OnCheatMovement;
         UFortCheatManager::HookNatives();
+        UFortCheatManager::HookVTables();
         Finder::ResolveNavigationSystemLive();
         // Save the World (#469): the zones' static meshes get the navigation collision a server's have, which the husks'
         // navmeshes are built on. Battle Royale from 8.30 gets it before the map's components register (OnBeforeBeginPlay
@@ -735,11 +833,15 @@ static void InstallHooks()
         // The supply drop's stripped pickup natives: Battle Royale's crates and Supply Llamas, and Save the World's Frostnite
         // supply drops (EndlessModeSupplyDrop_C is an AthenaSupplyDrop_C).
         AFortAthenaSupplyDrop::HookNatives();
+        // The perks of the weapons Frostnite's supply drops give.
+        UFortWeaponItemDefinition::HookNatives();
         // 12.00: a shakedown's reveal (GAB_InterrogatePlayer_Reveal): the indicated actors' stripped natives (#999).
         UFortIndicatedActorManagementLibrary::HookNatives();
         UFortControllerComponent_IndicatedActorManagement::HookNatives();
         // 7.40 on: the quest lists the native senders' listener check reads (#738, #740).
         UFortQuestManager::HookNatives();
+        // 15.00: the server half of the map discovery (#1245).
+        UFortControllerComponent_MapDiscoverability::Hook();
         // 9.00's Wargames: the Time Cheats' wave timer and the Safety Zone's generator bubbles (#655).
         UFortMissionTimerComponent::HookNatives();
         AFortMissionStormShield::HookNatives();
@@ -766,22 +868,44 @@ static void InstallHooks()
             UAthenaAIPerceptionComponent::EnableServerSenses();
             // The players' footsteps reaching that AI's hearing (#730).
             UAthenaAISense_Hearing::HookCallSites();
+            // 13.00+: the AI pawns' detail levels, which only the AI director raises again (a hooked Loot Shark).
+            UFortAthenaAILODComponent::HookCallSites();
             // 10.40's The End (BP_NightNight_Scripting): its three natives' bodies are missing from the exe.
             ANightNightBase::HookNatives();
+            // 14.50+: a season's last event sends its players to sleep.
+            AFortAthenaMutator_SpecialEvent::HookNatives();
             Finder::ResolveLootTierRedirectLive();
             Finder::ResolvePlaylistDataTablesLive();
             AFortPlayerControllerAthena::HookCallSites();
             AFortPlayerControllerAthena::HookVTables();
             UFortControllerComponent_Aircraft::HookVTables();
+            // 12.00+: items that give their uses back over time (the Bottomless Chug Jug, #1202).
+            UFortControllerComponent_RechargeWeapons::HookVTables();
+            // 14.00+: the Fishing Collection's catches.
+            UFortControllerComponent_Collections::HookNatives();
+            // 15.00+: bars for the match's place.
+            UFortControllerComponent_InventoryService::HookNatives();
+            // 15.00+: the bounty boards say whether there is a bounty.
+            ABuildingGameplayActorTransientQuest::HookNatives();
+            // A special event's bus (12.61's Device): the boarding player's pawn goes.
+            AFortPlayerStateZone::HookVTables();
+            // 14.20+'s Party Royale: a player who joins or dies is queued for a pawn (stripped, #1241).
+            UPlayspaceComponent_PlayerSpawning::HookNatives();
+            // 12.40's long-use notifies (the Spy Games' intel drop's searching sound for the other players).
+            UFortControllerComponent_Interaction::HookVTables();
             AFortPlayerPawnAthena::HookNatives();
             AFortPlayerPawnAthena::HookVTables();
-            // Temporary diagnostic for #1157, remove once the cause is found (owner OK 2026-12-15).
-            Diag1157::Install();
             AFortAthenaExitCraftSpawner::HookNatives();
             ABuildingFoundation::HookNatives();
             ABGAConsumableSpawner::HookNatives();
             AFortPoiManager::HookNatives();
             AFortAthenaVehicle::HookVTables();
+            // 13.40's cars: a rider who leans out breaks the window (stripped).
+            AFortDagwoodVehicle::HookCallSites();
+            // ... and a Gas Can or a pump fills the tank (the second interaction, stripped).
+            AFortDagwoodVehicle::HookInteract();
+            // 12.60+: Bud the Mushroom takes the wood he is fed (stripped).
+            AFortAIBuddy::HookCallSites();
             // 8.20+: a player's map and world markers shown to their squad.
             UAthenaMarkerComponent::HookVTables();
             // 8.40's Air Royale: the mutator's planes and its floating upgrades (#609, #611).
@@ -801,10 +925,18 @@ static void InstallHooks()
             AFortAthenaMutator_CenterSafezonesOnPOIs::HookVTables();
             // 12.20+ Spy Games' Knockout: the bracket's rounds, stripped from the mutator's OnGamePhaseChanged (Core-Backend #518).
             AFortAthenaMutator_Cobalt::HookVTables();
+            // 12.60 to 14.20's Operation: Infiltration: its rounds.
+            AFortAthenaMutator_RoundHelper::HookNatives();
+            // 13.40+: Knockout: Shuffle's random loadouts.
+            AFortAthenaMutator_InventoryOverride::HookNatives();
             // 9.00+ deploy-to-vehicle mutators (9.30's Storm Chasers Driftboard): the bus jump's vehicle and its seating (#728).
             AFortAthenaMutator_DeployToVehicle::HookVTables();
             // 8.00+ LTM items: the give-items mutators' natives (Food Fight's glider and grappler, Gun Game, Air Royale; #643).
             AFortAthenaMutator_GiveItemsAtGamePhaseStep::HookNatives();
+            // The same under 7.40's name, its one give-items mutator.
+            AFortAthenaMutator_GiveItemsAtPhase::HookNatives();
+            // 13.30+: Payback!'s marks and double points.
+            AFortAthenaMutator_Payback::HookNatives();
             // 9.30's Swap: each rotation's loadout, stripped from SetLoadout (#731).
             AFortAthenaMutator_LoadoutSwap::HookNatives();
             // 6.31 on: the slot the eliminations of Team Rumble and the other respawn modes are scored by, found here so a
@@ -826,6 +958,8 @@ static void InstallHooks()
             UFortControllerComponent_PerkSystem::HookCallSites();
             // 12.00+: the weapon or gadget a picked tech gives (its timer callback is stripped; CoreV2 #1068).
             UFortGameplayAbility_SpyTech_GrantItem::HookCallSites();
+            // ... and the ammo its modes, Knockout and Payload give every few seconds.
+            UFortGameplayAbility_SpyTech_GrantItemMulti::HookCallSites();
             // 10.40's The Combine: the player's control type, stripped from DetermineControlType (#850).
             AFortAthenaMutator_Crucible::HookNatives();
             // 8.40's Food Fight: Deep Fried: the lava stops at the mascots (#614).
@@ -844,8 +978,12 @@ static void InstallHooks()
             // ... and an ability's own weapon for the seat (EquipVehicleWeapon, stripped).
             UFortGameplayAbility::HookVehicleWeaponNative();
             AFortOctopusVehicle::HookCallSites();
+            // ... and what it does to a building it runs into (cut).
+            AFortOctopusVehicle::HookDispatchPhysicsCollisionHit();
             // ... and the towhook aim its driver sends (ServerUpdateTowhook_Implementation, stripped).
             AFortOctopusVehicle::HookVTables();
+            // The X-4 Stormwing: the damage it takes from the buildings it flies through (AddImpact, stripped).
+            AFortAthenaFerretVehicle::HookCallSites();
             Finder::ResolveAthenaHeroLive();
             ABuildingTrap::HookVTables();
             ABuildingItemCollectorActor::HookVTables();
@@ -896,6 +1034,8 @@ static void InstallHooks()
             UFortActorOptionsComponent::HookCallSites();
             // 9.20+ Creative (#714): the devices' channels (trigger to receiver messages, stripped).
             UFortGameplayMessageDispatcherComponent::HookMessageComponents();
+            // Creative: only players with edit rights change a device's options and channels. After the two above.
+            AFortPlayerController::HookActorOptionsNatives();
             // 10.31+ Creative: the creature placer's channel as its creature is eliminated (SendTriggerMessage, stripped).
             ABuildingProp_CreaturePlacer::HookCallSites();
             AAthenaCreativeRift::HookVTables();
@@ -906,10 +1046,19 @@ static void InstallHooks()
             AFortGameModeAthena::HookBuildingVTables();
             AFortGameModeAthena::HookCallSites();
             AFortGameStateAthena::HookCallSites();
+            AFortSafeZoneIndicator::HookCallSites();
             // 8.20+: the server's team and squad maps from the game members Core adds (CoreV2 #586), found now for the log.
             if (AFortGameStateAthena::HasGameMemberInfoArray())
             {
                 Finder::ResolveGameMemberAddedLive(FGameMemberInfoArray::OwningGameStateOffset());
+                // Two scans of the whole code (0.22 to 0.27 s on 13.x): left to the first elimination, it held the match for that long.
+                Finder::ResolveGameMemberRemovedLive(FGameMemberInfoArray::OwningGameStateOffset());
+            }
+            // 12.00+: scans of the whole code too (0.15 to 0.19 s on 13.00), which the first player's elimination spent
+            // (AFortPlayerControllerAthena::PlaceTeamOut).
+            if (Natives::AFortPlayerControllerAthena_SetTeamPlace)
+            {
+                Finder::ResolveTeamIsDeadLive();
             }
             AFortGameModeAthena::HookMatchAssignmentVTables();
             UNetDriver::AddPreReplicationCallback(&AFortPlayerController::ReplicateServerFinishedLoadingAfterGameState);
@@ -927,7 +1076,23 @@ static void InstallHooks()
             AFortAthenaVehicle::HookVehicleInterfaceVTables();
             AFortPlayerController::HookForceEquipValidWeaponVTables();
             UFortGameplayAbility::HookVehicleWeaponNative();
+            // The BluGlo pylons' output: the Difficulty Pylon's vote, the storm shield's growth.
+            ABuildingItemCollectorActor::HookCampaignVTables();
+            // Ventures' weapon vending machines (13.30).
+            ABuildingPhoenixItemCollectorActor::HookVTables();
         }
+        // An inventory's stack and overflow rules and its InitializeExistingItem: 0.6 to 0.8 s on 13.x, which the first item
+        // given or picked up spent in one frame.
+        Finder::ResolveBackpackLive(AFortPickup::PrimaryPickupItemEntryOffset(), UFortWorldItem::ItemEntryOffset());
+        Finder::ResolveInventoryLive();
+        // More searches that waited for play and read the whole code on some builds: an item entry's states where MarkDirty is
+        // inlined into SetStateValue (the first item), and the gameplay modifiers' function where the build has no stat names
+        // (1.7.2: the first player's possession). Each is searched for once, here or there.
+        Finder::ResolveItemEntryStateLive();
+        Finder::ResolvePersistentGameplayEffectsLive();
+        // The profile requests Core sends (UFortMcpProfileSubgame::UpdateQuests and others): 0.2 s on 13.00, which the first
+        // quest save spent in the frame of a player's elimination.
+        Finder::ResolveOutpostMcpRequestLive();
         if (SuspendHeartBeat.IsSuspended())
         {
             Log::Info(L"Core's start-up on the game thread took {} ms with the hang detector's heartbeat suspended",

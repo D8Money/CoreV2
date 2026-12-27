@@ -3,16 +3,24 @@
 #include "Containers/Array.h"
 #include "Containers/UnrealString.h"
 #include "Engine/CurveTable.h"
+#include "Engine/DataTable.h"
 #include "EnvironmentQuery/EnvQueryTypes.h"
 #include "GameFramework/Actor.h"
 #include "GameplayTagContainer.h"
 #include "Math/Color.h"
+#include "Missions/FortMissionInfo.h"
 #include "Missions/FortObjectiveBase.h"
 #include "StructArray.h"
 #include "Templates/SubclassOf.h"
 
 class UEnvQuery;
 class UFortAIEncounterInfo;
+
+class EFortAILODLevel
+{
+    DefineUnrealEnum(EFortAILODLevel, FortniteGame)
+    DefineUEnumValue(Normal)
+};
 
 class EFortCombatFactors
 {
@@ -196,6 +204,25 @@ public:
     DefineUProperty(bool, bApplyPawnNumberCaps)
 };
 
+struct FFortAIEncounterRequirements
+{
+    DefineUnrealStruct(FFortAIEncounterRequirements, FortniteGame)
+
+public:
+    // Max_None: any.
+    DefineUProperty(EFortMissionType, AssociatedMissionType)
+    DefineUProperty(FGameplayTagQuery, TagQuery)
+};
+
+struct FFortAILootDropModifiers
+{
+    DefineUnrealStruct(FFortAILootDropModifiers, FortniteGame)
+
+public:
+    DefineUStructProperty(FFortAIEncounterRequirements, Requirements)
+    DefineUStructArrayProperty(FDataTableRowHandle, LootDropModifierRows)
+};
+
 class AFortAIDirector : public AActor
 {
     DefineUnrealClass(AFortAIDirector, FortniteGame)
@@ -228,6 +255,9 @@ protected:
     DefineUProperty(FGameplayTagContainer, AmbientThreatRequiredPlacementActorTags)
     // 4.0: no loot drops from a pawn whose death's damage tags match it (AIDirector_Fortnite's: Gameplay.Effect.InstantDeath).
     DefineUProperty(FGameplayTagQuery, LootDropDenialQuery)
+    // 4.0: the rows an encounter's enemies roll their drops from, and the chances' multipliers by kind of encounter.
+    DefineUStructArrayProperty(FDataTableRowHandle, BaseLootDropData)
+    DefineUStructArrayProperty(FFortAILootDropModifiers, LootDropModifiers)
 
 public:
     DefineUProperty(float, EncounterPawnSpawnInterval)
@@ -239,10 +269,20 @@ public:
     DefineUProperty(float, MaxNormalLODDistanceToPlayer)
     DefineUProperty(float, AIRelevantDistanceToPlayer)
     DefineUProperty(float, EncounterRelevantDistanceToPlayer)
+    // EDespawnAIType: Relevancy 0 (AFortAIDirector's default), Distance 1 (AAthenaAIDirector's), MAX 2.
+    DefineOptionalUProperty(uint8_t, DespawnAIType)
+    // From 13.20, with the list pawns wait on until UpdateAliveAIs lists them.
+    DefineOptionalUProperty(bool, bUseLODSettings)
 
     static AFortAIDirector* GetCurrent(const UObject* WorldContextObject);
     // 4.0: LootDropDenialQuery, null on builds without it.
     const FGameplayTagQuery* GetLootDropDenialQuery() const { return Member_LootDropDenialQuery.IsAvailable() ? &GetMember_LootDropDenialQuery() : nullptr; }
+
+    // 13.00+, Battle Royale, before the first AI pawn is on the director's list: PlayerLODViewConeSettings and DespawnAIType,
+    // which Epic's own (server only) director brings.
+    void InitPlayerLODViewConeSettings();
+    static bool CanInitPlayerLODViewConeSettings();
+    static bool HasPendingAlivePawns() { return Member_bUseLODSettings.IsAvailable(); }
 
     void StopEncounter(UFortAIEncounterInfo* EncounterToStop, EFortObjectiveStatus EncounterStopReason, bool bForceKillAI = false, bool bBroadcastStop = true);
 
@@ -251,4 +291,7 @@ public:
 
 private:
     FUtilityData& UtilityContributionDataAt(int32_t Index) const;
+    // 12.61's part of the above, for the builds after it.
+    void ApplySpawnGroupUpgradeDefaults1261();
+    void ApplyLootDropDefaults1261();
 };

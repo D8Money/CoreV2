@@ -5,6 +5,7 @@
 #include "Containers/Array.h"
 #include "Engine/World.h"
 #include "Finder.h"
+#include "FortGameState.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "Math/Box.h"
@@ -13,6 +14,7 @@
 #include "Math/Vector.h"
 #include "Natives.h"
 #include "ReflectionParams.h"
+#include "Templates/Casts.h"
 #include "Templates/UnrealTemplate.h"
 #include "Logging/LogMacros.h"
 
@@ -171,6 +173,14 @@ bool UBuildingStructuralSupportSystem::K2_GetWorldLocFromGridIndices(const FBuil
     return true;
 }
 
+UBuildingStructuralSupportSystem* UBuildingStructuralSupportSystem::GetCurrent(const UObject* WorldContextObject)
+{
+    UObject* const Context = const_cast<UObject*>(WorldContextObject);
+    UWorld* const World = !Context ? nullptr : Cast<UWorld>(Context) ? Cast<UWorld>(Context) : Context->GetWorld();
+    AFortGameStateZone* const GameState = World ? Cast<AFortGameStateZone>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    return GameState ? static_cast<UBuildingStructuralSupportSystem*>(GameState->StructuralSupportSystem) : nullptr;
+}
+
 bool UBuildingStructuralSupportSystem::GetGrid(FVector& OutOrigin, int32_t OutSize[3]) const
 {
     if (Natives::UBuildingStructuralSupportSystem_GridSize < 0 || Natives::UBuildingStructuralSupportSystem_GridOrigin < 0)
@@ -223,9 +233,8 @@ void UBuildingStructuralSupportSystem::InitializeGrid(const FVector* GridCenter,
 #if WITH_SERVER_CODE
     FVector GridOrigin;
     int32_t GridSize[3] = {};
-    // Core's graph from the grid's layout on, for the builds that strip Epic's AFortNavigationGraph::OnWorldInitialized
-    // (the buildings registered from here fill its cells). Where the build keeps it, the graph waits for it: it lays the
-    // cells out and links the support system itself, and returns at once if they already are.
+    // Core's graph from the grid's layout on (hooked only where the build strips AFortNavigationGraph::OnWorldInitialized,
+    // see Hook): the buildings registered from here fill its cells.
     if (!NavGraph && !AFortNavigationGraph::IsOnWorldInitializedIntact() && GetGrid(GridOrigin, GridSize))
     {
         UWorld* World = GetWorld();
@@ -257,7 +266,7 @@ void UBuildingStructuralSupportSystem::InitializeGrid(const FVector* GridCenter,
         UE_LOG(LogFortBuilding, Log, TEXT("K2_GetGridBoxFromWorldLoc: the game's native and the fallback differ at %d of %d places"), Mismatches, static_cast<int32_t>(UE_ARRAY_COUNT(Samples)));
     }
     // CanAddBuildingActorClassToGrid asks the building's GetStructuralGridWorldLocation on 3.5 to 4.2 (4.4+'s native
-    // asks it itself); its slot is found once here, before the first query.
+    // asks it itself); its slot is found once here, before the first query, where the hook runs (otherwise at first use).
     if (HasCanAddBuildingActorToGrid())
     {
         ABuildingActor::ResolveGetStructuralGridWorldLocation();
@@ -269,6 +278,19 @@ void UBuildingStructuralSupportSystem::Hook()
 {
     if (!AFortNavigationGraph::ResolveNatives())
     {
+        return;
+    }
+    // Epic's InitializeGrid (21.40 0x1496E8D30, called by AFortWorldManager::Initialize / InitializeBuildingSys) only lays
+    // the grid out and ends with OnGridInitializedEvent's Broadcast (12.61 0xFFFF80099ACA0090, support system +0x3A8;
+    // 1.7.2's 0x7FF74EB92CA0 has none). The graph is laid out by AFortNavigationGraph::OnWorldInitialized (21.40
+    // 0x153529350), whose only caller is UFortNavSystem::PrepareBoundsAndUnlock: it copies the grid's bounds, loads the
+    // terrain and has UBuildingStructuralSupportSystem::PopulateNavigationGraph (0x1496F06C0) replay the buildings. Where
+    // the build keeps that body the game does all of it and InitializeGrid, intact, is not hooked. Only where it is
+    // stripped (1.7.2: no broadcast and no PopulateNavigationGraph caller to bind or call) does Core lay its graph out
+    // here, so the buildings registered from then on fill the cells.
+    if (AFortNavigationGraph::IsOnWorldInitializedIntact())
+    {
+        UE_LOG(LogFortBuilding, Log, TEXT("UBuildingStructuralSupportSystem::InitializeGrid not hooked: the game's AFortNavigationGraph::OnWorldInitialized lays the graph out"));
         return;
     }
     Hooks::Detour(L"UBuildingStructuralSupportSystem::InitializeGrid", reinterpret_cast<void*>(Natives::UBuildingStructuralSupportSystem_InitializeGrid), &InitializeGridHK, &InitializeGridOG);

@@ -2,6 +2,7 @@
 
 #include "Building/BuildingActor.h"
 #include "GameplayEffect.h"
+#include "Math/Rotator.h"
 #include "Math/Transform.h"
 #include "Pawns/FortMovementComp_GroundSpline.h"
 #include "Containers/Array.h"
@@ -56,8 +57,12 @@ class AFortPlayerPushableCart : public ABuildingActor
     DefineUFunction(GetDesiredSpeed)
     DefineUFunction(GetDistanceToNextCheckPoint)
     DefineUFunction(GetTransformAtCheckPoint)
+    DefineUFunction(GetCartDistanceAlongSpline)
+    DefineUFunction(GetSplineDistanceAtCheckPoint)
 
 public:
+    // No parameters: OnRep_TotalActivePushers and OnRep_TotalActiveDefenders broadcast it (12.50 0x1A26490).
+    DefineUProperty(FMulticastScriptDelegate, OnPushersOrDefendersChanged)
     // (bool bNewPlayerPushable)
     DefineUProperty(FMulticastScriptDelegate, OnCartPlayerPushableChanged)
     // (AFortPlayerPawn* PlayerState, bool bPlayerIsAPusher), as 12.50 names the parameters.
@@ -84,9 +89,12 @@ public:
     // Core's (see the class comment): the cart travels SplineActor's route from its checkpoint CheckPointIndex.
     bool SetSpline(AFortCheckPointSplineActor* SplineActor, int32_t CheckPointIndex);
     void OnRep_CurrentCheckpoint();
+    // A BlueprintImplementableEvent (21.40 thunk 0x1485122E0): the cart Blueprint's override, if it has one.
+    void OnSplineSet();
 
     // What the push area needs: its members and UFunctions, and the movement's restored SetTargetSpeeds.
     static bool HasPushArea();
+    static bool HasPushersOrDefendersChanged() { return Member_OnPushersOrDefendersChanged.IsAvailable(); }
     void AddPlayerToPushArea(AFortPlayerPawn* PlayerToAdd);
     void RemovePlayerFromPushArea(AFortPlayerPawn* PlayerToRemove);
     void SetNearCheckpoint(bool bNear);
@@ -96,6 +104,15 @@ public:
     float GetDistanceToNextCheckPoint() const;
     // The game's own (12.50 exec 0x2A425D0): where checkpoint CheckPointIndex of the route is; false without a route.
     bool GetTransformAtCheckPoint(FTransform& OutTransform, int32_t CheckPointIndex) const;
+    // The game's own, intact in 12.50 (the HUD's progress bar reads them): how far along the route the cart and a
+    // checkpoint are. -1 without the UFunction.
+    static bool HasRouteDistances() { return HasRoute() && FindStaticFunction_GetCartDistanceAlongSpline() && FindStaticFunction_GetSplineDistanceAtCheckPoint(); }
+    float GetCartDistanceAlongSpline() const;
+    float GetSplineDistanceAtCheckPoint(int32_t CheckPointIndex) const;
+    // Core's: the route's place and heading DistanceAlongSpline along it (clamped to the route); false without a route.
+    bool GetRouteLocationAtDistance(float DistanceAlongSpline, FVector& OutLocation, FRotator& OutRotation) const;
+    // Core's: the route spline's length (USplineComponent::GetSplineLength); -1 without a route.
+    float GetRouteLength() const;
 
     static void HookNatives();
 

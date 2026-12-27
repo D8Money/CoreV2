@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "Hooks.h"
 #include "Log.h"
+#include "../../ThirdParty/MinHook/src/hde/hde64.h"
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -107,6 +109,9 @@ static bool Write(std::wstring_view Name, void* Address, std::span<const uint8_t
     return true;
 }
 
+// Set once EnableAll's detours are in: one that is made later goes in by itself. The server's only: the client DLLs keep theirs as they were.
+static std::atomic<bool> bDetoursEnabled = false;
+
 static bool EnableDetours()
 {
     const MH_STATUS Status = MH_EnableHook(MH_ALL_HOOKS);
@@ -114,6 +119,26 @@ static bool EnableDetours()
     {
         Log::Error(L"Hooks: MH_EnableHook failed ({})", static_cast<int32_t>(Status));
         return false;
+    }
+#if WITH_SERVER_CODE
+    bDetoursEnabled = true;
+#endif
+    return true;
+}
+
+// Whether the function's own instructions fill a rel32 jump, none of them a return.
+static bool HasRoomForJump(const uint8_t* Function)
+{
+    uint32_t Length = 0;
+    while (Length < 5)
+    {
+        hde64s Instruction{};
+        const uint32_t Size = hde64_disasm(Function + Length, &Instruction);
+        if ((Instruction.flags & F_ERROR) || Instruction.opcode == 0xC3 || Instruction.opcode == 0xC2 || Instruction.opcode == 0xCC)
+        {
+            return false;
+        }
+        Length += Size;
     }
     return true;
 }
@@ -127,13 +152,39 @@ bool Hooks::Detour(std::wstring_view Name, void* Target, void* Replacement, void
     }
 
     const MH_STATUS Status = MH_CreateHook(Target, Replacement, Original);
+    if (Status == MH_ERROR_UNSUPPORTED_FUNCTION && !Original && HasRoomForJump(static_cast<const uint8_t*>(Target)))
+    {
+        // MinHook decodes one instruction more than the jump needs, which can lie past the function's end: 14.60 fills the
+        // gap after CanCreateInCurrentContext (0x370F060, 10 bytes) with bytes that are no instruction. Nobody asks for the
+        // original here, so nothing has to be copied and the jump alone does.
+        uint8_t* const Function = static_cast<uint8_t*>(Target);
+        void* const Destination = IsRel32Reachable(Function + 5, Replacement) ? Replacement : CreateJumpStub(Target, Replacement);
+        if (Destination)
+        {
+            uint8_t Jump[5] = { 0xE9 };
+            *reinterpret_cast<int32_t*>(Jump + 1) = static_cast<int32_t>(static_cast<uint8_t*>(Destination) - (Function + 5));
+            return WriteBytes(Name, Function, Jump);
+        }
+    }
     if (Status != MH_OK)
     {
         Log::Error(L"Hook {}: MH_CreateHook failed ({})", Name, static_cast<int32_t>(Status));
         return false;
     }
 
-    Log::Info(L"Hook {}: detour at 0x{:X}", Name, reinterpret_cast<uintptr_t>(Target));
+    // The server's hooks of the first frame with the map come after EnableAll. Party Royale's (#1241) were made and
+    // logged there, but never ran.
+    if (bDetoursEnabled)
+    {
+        const MH_STATUS EnableStatus = MH_EnableHook(Target);
+        if (EnableStatus != MH_OK)
+        {
+            Log::Error(L"Hook {}: MH_EnableHook failed ({})", Name, static_cast<int32_t>(EnableStatus));
+            return false;
+        }
+    }
+
+    Log::Info(L"Hook {}: detour at 0x{:X}{}", Name, reinterpret_cast<uintptr_t>(Target), bDetoursEnabled ? L", enabled" : L"");
     return true;
 }
 

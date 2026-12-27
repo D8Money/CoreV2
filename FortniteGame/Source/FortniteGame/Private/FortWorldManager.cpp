@@ -17,7 +17,6 @@
 #include "FortTheaterInfo.h"
 #include "FortZoneTheme.h"
 #include "Finder.h"
-#include "FortPlayerStartupController.h"
 #include "FortWorldRecord.h"
 #include "Kismet/GameplayStatics.h"
 #include "Log.h"
@@ -30,17 +29,12 @@
 #include "Items/FortQuickBars.h"
 #include "Missions/FortMission.h"
 #include "Missions/FortMissionLibrary.h"
-#include "Missions/FortNewPlayerHasBegunPlayParams.h"
 #include "Missions/FortSharedMissionLists.h"
 #include "Natives.h"
-#include "Online/FortGameSession.h"
-#include "Online/FortLobbyBeaconHost.h"
 #include "Online/FortMcpProfileWorld.h"
 #include "Player/FortPlayerController.h"
-#include "Player/FortPlayerControllerZone.h"
 #include "Player/FortPlayerState.h"
 #include "Quests/FortQuestManager.h"
-#include "STW/FortGameModeEndless.h"
 #include "Containers/Map.h"
 #include "Containers/UnrealString.h"
 #include "Templates/Casts.h"
@@ -55,11 +49,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogFortWorld, Log, All);
 DEFINE_LOG_CATEGORY_STATIC(LogFortLootQuota, Log, All);
 
 // The detoured originals (AFortWorldManager::Hook).
-static void (*OnWorldRecordQueryCompleteOG)(AFortWorldManager* This, bool bSuccess) = nullptr;
 static void (*ServerTickLoadingOrCreatingWorldOG)(AFortWorldManager* This) = nullptr;
 static void (*SendNewPlayerEventOG)(AFortPlayerController* PlayerController) = nullptr;
 
-static void OnWorldRecordQueryCompleteHK(AFortWorldManager* This, bool bSuccess);
 static void ServerTickLoadingOrCreatingWorldHK(AFortWorldManager* This);
 static void SendNewPlayerEventHK(AFortPlayerController* PlayerController);
 static bool UpdatePlayerQuickBarRecordsCall(AFortWorldManager* This, AFortPlayerController* PlayerController);
@@ -97,8 +89,9 @@ static bool MatchesQuery(const FGameplayTagContainer& Tags, const FGameplayTagQu
     return Query.IsEmpty() || UBlueprintGameplayTagLibrary::DoesContainerMatchTagQuery(Tags, Query);
 }
 
-// The AFortPlayerController virtual that sends the NewPlayer mission event once client and server have finished loading
-// (called from SetHasClientFinishedLoading); the other function with its error string only checks the player state and logs.
+// AFortPlayerController::OnHasFinishedLoading (21.40 0x14AB75520), the virtual that sends the NewPlayer mission event
+// once client and server have finished loading (from ServerSetClientHasFinishedLoading_Implementation); the other
+// function with its error string only checks the player state and logs.
 static uintptr_t FindNewPlayerEventSender()
 {
     uintptr_t Sender = 0;
@@ -383,46 +376,23 @@ AActor* AFortWorldManager::SpawnPlayerSpawnPad(const FFortPlayerSpawnPadPlacemen
 #endif
 }
 
-// bSuccess: 12.21 0x1E6B8F0 tests it in dl (false drops the record and fails the world); builds without it ignore rdx.
-void AFortWorldManager::OnWorldRecordQueryComplete(bool bSuccess)
-{
-    OnWorldRecordQueryCompleteOG(this, bSuccess);
-
-#if WITH_SERVER_CODE
-    UWorld* World = GetWorld();
-    AFortGameMode* GameMode = World ? Cast<AFortGameMode>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr;
-    AFortGameSession* GameSession = GameMode ? GameMode->FortGameSession : nullptr;
-    AFortLobbyBeaconHost* LobbyBeaconHost = GameSession ? GameSession->LobbyBeaconHost : nullptr;
-
-    if (AFortLobbyBeaconState::HasWorldRecordLoaded())
-    {
-        // The world-record delegate (world manager +0x848 on 12.21) runs AFortGameMode::OnInitWorldRecordComplete, which
-        // fills GameState->LobbyGameState for the client's JoinFromLobby; a lobby state made after this point never gets it.
-        AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
-        AFortLobbyBeaconState* LobbyGameState = GameState ? GameState->LobbyGameState : nullptr;
-        UE_LOG(LogFortWorld, Log, TEXT("OnWorldRecordQueryComplete: Success:%d State:%d LobbyBeaconHost:%s LobbyGameState:%s MissionGeneratorDetailsRequirement:%d bWorldRecordLoaded:%d"),
-            bSuccess ? 1 : 0, static_cast<int32_t>(static_cast<uint8_t>(WorldManagerState)), LobbyBeaconHost ? *LobbyBeaconHost->GetName() : TEXT("none"),
-            LobbyGameState ? *LobbyGameState->GetName() : TEXT("none"), LobbyGameState ? static_cast<int32_t>(LobbyGameState->MissionGeneratorDetailsRequirement) : -1,
-            LobbyGameState && LobbyGameState->bWorldRecordLoaded ? 1 : 0);
-    }
-
-    if (WorldManagerState != EFortWorldManagerState::GetWMS_WorldQueryComplete())
-    {
-        return;
-    }
-
-    if (LobbyBeaconHost)
-    {
-        LobbyBeaconHost->SetWorldRecordLoaded(true);
-    }
-#endif
-}
-
 void AFortWorldManager::ServerTickLoadingOrCreatingWorld()
 {
 #if WITH_SERVER_CODE
     if (!bHasCreatedMissions)
     {
+        // Epic's place is UFortAssetManager::ChangeGameSubMode (21.40: PreloadSubgameStartupAssets fills both maps again).
+        // 7.40 to 13.30 fill them only in PostInitialAssetScan, from the items in memory: a client has its sub game's by
+        // then, a server changes to Campaign as the zone's world comes up, so they stay empty. No crafting below a
+        // schematic's tier, and Ventures' vending machines have no price (UFortAssetManager::GetSourceSchematic).
+        // ChangeGameSubMode is intact, and its broadcasts (UFortGameInstance::SubGameChanged too) don't wait for the items'
+        // bundles, so it is done here: the zone's tiles, whose machines ask as they begin play, are loaded below.
+        UWorld* const ZoneWorld = GetWorld();
+        if (ZoneWorld && !Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(ZoneWorld->GetAuthGameMode())))
+        {
+            UFortAssetManager::InitializeItemMaps();
+        }
+
         if (!bCreatedMissionRecord)
         {
             LogMissionAlert(this);
@@ -795,6 +765,7 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
     TArray<TArray<FQuotaBuilding>> Buildings;
     Buildings.AddDefaulted(NumQuotaLevels);
     TStructArray<FFortLevelStreamingInfo>& Levels = StreamedLevels;
+    int32_t NumLoadedLevels = 0;
     for (const int32_t LevelIndex : LevelIndices)
     {
         if (LevelIndex < 0 || LevelIndex >= Levels.Num())
@@ -807,6 +778,7 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
         {
             continue;
         }
+        ++NumLoadedLevels;
         for (AActor* Actor : Level->GetActors())
         {
             ABuildingSMActor* Building = Actor ? Cast<ABuildingSMActor>(reinterpret_cast<UObject*>(Actor)) : nullptr;
@@ -830,10 +802,19 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
         NumQuotaBuildings += LevelBuildings.Num();
     }
     int32_t NumChosen = 0;
+    int32_t NumHidden = 0;
+    int32_t NumKept = 0;
     for (int32_t QuotaLevel = NumQuotaLevels - 1; QuotaLevel >= 1; --QuotaLevel)
     {
         TArray<FQuotaBuilding>& Candidates = Buildings[QuotaLevel];
         int32_t& LootDrops = TileLootData->GetLootDrops(static_cast<uint8_t>(QuotaLevel));
+        // Core's: counts for the per-level line below.
+        const int32_t LevelDrops = LootDrops;
+        const int32_t LevelCandidates = Candidates.Num();
+        int32_t LevelChosen = 0;
+        int32_t LevelMoved = 0;
+        int32_t LevelHidden = 0;
+        int32_t LevelKept = 0;
         while (LootDrops > 0 && Candidates.Num() > 0)
         {
             const float Roll = RandomList ? RandomList->Next() : 0.0f;
@@ -850,12 +831,13 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
             int32_t LootTier = 0;
             if (Candidate.LootTierRows.Num() == 0)
             {
+                ++LevelHidden;
                 Building->OnQuotaNotChosen();
             }
             else if (UFortLootTier::PickLootTierForQuotaLevel(LootTierKey, LootTier, Candidate.LootTierRows, static_cast<uint8_t>(QuotaLevel), nullptr))
             {
                 --LootDrops;
-                ++NumChosen;
+                ++LevelChosen;
                 Building->SetChosenQuotaInfo(LootTierKey, LootTier);
             }
             else if (Building->CanSpawnAtLowerQuotaLevels())
@@ -871,11 +853,17 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
                 }
                 if (LowerQuotaLevel)
                 {
+                    ++LevelMoved;
                     Buildings[LowerQuotaLevel].Add({ Building, Candidate.LootTierRows });
+                }
+                else
+                {
+                    ++LevelKept;
                 }
             }
             else
             {
+                ++LevelHidden;
                 Building->OnQuotaNotChosen();
             }
 
@@ -890,16 +878,39 @@ void AFortWorldManager::SpawnTileLoot(FFortTileLootData* TileLootData, const TAr
         {
             if (!Remaining.Building->CanSpawnAtLowerQuotaLevels())
             {
+                ++LevelHidden;
                 Remaining.Building->OnQuotaNotChosen();
             }
             else if (QuotaLevel - 1 > 0)
             {
+                ++LevelMoved;
                 Buildings[QuotaLevel - 1].Add(Remaining);
             }
+            else
+            {
+                ++LevelKept;
+            }
         }
+
+        // Core's: one line per quota level that had drops or candidates. A candidate counts at every level it reaches
+        // (its own bound, then each level it is moved down to); "kept" ones are left as placed (no quota tier set,
+        // not hidden), only "hidden" ones go through OnQuotaNotChosen (12.60 containers: HideContainer). On a zone built
+        // without tiles (bConstructTileWorld clear) the drops are the zone's: Epic's HandleWorldQueryComplete scales each
+        // level's quota by NumNonAutoconstructedTiles (12.60 0x7FF61792E0F0: clamp(N * Quota, N * Min, N * Max), the
+        // fraction rolled; N is the class default 4, ctor 0x7FF61791C920, on Zone_Temperate_Suburban).
+        if (LevelDrops > 0 || LevelCandidates > 0)
+        {
+            UE_LOG(LogFortLootQuota, Log, TEXT("Tile loot quota Level%d: %d drops, %d candidates; %d chosen, %d moved to a lower level, %d hidden, %d kept as placed, %d drops unfilled"),
+                QuotaLevel, LevelDrops, LevelCandidates, LevelChosen, LevelMoved, LevelHidden, LevelKept, LootDrops);
+        }
+        NumChosen += LevelChosen;
+        NumHidden += LevelHidden;
+        NumKept += LevelKept;
     }
-    // Core's: a line per tile, so a server log shows the quota pieces (chests, ore, BluGlo) each tile got.
-    UE_LOG(LogFortLootQuota, Log, TEXT("Tile loot: %d of %d quota-bound buildings chosen (world level %d)"), NumChosen, NumQuotaBuildings, WorldLevel);
+    // Core's: a line per tile (one for the whole zone on a zone built without tiles: Epic's GetTileRecord then hands
+    // tile 0 the zone's LootData with every streamed level), so a server log shows what the quota pass did.
+    UE_LOG(LogFortLootQuota, Log, TEXT("Tile loot: %d of %d quota-bound buildings chosen, %d hidden, %d kept as placed (world level %d, %d of %d levels loaded)"),
+        NumChosen, NumQuotaBuildings, NumHidden, NumKept, WorldLevel, NumLoadedLevels, LevelIndices.Num());
 #endif
 }
 
@@ -1189,7 +1200,24 @@ void AFortWorldManager::TakeEarnedItemCaches(AFortPlayerController* PlayerContro
 
 void AFortWorldManager::Hook()
 {
-    Hooks::Detour(L"AFortWorldManager::OnWorldRecordQueryComplete", reinterpret_cast<void*>(Natives::AFortWorldManager_OnWorldRecordQueryComplete), &OnWorldRecordQueryCompleteHK, &OnWorldRecordQueryCompleteOG);
+    // OnWorldRecordQueryComplete (12.61 +0x1F88920) isn't detoured: the lobby release runs from the game's own delegates
+    // on every build (1.7.2, 7.40, 10.40, 11.31, 12.00, 12.61, 21.40). Its success broadcast reaches
+    // AFortGameMode::OnInitWorldRecordComplete (21.40 0x149E2E230), which hands the zone details to GameState->
+    // LobbyGameState (AFortLobbyBeaconState::SetZoneInstanceDetails 0x14A6525A0); that sets bWorldRecordLoaded and
+    // broadcasts WorldRecordLoadedChanged, which AFortLobbyBeaconHost::SetupLobbyState (0x14A6533D0) binds to the host's
+    // OnWorldRecordLoadedChanged (0x14A63E070: host bit, then EvaluatePermissionToProceedToLobby).
+    // Detours on intact functions, each kept for want of a trigger of the game's own (Area FQ, 12.61 CL-13498980 RVAs):
+    // - ServerTickLoadingOrCreatingWorld (+0x1F86DC0): the mission-record block Epic has inline under
+    //   !bHasCreatedMissions is compiled out, leaving only the flag set; Core's pre-call puts that block back.
+    // - AFortPlayerController::OnHasFinishedLoading, the NewPlayer event sender (+0x2389B50; Area FT): 21.40 sends
+    //   NewPlayerHasBegunPlay / PlayerReconnected and counts the player in only from AFortGameModeZone::AddKnownPlayer
+    //   (0x149E0AEA0), stripped whole from the client builds, and its caller is compiled out even of 21.40's exe (no
+    //   code reference); the player state's SetHasFinishedLoading only sets a bit, with no delegate to bind. So Core's
+    //   AddKnownPlayer runs from here, the moment client and server have both loaded. The quest-driven missions'
+    //   loader (Core's LoadQuestDrivenMissionsForPlayer) has no symbol in 21.40 under the world manager, mission
+    //   manager, game mode, controller or quest manager; the only player-quest mission check left
+    //   (UFortSharedMissionLists::DoesMissionMatchPlayerCriteria) is the frontend's (AFortTheaterMapViewer
+    //   GetMissionQuestValidity), so it runs before NewPlayer, where its missions see the player.
     Hooks::Detour(L"AFortWorldManager::ServerTickLoadingOrCreatingWorld", reinterpret_cast<void*>(Natives::AFortWorldManager_ServerTickLoadingOrCreatingWorld), &ServerTickLoadingOrCreatingWorldHK, &ServerTickLoadingOrCreatingWorldOG);
 
     if (const uintptr_t NewPlayerEventSender = FindNewPlayerEventSender())
@@ -1306,11 +1334,6 @@ static FFortTileLootData* GetTileRecordCall(AFortWorldManager* This, void* TileI
     return TileLootData;
 }
 
-static void OnWorldRecordQueryCompleteHK(AFortWorldManager* This, bool bSuccess)
-{
-    This->OnWorldRecordQueryComplete(bSuccess);
-}
-
 static void ServerTickLoadingOrCreatingWorldHK(AFortWorldManager* This)
 {
     This->ServerTickLoadingOrCreatingWorld();
@@ -1329,29 +1352,16 @@ static void SendNewPlayerEventHK(AFortPlayerController* PlayerController)
     SendNewPlayerEventOG(PlayerController);
 
 #if WITH_SERVER_CODE
-    // Save the World's NewPlayerHasBegunPlay, whose sender the client builds lack (see SendNewPlayerHasBegunPlay). Its
-    // handlers: 11.20's Mission_PlayerHoldingArea (starts the dungeons' "Waiting for players" timer, whose end sends
-    // ActivatePrimary, #935), Mission_Starlight and Frostnite's Mission_Endless (starting inventory), Mission_Outpost and
-    // IronCityMission_Tiki. Battle Royale and Creative have no such mission.
+    // Save the World's AddKnownPlayer (NewPlayerHasBegunPlay, or PlayerReconnected for a player the zone already knows,
+    // and the PlayerStartupController's count), stripped whole with its caller. Battle Royale and Creative have no
+    // NewPlayerHasBegunPlay mission. The OG sends nothing for a player state that isn't a FortPlayerState.
     AGameModeBase* GameMode = World ? World->GetAuthGameMode() : nullptr;
-    if (GameMode && Cast<AFortGameModeZone>(reinterpret_cast<UObject*>(GameMode)) && !Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(GameMode)))
+    AFortGameModeZone* ZoneGameMode = GameMode ? Cast<AFortGameModeZone>(reinterpret_cast<UObject*>(GameMode)) : nullptr;
+    APlayerState* PlayerState = ZoneGameMode && !Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(GameMode)) ? static_cast<APlayerState*>(PlayerController->PlayerState) : nullptr;
+    if (PlayerState && Cast<AFortPlayerState>(reinterpret_cast<UObject*>(PlayerState)))
     {
-        UFortNewPlayerHasBegunPlayParams::SendNewPlayerHasBegunPlay(PlayerController);
-
-        // The zone's holding dome counts the player in (11.20's dungeons): once everyone is, the holding area's
-        // countdown drops to AllInCountdownTime instead of waiting out DelayAfterFirstInTime (#935).
-        AFortPlayerControllerZone* ZonePlayerController = Cast<AFortPlayerControllerZone>(reinterpret_cast<UObject*>(PlayerController));
-        AFortPlayerStartupController* StartupController = ZonePlayerController && AFortPlayerStartupController::IsRestored() ? AFortPlayerStartupController::Find(World) : nullptr;
-        if (StartupController)
-        {
-            StartupController->OnPlayerLoadedIn(ZonePlayerController);
-        }
-    }
-
-    // Frostnite (7.10's AFortGameModeEndless) starts its primary mission once a player has begun play.
-    if (AFortGameModeEndless* EndlessGameMode = World ? Cast<AFortGameModeEndless>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr)
-    {
-        EndlessGameMode->HandleNewPlayerHasBegunPlay(PlayerController);
+        const FUniqueNetIdRepl& UniqueId = PlayerState->UniqueId;
+        ZoneGameMode->AddKnownPlayer(UniqueId, PlayerController);
     }
 #endif
 }

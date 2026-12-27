@@ -141,6 +141,150 @@ static bool IsGetWorldCall(const uint8_t* Bytes, int32_t GetWorldIndex)
     return Bytes[0] == 0xFF && (Bytes[1] & 0xF8) == 0x90 && (Bytes[1] & 0x07) != 0x04 && *reinterpret_cast<const int32_t*>(Bytes + 2) == GetWorldIndex * 8;
 }
 
+// Whether the instruction writes the register.
+static bool WritesRegister(const hde64s& Instruction, int32_t Register)
+{
+    const uint8_t Opcode = Instruction.opcode;
+    const bool bTwoByte = Opcode == 0x0F;
+    const int32_t ShortRegister = (Opcode & 7) | (Instruction.rex_b << 3);
+    if (!bTwoByte && ((Opcode >= 0xB8 && Opcode <= 0xBF) || (Opcode >= 0x58 && Opcode <= 0x5F) || (Opcode >= 0x91 && Opcode <= 0x97)) && ShortRegister == Register)
+    {
+        return true;
+    }
+    if (!(Instruction.flags & F_MODRM))
+    {
+        return false;
+    }
+    const FOperand Rm = RmOperand(Instruction);
+    // reg is the destination: mov, lea, the ALU r, r/m forms, movzx/movsx/cmov/imul.
+    const bool bRegDestination = bTwoByte
+        ? (Instruction.opcode2 == 0xB6 || Instruction.opcode2 == 0xB7 || Instruction.opcode2 == 0xBE || Instruction.opcode2 == 0xBF || Instruction.opcode2 == 0xAF || (Instruction.opcode2 >= 0x40 && Instruction.opcode2 <= 0x4F))
+        : (Opcode == 0x8B || Opcode == 0x8D || Opcode == 0x63 || Opcode == 0x69 || Opcode == 0x6B || (Opcode < 0x40 && (Opcode & 7) == 3 && Opcode != 0x3B) || Opcode == 0x87);
+    // r/m (a register) is the destination: mov, the ALU r/m, r forms, the immediate, shift and unary groups.
+    const bool bRmDestination = !bTwoByte && !Rm.bMemory
+        && (Opcode == 0x89 || Opcode == 0x87 || (Opcode < 0x40 && (Opcode & 7) == 1 && Opcode != 0x39) || ((Opcode == 0x81 || Opcode == 0x83) && Instruction.modrm_reg != 7) || Opcode == 0xC7
+            || Opcode == 0xC1 || Opcode == 0xD1 || Opcode == 0xD3 || (Opcode == 0xF7 && Instruction.modrm_reg > 1) || (Opcode == 0xFF && Instruction.modrm_reg <= 1));
+    return (bRegDestination && RegOperand(Instruction) == Register) || (bRmDestination && Rm.Register == Register);
+}
+
+// The world kept in a callee-saved register from the function's start: 13.00 AFortPawn::PossessedBy (0x277F4B0) does
+// "call [rax+150h]; mov r12, rax" first and ends with "mov rcx, r12; call GetCurrent" (0x277F8AB) before
+// AFortAIDirector::RegisterPawn. Every write into that register before the site is GetWorld's result: one a branch in
+// 13.00's AFortMission_RiftSpawners::SetCalendarAllowsActive (0x253B1C0), whose off branch (0x253B2B3) has the director
+// stop spawning (DelayedStopSpawningAndDespawnAI) and whose on branch (0x253B357) lets it spawn again (ToggleAISpawning).
+// Classifying only the first left a map's Creature rifts without Creatures once they had been switched off.
+// AFortGameMode::GetFriendlyActors (13.00 0x22E9EA0, 13.20 0x2370B80, 5.41-12.61 alike) first hands the world to its
+// controller iterator: "call [rax+150h]; mov rcx, rax; lea rdx, [rsp+20h]; mov r12, rax" (GetCurrent at 0x22E9FF9). No
+// other instruction is allowed there: 13.00's AI bot affiliation (0x1C95AB0) stores the world later and asks for the bot
+// manager (0x1C95B35), whose members the votes can't tell from the director's.
+static bool IsWorldInCalleeSavedRegister(uintptr_t Site, uintptr_t Begin, int32_t GetWorldIndex)
+{
+    constexpr uint32_t CalleeSaved = (1u << 3) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15);
+    const uint8_t* Move = reinterpret_cast<const uint8_t*>(Site - 3);
+    if (!Begin || Begin >= Site || (Move[0] != 0x48 && Move[0] != 0x49) || Move[1] != 0x8B || (Move[2] & 0xF8) != 0xC8)
+    {
+        return false;
+    }
+    const int32_t Saved = (Move[2] & 7) | (Move[0] == 0x49 ? 8 : 0);
+    if (!(CalleeSaved & (1u << Saved)))
+    {
+        return false;
+    }
+
+    int32_t WorldStores = 0;
+    bool bWorldInRax = false;
+    for (uintptr_t Address = Begin; Address < Site - 3;)
+    {
+        hde64s Instruction{};
+        const uint32_t Length = hde64_disasm(reinterpret_cast<const void*>(Address), &Instruction);
+        if (!Length || (Instruction.flags & F_ERROR))
+        {
+            return false;
+        }
+        const uint8_t Opcode = Instruction.opcode;
+        const bool bTwoByte = Opcode == 0x0F;
+        if (WritesRegister(Instruction, Saved))
+        {
+            // mov Saved, rax while rax still holds the result of call [r+GetWorld*8].
+            const bool bWorldStore = (Instruction.flags & F_MODRM) && !RmOperand(Instruction).bMemory
+                && ((Opcode == 0x8B && RegOperand(Instruction) == Saved && RmOperand(Instruction).Register == 0)
+                    || (Opcode == 0x89 && RmOperand(Instruction).Register == Saved && RegOperand(Instruction) == 0));
+            if (!bWorldStore || Instruction.rex_w == 0 || !bWorldInRax)
+            {
+                return false;
+            }
+            ++WorldStores;
+        }
+        const bool bKeepsRax = !bTwoByte && (Instruction.flags & F_MODRM)
+            && ((Opcode == 0x8B && RegOperand(Instruction) == Rcx && !RmOperand(Instruction).bMemory && RmOperand(Instruction).Register == 0)
+                || (Opcode == 0x8D && RegOperand(Instruction) != 0 && RmOperand(Instruction).Base == Rsp));
+        bWorldInRax = IsGetWorldCall(reinterpret_cast<const uint8_t*>(Address), GetWorldIndex) || (bWorldInRax && bKeepsRax);
+        Address += Length;
+    }
+    return WorldStores > 0;
+}
+
+// The end of the instruction before the register saves (mov [rsp+disp8|disp32], r64) that end at Address.
+static uintptr_t BeforeRegisterSaves(uintptr_t Address)
+{
+    while (true)
+    {
+        const uint8_t* Save8 = reinterpret_cast<const uint8_t*>(Address - 5);
+        const uint8_t* Save32 = reinterpret_cast<const uint8_t*>(Address - 8);
+        if ((Save8[0] == 0x48 || Save8[0] == 0x4C) && Save8[1] == 0x89 && (Save8[2] & 0xC7) == 0x44 && Save8[3] == 0x24)
+        {
+            Address -= 5;
+        }
+        else if ((Save32[0] == 0x48 || Save32[0] == 0x4C) && Save32[1] == 0x89 && (Save32[2] & 0xC7) == 0x84 && Save32[3] == 0x24)
+        {
+            Address -= 8;
+        }
+        else
+        {
+            return Address;
+        }
+    }
+}
+
+// The world kept in a stack slot and read back into a callee-saved register before the call: 10.40 (CL-9380822)
+// ABuildingActor's damage handling (0x136A8B0) does "call [rax+140h]; mov [rbp+180h], rax", uses r13 for other values
+// meanwhile, reads the slot into it again (0x136B041, 0x136B165) and ends with "mov rcx, r13; call GetCurrent"
+// (0x136B340). The slot is the one the last write into that register before the call reads.
+static bool FindSlotOfCalleeSavedRegister(uintptr_t Site, uintptr_t Begin, int32_t& OutBase, int32_t& OutDisplacement)
+{
+    constexpr uint32_t CalleeSaved = (1u << 3) | (1u << 6) | (1u << 7) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15);
+    const uint8_t* Move = reinterpret_cast<const uint8_t*>(Site - 3);
+    if (!Begin || Begin >= Site || (Move[0] != 0x48 && Move[0] != 0x49) || Move[1] != 0x8B || (Move[2] & 0xF8) != 0xC8)
+    {
+        return false;
+    }
+    const int32_t Saved = (Move[2] & 7) | (Move[0] == 0x49 ? 8 : 0);
+    if (!(CalleeSaved & (1u << Saved)))
+    {
+        return false;
+    }
+
+    bool bFound = false;
+    for (uintptr_t Address = Begin; Address < Site - 3;)
+    {
+        hde64s Instruction{};
+        const uint32_t Length = hde64_disasm(reinterpret_cast<const void*>(Address), &Instruction);
+        if (!Length || (Instruction.flags & F_ERROR))
+        {
+            return false;
+        }
+        if (WritesRegister(Instruction, Saved))
+        {
+            const FOperand Slot = (Instruction.flags & F_MODRM) ? RmOperand(Instruction) : FOperand{};
+            bFound = Instruction.opcode == 0x8B && Instruction.rex_w && Slot.bMemory && Slot.bHasDisplacement && IsStackBase(Slot.Base);
+            OutBase = Slot.Base;
+            OutDisplacement = Slot.Displacement;
+        }
+        Address += Length;
+    }
+    return bFound;
+}
+
 static bool IsGetCurrentOfWorld(uintptr_t Site, uintptr_t Begin, int32_t GetWorldIndex)
 {
     if (GetWorldIndex < 0)
@@ -158,17 +302,16 @@ static bool IsGetCurrentOfWorld(uintptr_t Site, uintptr_t Begin, int32_t GetWorl
     // home slot between the two. 9.20/9.21 save with a disp32 (mov [rsp+90h], rsi) in the mission's rift overlap handler,
     // which starts the rift's encounter as a player comes in range (9.21 CL-6922310 0x165C6C0, site 0x165C765; 9.20
     // 0x166AF10, 0x166AFB5): unclassified, a Creature Spawner's rift never started its encounter (#721).
-    const uint8_t* Save8 = reinterpret_cast<const uint8_t*>(Site - 5);
-    const uint8_t* Save32 = reinterpret_cast<const uint8_t*>(Site - 8);
-    const bool bSave8 = (Save8[0] == 0x48 || Save8[0] == 0x4C) && Save8[1] == 0x89 && (Save8[2] & 0xC7) == 0x44 && Save8[3] == 0x24;
-    const bool bSave32 = (Save32[0] == 0x48 || Save32[0] == 0x4C) && Save32[1] == 0x89 && (Save32[2] & 0xC7) == 0x84 && Save32[3] == 0x24;
-    const uintptr_t MoveRcx = bSave8 ? Site - 8 : bSave32 ? Site - 11 : Site - 3;
+    // 13.00 AFortPlayerControllerZone::SlowPeriodicUpdate (0x282FE40, site 0x282FE6D) saves one register before the mov
+    // and two after it.
+    const uintptr_t MoveRcx = BeforeRegisterSaves(Site) - 3;
     const uint8_t* Move = reinterpret_cast<const uint8_t*>(MoveRcx);
     if (Move[0] == 0x48 && Move[1] == 0x8B && Move[2] == 0xC8)
     {
-        const uint8_t* Jz32 = reinterpret_cast<const uint8_t*>(MoveRcx - 6);
-        const uint8_t* Jz8 = reinterpret_cast<const uint8_t*>(MoveRcx - 2);
-        const uintptr_t Test = Jz32[0] == 0x0F && Jz32[1] == 0x84 ? MoveRcx - 9 : Jz8[0] == 0x74 ? MoveRcx - 5 : 0;
+        const uintptr_t JzEnd = BeforeRegisterSaves(MoveRcx);
+        const uint8_t* Jz32 = reinterpret_cast<const uint8_t*>(JzEnd - 6);
+        const uint8_t* Jz8 = reinterpret_cast<const uint8_t*>(JzEnd - 2);
+        const uintptr_t Test = Jz32[0] == 0x0F && Jz32[1] == 0x84 ? JzEnd - 9 : Jz8[0] == 0x74 ? JzEnd - 5 : 0;
         const uint8_t* TestBytes = reinterpret_cast<const uint8_t*>(Test);
         if (Test && TestBytes[0] == 0x48 && TestBytes[1] == 0x85 && TestBytes[2] == 0xC0 && IsGetWorldCall(reinterpret_cast<const uint8_t*>(Test - 6), GetWorldIndex))
         {
@@ -205,7 +348,15 @@ static bool IsGetCurrentOfWorld(uintptr_t Site, uintptr_t Begin, int32_t GetWorl
         SlotBase = Rsp;
         SlotDisplacement = *reinterpret_cast<const int32_t*>(RspDisp32 + 4);
     }
-    if (SlotBase < 0 || !Begin || Begin >= Site)
+    if (SlotBase < 0 && IsWorldInCalleeSavedRegister(Site, Begin, GetWorldIndex))
+    {
+        return true;
+    }
+    if (SlotBase < 0 && !FindSlotOfCalleeSavedRegister(Site, Begin, SlotBase, SlotDisplacement))
+    {
+        return false;
+    }
+    if (!Begin || Begin >= Site)
     {
         return false;
     }
@@ -490,7 +641,11 @@ static FVotes Vote(FContext& Context, const std::vector<FUse>& Uses, int32_t Dep
                 {
                     ++Votes.Director;
                 }
-                else
+                // Inside a callee handed the result, a director slot whose body the build stripped says nothing: 13.00's
+                // AFortAIDirector::RegisterPawn (0x1A5ADB0) and UnregisterPawn (0x1A66340) call IsANonPlayerBotPawn
+                // (slot 0xCD, a return-false stub) on themselves, which left AFortPawn::PossessedBy's and UnPossessed's
+                // GetCurrent calls unclassified and the director's pawn lists empty.
+                else if (!DirectorEntry || Depth == 0)
                 {
                     ++Votes.Other;
                 }

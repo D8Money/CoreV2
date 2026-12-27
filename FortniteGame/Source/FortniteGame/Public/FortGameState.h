@@ -13,7 +13,9 @@
 #include "UObject/Stack.h"
 
 class AFortMissionManager;
+class AFortMissionStormShield;
 class AFortPlayerState;
+class AFortPoiManager;
 class AFortTimeOfDayManager;
 class AFortVisibilityManager;
 class IAbilitySystemInterface;
@@ -126,7 +128,28 @@ struct FVoteData
     DefineUProperty(FTimerHandle, EndVoteTimerHandle)
     DefineUProperty(EFortVoteStatus, VoteStatus)
 
+private:
+    // 12.61 and 13.00 keep the two times as floats, the game state's GetServerWorldTimeSeconds (13.00's
+    // GetTimeElapsedSinceBeginVote, 0x2325570, takes VoteStartTime from it), where earlier builds have an FDateTime.
+    static inline Reflection::FMemberInfo Member_VoteStartTimeSeconds{ &StaticReflectionOwner, TEXT("VoteStartTime"), sizeof(float), Reflection::EMemberKind::Value };
+    static inline Reflection::FMemberInfo Member_VoteEndTimeSeconds{ &StaticReflectionOwner, TEXT("VoteEndTime"), sizeof(float), Reflection::EMemberKind::Value };
+
+    void SetTime(Reflection::FMemberInfo& DateTimeMember, Reflection::FMemberInfo& SecondsMember, const FDateTime& UtcNow, float ServerWorldTimeSeconds)
+    {
+        if (DateTimeMember.IsAvailable())
+        {
+            Reflection::AccessMember<FDateTime>(this, DateTimeMember) = UtcNow;
+        }
+        else if (SecondsMember.IsAvailable())
+        {
+            Reflection::AccessMember<float>(this, SecondsMember) = ServerWorldTimeSeconds;
+        }
+    }
+
 public:
+    // Stamps the vote's start or end in whichever clock the build keeps it.
+    void SetVoteStartTime(const FDateTime& UtcNow, float ServerWorldTimeSeconds) { SetTime(Member_VoteStartTime, Member_VoteStartTimeSeconds, UtcNow, ServerWorldTimeSeconds); }
+    void SetVoteEndTime(const FDateTime& UtcNow, float ServerWorldTimeSeconds) { SetTime(Member_VoteEndTime, Member_VoteEndTimeSeconds, UtcNow, ServerWorldTimeSeconds); }
     static bool IsAvailable() { return Member_VoteStatus.IsAvailable() && Member_Voters.IsAvailable() && Member_EndVoteTimerHandle.IsAvailable(); }
     // 5.0-5.21 keep the vote's settings in FVoteData itself, as ServerBeginGameplayVote passes them.
     static bool HasVoteSettings() { return Member_VoteDuration.IsAvailable() && Member_FailedVoteLockOutDuration.IsAvailable() && Member_VoteArbitratorType.IsAvailable(); }
@@ -208,12 +231,24 @@ class AFortGameState : public AGameState
 
 public:
     DefineUProperty(AFortMissionManager*, MissionManager)
+    static bool HasMissionManager() { return Member_MissionManager.IsAvailable(); }
     DefineUProperty(AFortWorldManager*, WorldManager)
     DefineUProperty(int32_t, WorldLevel)
     DefineOptionalUProperty(AFortLobbyBeaconState*, LobbyGameState)
     DefineUProperty(AFortVisibilityManager*, VisibilityManager)
     // AFortGameStateBase's: the world's time of day.
     DefineOptionalUProperty(AFortTimeOfDayManager*, FortTimeOfDayManager)
+    // AFortGameStateBase's (12.61 +0x2D8, OnRep_StormShield): the mission storm shield, set by AFortGameStateBase::
+    // SetStormShield (12.61 0xFFFF80099AECF700: authority only, ForceNetUpdate, broadcasts OnStormShieldCreated +0x2A8),
+    // which AFortMissionStormShield::BeginPlay (12.61 0xFFFF80099B0F80D0, intact) calls when bRegisterWithGameState
+    // (+0x458, true from the constructor). 21.40 keeps it on UFortMissionStormShieldManager (0x14A197650).
+    DefineOptionalUProperty(AFortMissionStormShield*, StormShield)
+    static bool HasStormShield() { return Member_StormShield.IsAvailable(); }
+    // The match's POI manager (reflected with OnRep_PoiManager in 12.00 and 12.60, +0x308 in 12.60):
+    // AFortGameModeAthena::InitGameState spawns it here (21.40 0x148FC94D0) and OnPlaylistDataLoaded initializes this
+    // one (0x148FD22D3).
+    DefineOptionalUProperty(AFortPoiManager*, PoiManager)
+    static bool HasPoiManager() { return Member_PoiManager.IsAvailable(); }
     DefineUProperty(EFortGameplayState, GameplayState)
     DefineUFunction(Client_RefreshEventCalendar)
     // The playlist's AdditionalLevels that have streamed in, by package name: OnFinishedStreamingAdditionalPlaylistLevel
@@ -257,6 +292,7 @@ class AFortGameStateZone : public AFortGameState
 
 public:
     DefineUProperty(float, GameDifficulty)
+    static bool HasGameDifficulty() { return Member_GameDifficulty.IsAvailable(); }
     // The BluGlo Difficulty Pylon's tier (2.5+; Mission_BluGloPylon's SetDifficultyIncreaseRewardTier).
     DefineUProperty(int32_t, DifficultyIncreaseRewardTier)
     DefineUProperty(TAssetSubclassOf<UFortMissionGenerator>, MissionGeneratorClass)
@@ -277,7 +313,9 @@ public:
     DefineUStructArrayProperty(FVoteData, GameplayVotesArray)
     DefineUFunction(OnRep_GameplayVotes)
     DefineUFunction(NotifyEndFailedGameplayVoteLockout)
+    DefineUFunction(ServerBeginGameplayVote)
     DefineUFunction(ServerSubmitGameplayVote)
+    DefineUFunction(ServerEndGameplayVote)
     // 6.30+ (CL-4573096): whether PlayerState's player comes back after dying, a reflected virtual the game mode's
     // IsRespawningAllowed only passes on to (0xCA9560). Battle Royale's (AFortGameStateAthena 0xCA95E0) asks the game
     // state's mutators, then the playlist's RespawnType and, for InfiniteRespawnExceptStorm, the storm. Builds before
@@ -341,5 +379,10 @@ public:
     void ServerEndGameplayVote(EFortVoteType VoteType, const FUniqueNetIdRepl& PlayerNetId);
     // Whether this build has the votes and strips their server side.
     static bool AreGameplayVotesStripped();
+    // A mission's own vote calls them by their UFunctions: Hit the Road's reward after a stop (Mission_Mayday_VotingComp,
+    // through its parent Mission_Endless_VotingComp).
+    DECLARE_FUNCTION(execServerBeginGameplayVote);
+    DECLARE_FUNCTION(execServerSubmitGameplayVote);
+    DECLARE_FUNCTION(execServerEndGameplayVote);
 
 };

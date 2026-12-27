@@ -25,6 +25,7 @@
 
 #include "UObject/Class.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtr.h"
 #include "Templates/Tuple.h"
 #include "Logging/LogMacros.h"
@@ -294,16 +295,19 @@ void AFortAIPawn::DropLoot(const FFortAIPawnLootDropData& LootDropData, const FG
         DropFromTierGroup(LootDropData.WorldItemTierGroup, 1.0f, L"world");
         // The instanced group (12.21's Uncommon, Rare and Mini-Boss rows; 21.40's FFortAIPawnLootDropData keeps it beside
         // the world and account groups): each player's own roll and pickups, through UFortKismetLibrary::DropInstancedLoot.
-        // Best guess at RelevantPlayers (Epic's drop is stripped): every player in the world, as instanced loot is
-        // everyone's own copy.
+        // Best guess at RelevantPlayers (Epic's drop is stripped): every player in the world, as Epic's own caller has it
+        // (13.00's Mission_DUDEBRO passes GetAllFortPlayerControllers for the Storm King's regular cache).
         if (!LootDropData.WorldItemInstancedTierGroup.IsNone())
         {
             TArray<AFortPlayerController*> RelevantPlayers;
-            for (TObjectIterator<AFortPlayerController> It; It; ++It)
+            if (AGameStateBase* const GameState = World ? World->GetGameState() : nullptr)
             {
-                if (It->GetWorld() == World && static_cast<APlayerState*>(It->PlayerState))
+                for (APlayerState* PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
                 {
-                    RelevantPlayers.Add(*It);
+                    if (AFortPlayerController* const Player = PlayerState ? Cast<AFortPlayerController>(reinterpret_cast<UObject*>(PlayerState->GetOwner())) : nullptr)
+                    {
+                        RelevantPlayers.Add(Player);
+                    }
                 }
             }
             UFortKismetLibrary::DropInstancedLoot(this, LootDropData.WorldItemInstancedTierGroup, RelevantPlayers, true);
@@ -318,6 +322,129 @@ void AFortAIPawn::DropLoot(const FFortAIPawnLootDropData& LootDropData, const FG
     if (bEnemyItemCacheDrops)
     {
         DropFromTierGroup(LootDropData.AccountItemTierGroup, LootDropData.AccountItemLootDropChance, L"account");
+    }
+#endif
+}
+
+void AFortAIPawn::GiveItemForWeapon(AFortWeapon* Weapon)
+{
+#if WITH_SERVER_CODE
+    UFortWeaponItemDefinition* WeaponDefinition = Weapon ? static_cast<UFortWeaponItemDefinition*>(Weapon->WeaponData) : nullptr;
+    AFortInventory* Inventory = GetWorldInventory();
+    IFortInventoryOwnerInterface* InventoryOwner = GetInventoryOwner();
+    if (Role != ROLE_Authority || !WeaponDefinition || !Inventory || !InventoryOwner || Inventory->FindWorldItem(static_cast<FGuid>(Weapon->ItemEntryGuid)))
+    {
+        return;
+    }
+
+    UFortKismetLibrary::GiveItemToInventoryOwner(TScriptInterface<IFortInventoryOwnerInterface>(this, InventoryOwner), WeaponDefinition, 1, false);
+    TArray<UFortWorldItem*>& Instances = static_cast<FFortItemList&>(Inventory->Inventory).ItemInstances;
+    for (int32_t Index = Instances.Num() - 1; Index >= 0; --Index)
+    {
+        UFortWorldItem* Item = Instances[Index];
+        FFortItemEntry* Entry = Item ? &static_cast<FFortItemEntry&>(Item->ItemEntry) : nullptr;
+        if (Entry && static_cast<UFortItemDefinition*>(Entry->ItemDefinition) == WeaponDefinition)
+        {
+            // The weapon keeps the magazine it was equipped with.
+            Inventory->UpdateWorldItemLoadedAmmo(Item, static_cast<int32_t>(Weapon->AmmoCount));
+            Weapon->ItemEntryGuid = static_cast<FGuid>(Entry->ItemGuid);
+            break;
+        }
+    }
+#endif
+}
+
+void AFortAIPawn::HandleItemlessWeaponEquipped()
+{
+#if WITH_SERVER_CODE
+    // Only a weapon equipped with no item. A defender post's weapons are its player's and go back to them, so its defender
+    // gets none of its own.
+    AFortWeapon* const Weapon = CurrentWeapon;
+    if (!Weapon || static_cast<FGuid>(Weapon->ItemEntryGuid).IsValid() || (Member_DefenderTrap.IsAvailable() && static_cast<ABuildingTrapDefender*>(DefenderTrap)))
+    {
+        return;
+    }
+    GiveItemForWeapon(Weapon);
+
+    static bool bLogged = false;
+    if (!bLogged)
+    {
+        bLogged = true;
+        const AFortInventory* const Inventory = GetWorldInventory();
+        UE_LOG(LogFortAI, Log, TEXT("AFortAIPawn: %s was given a %s with no item; its item %s in %s"), *GetName(), *Weapon->GetName(),
+            static_cast<FGuid>(Weapon->ItemEntryGuid).IsValid() ? TEXT("is") : TEXT("isn't"), Inventory ? *Inventory->GetName() : TEXT("no inventory"));
+    }
+#endif
+}
+
+DEFINE_FUNCTION(AFortAIPawn::execHandleItemlessWeaponEquipped)
+{
+    // The delegate's weapons aren't read: the new one is the pawn's CurrentWeapon by now.
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortAIPawn*>(Context)->HandleItemlessWeaponEquipped();
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortAIPawn::execEquipWeaponDefinition)
+{
+    EquipWeaponDefinitionOG(Context, TheStack, RESULT_PARAM);
+    AFortAIPawn* const Pawn = Cast<AFortAIPawn>(Context);
+    if (Pawn && WeaponEquippedWorld.Get() == reinterpret_cast<UObject*>(Pawn->GetWorld()))
+    {
+        Pawn->HandleItemlessWeaponEquipped();
+    }
+}
+
+void AFortAIPawn::BindWeaponEquipped(UWorld* World)
+{
+#if WITH_SERVER_CODE
+    if (!World || WeaponEquippedWorld.Get() == reinterpret_cast<UObject*>(World) || Natives::IFortInventoryOwnerInterface_GetWorldInventoryIndex < 0)
+    {
+        return;
+    }
+    WeaponEquippedWorld = FWeakObjectPtr(reinterpret_cast<UObject*>(World));
+
+    static constexpr void (*Bind)(AFortAIPawn*) = [](AFortAIPawn* Pawn)
+    {
+        FMulticastScriptDelegate& Equipped = Pawn->OnWeaponEquippedDelegate;
+        Equipped.AddUniqueDynamic(Pawn, HandleItemlessWeaponEquippedFunction->GetFName());
+    };
+    // UWorld::SpawnActor broadcasts it once per actor, before a deferred spawn is finished and so before any equip.
+    const FDelegateHandle Handle = HandleItemlessWeaponEquippedFunction ? World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([](AActor* Actor)
+    {
+        if (AFortAIPawn* Pawn = Cast<AFortAIPawn>(reinterpret_cast<UObject*>(Actor)))
+        {
+            Bind(Pawn);
+        }
+    })) : FDelegateHandle();
+    if (Handle.IsValid())
+    {
+        int32_t Bound = 0;
+        for (TObjectIterator<AFortAIPawn> It; It; ++It)
+        {
+            if (It->GetWorld() == World && !It->IsPendingKill())
+            {
+                Bind(*It);
+                ++Bound;
+            }
+        }
+        UE_LOG(LogFortAI, Log, TEXT("AFortAIPawn: a weapon equipped with no item gets one (OnWeaponEquippedDelegate, bound as each AI pawn spawns; %d already there)"), Bound);
+        return;
+    }
+
+    // A build without the delegate (1.7.2), or where Core can't bind it: the missions' scripts equip through this native,
+    // whose equip is intact and has no stripped call to restore. ServerExecute's finder reads the build's own exec.
+    UFunction* const Equip = AFortPawn::FindStaticFunction_EquipWeaponDefinition();
+    if (Equip && !EquipWeaponDefinitionOG)
+    {
+        if (Natives::UFortWorldItemDefinition_ServerExecuteIndex < 0)
+        {
+            Finder::ResolveWorldItemDefinitionLive();
+        }
+        EquipWeaponDefinitionOG = Equip->GetNativeFunc();
+        Equip->SetNativeFunc(&execEquipWeaponDefinition);
+        UE_LOG(LogFortAI, Log, TEXT("AFortAIPawn: a weapon equipped with no item gets one (EquipWeaponDefinition's native: no OnWeaponEquippedDelegate to bind)"));
     }
 #endif
 }
@@ -340,31 +467,11 @@ void AFortAIPawn::GiveAmmo(int32_t AmmoQuantity)
     {
         return;
     }
-    // The weapon is backed by an item in the pawn's own inventory (CoreV2 #504). EquipWeapon equips the definition with
-    // no item (EquipWeaponDefinition with an empty guid), and the weapon's fire ability (GA_Ranged_GenericDamage, a
-    // UFortGameplayAbility_RangedWeapon) has a durability cost: UFortGameplayAbility::CheckCost (7.20 0xACCEA0) looks
-    // the weapon's ItemEntryGuid up in its inventory owner's inventory (the AI pawn's, IFortInventoryOwnerInterface)
-    // and refuses the activation without it ("has a durability cost but the owner doesnt have the item!"). So the
-    // Sentry's PawnStartFire never fired a shot. The item is the game's own, given through
-    // UFortKismetLibrary::GiveItemToInventoryOwner, and the weapon takes its guid; its magazine below then counts as the
-    // item's loaded ammo too.
+    // EquipWeapon equipped the definition with no item (EquipWeaponDefinition with an empty guid): without one the
+    // Sentry's PawnStartFire never fired a shot (CoreV2 #504).
+    GiveItemForWeapon(Weapon);
     AFortInventory* Inventory = GetWorldInventory();
     IFortInventoryOwnerInterface* InventoryOwner = GetInventoryOwner();
-    if (Inventory && InventoryOwner && !Inventory->FindWorldItem(static_cast<FGuid>(Weapon->ItemEntryGuid)))
-    {
-        UFortKismetLibrary::GiveItemToInventoryOwner(TScriptInterface<IFortInventoryOwnerInterface>(this, InventoryOwner), WeaponDefinition, 1, false);
-        TArray<UFortWorldItem*>& Instances = static_cast<FFortItemList&>(Inventory->Inventory).ItemInstances;
-        for (int32_t Index = Instances.Num() - 1; Index >= 0; --Index)
-        {
-            UFortWorldItem* Item = Instances[Index];
-            FFortItemEntry* Entry = Item ? &static_cast<FFortItemEntry&>(Item->ItemEntry) : nullptr;
-            if (Entry && static_cast<UFortItemDefinition*>(Entry->ItemDefinition) == WeaponDefinition)
-            {
-                Weapon->ItemEntryGuid = static_cast<FGuid>(Entry->ItemGuid);
-                break;
-            }
-        }
-    }
 
     const int32_t BulletsPerClip = Weapon->GetBulletsPerClip();
     const int32_t Loaded = static_cast<int32_t>(Weapon->AmmoCount);
@@ -447,6 +554,15 @@ void AFortAIPawn::SetDisplayNameCall(UObject* This, const FText* Name)
     }
 }
 
+DEFINE_FUNCTION(AFortAIPawn::execDropAllItems)
+{
+    P_GET_UBOOL(Z_Param_bSpawnPickups);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortAIPawn*>(Context)->DropAllItems(Z_Param_bSpawnPickups);
+    P_NATIVE_END;
+}
+
 DEFINE_FUNCTION(AFortAIPawn::execGiveAmmo)
 {
     P_GET_PROPERTY(UIntProperty, Z_Param_AmmoQuantity);
@@ -469,6 +585,21 @@ void AFortAIPawn::HookNatives()
         }
     }
 
+    // Its exec is shared with other classes' natives (14.10's with 42 more), so the UFunction gets its own.
+    if (UFunction* const Drop = FindStaticFunction_DropAllItems(); Drop && (Natives::FFrame_Step || Finder::ResolveScriptFrame()))
+    {
+        const uint8_t* const Call = Finder::ImplementationCall(Drop);
+        if (Call && Finder::IsStubFunction(Finder::RelativeTarget(reinterpret_cast<uintptr_t>(Call), 1, 5)))
+        {
+            Drop->SetNativeFunc(&execDropAllItems);
+            UE_LOG(LogFortAI, Log, TEXT("Hook AFortAIPawn::DropAllItems: native"));
+        }
+    }
+
+    // With the delegate's own signature, for BindWeaponEquipped.
+    const UFunction* const Signature = HasOnWeaponEquippedDelegate() && Finder::ResolveClassFunctionMap() ? AFortPawn::StaticClass()->FindDelegateSignature(L"OnWeaponEquippedDelegate") : nullptr;
+    HandleItemlessWeaponEquippedFunction = Signature ? StaticClass()->AddNativeFunction(L"HandleItemlessWeaponEquipped", &execHandleItemlessWeaponEquipped, Signature) : nullptr;
+
     // GiveAmmo came with 5.30 (no earlier SDK has it). Its exec steps the int and calls the shared empty function
     // (6.31 0x14EDA70, 7.00 0x14BF390, 7.10 0x150AB80: nullsub_2).
     UFunction* const Function = FindStaticFunction_GiveAmmo();
@@ -487,8 +618,11 @@ void AFortAIPawn::HookNatives()
 #endif
 }
 
-void AFortAIPawn::HandleDeathHK(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5)
+void AFortAIPawn::HandleDeathHK(AFortAIPawn* This, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, const void* HitInfo, void* Arg5, void* Arg6)
 {
+    // The slot is AFortPawn::HandleDeath's (Finder::HandleDeathIndex). 12.60 (CL-13315662; not 12.41, 12.50 unchecked) takes
+    // one argument more, the context handle after the spec, so the causer is the seventh: Arg6 passes it on; handlers with
+    // fewer arguments don't read it.
     // The handler's own tests (4.0 0xEEBAC0): nothing for a pawn already down or dying, and a pawn that uses DBNO is
     // knocked down instead. The loot drop data is worked out first: the encounter's death handling, which the handler
     // runs, can let the pawn's spawn group go.
@@ -504,11 +638,69 @@ void AFortAIPawn::HandleDeathHK(AFortAIPawn* This, float Damage, const FGameplay
             LootDropData.WorldItemTierGroup = TierGroup;
         }
     }
-    HandleDeathOG(This, Damage, DamageTags, Momentum, HitInfo, Arg5);
+    // 13.00: bShouldTossInventoryOnDeath has no reader left in the client exe (AFortAIPawn +0x13E4, 0x80), so the
+    // toss is a best guess at the end of the handler that drops the pawn's other loot.
+    const bool bTossInventory = HasShouldTossInventoryOnDeath() && This->bShouldTossInventoryOnDeath && !This->bIsDBNO && !This->bIsDying && !This->bUsesDBNO;
+    HandleDeathOG(This, Damage, DamageTags, Momentum, HitInfo, Arg5, Arg6);
+    if (bTossInventory)
+    {
+        This->TossInventoryOnDeath();
+    }
     if (Encounter)
     {
         This->DropLoot(LootDropData, DamageTags);
     }
+}
+
+void AFortAIPawn::TossInventoryOnDeath()
+{
+    DropAllItems(true);
+}
+
+void AFortAIPawn::DropAllItems(bool bSpawnPickups)
+{
+#if WITH_SERVER_CODE
+    AFortInventory* const Inventory = GetWorldInventory();
+    if (Role != ROLE_Authority || !Inventory)
+    {
+        return;
+    }
+    const TArray<UFortWorldItem*> Items = static_cast<FFortItemList&>(Inventory->Inventory).ItemInstances;
+    const FVector Location = GetTransform().GetLocation();
+    UScriptStruct* const EntryStruct = FFortItemEntry::StaticStruct();
+    TArray<uint8_t> Storage;
+    Storage.AddZeroed(EntryStruct->GetStructureSize());
+    FFortItemEntry* const Entry = reinterpret_cast<FFortItemEntry*>(Storage.GetData());
+    FString Described;
+    for (UFortWorldItem* const Item : Items)
+    {
+        UFortWorldItemDefinition* const Definition = Item ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(static_cast<FFortItemEntry&>(Item->ItemEntry).ItemDefinition)) : nullptr;
+        if (!Definition)
+        {
+            continue;
+        }
+        EntryStruct->InitializeStruct(Entry);
+        EntryStruct->CopyScriptStruct(Entry, &static_cast<FFortItemEntry&>(Item->ItemEntry));
+        Inventory->RemoveWorldItem(Item);
+        // Looted weapons come loaded, as DropLoot's do.
+        if (Entry->LoadedAmmo <= 0)
+        {
+            Entry->LoadFullClip();
+        }
+        if (AFortPickup* const Pickup = bSpawnPickups ? AFortPickup::CreatePickup(GetWorld(), *Entry, &Location) : nullptr)
+        {
+            Pickup->PawnWhoDroppedPickup = this;
+            Pickup->TossPickup(Location, this, 0);
+            Described += FString::Printf(L"%s%d %s", Described.IsEmpty() ? L"" : L", ", static_cast<int32_t>(Entry->Count), *reinterpret_cast<UObject*>(Definition)->GetName());
+        }
+        EntryStruct->DestroyStruct(Entry);
+    }
+    // A Gatherer calls this at every hit it takes, mostly with nothing on it.
+    if (!Described.IsEmpty())
+    {
+        UE_LOG(LogFortAI, Log, TEXT("AFortAIPawn: %s drops its inventory: %s"), *GetName(), *Described);
+    }
+#endif
 }
 
 void AFortAIPawn::HookDeathVTables()

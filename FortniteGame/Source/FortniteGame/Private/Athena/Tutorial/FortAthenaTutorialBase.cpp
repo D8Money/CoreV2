@@ -27,6 +27,11 @@ static constexpr int32_t ServerStartSlot = 2;
 static constexpr int32_t ServerStepSlot = 3;
 static constexpr int32_t ServerStopSlot = 4;
 
+// Later builds (12.40 and 12.50 read, 21.40's PDB the same) put HandleOnPreviousScreenShown, empty in the base, right after
+// OnClientStepCompleted_Server_Implementation, so GetStepsCount, OnStartTutorial, ExecuteTutorialStep and OnStopTutorial are one
+// slot further (12.50: 0xC8, then 0xCA to 0xCD). 1 there, 0 on the layout above. Core's: the build's own vtable decides it.
+static int32_t TutorialSlotShift = 0;
+
 // A tutorial's own server start or stop whose body is gone. 11.40 (CL-11039906) gives every tutorial an override
 // that calls the base's (the shared empty function) first, so a stripped one is "jmp" that function (the thunk 0xA2BCD0,
 // shared by Pickup's start and most stops) or, for Build's start (0x17428D0), the Super call and a tail
@@ -97,7 +102,9 @@ void AFortAthenaTutorialBase::OnStartTutorial_ServerHK(AFortAthenaTutorialBase* 
     {
         Build->OnStartTutorial();
     }
-    else if (AFortAthenaTutorial_Pickup* const Pickup = Cast<AFortAthenaTutorial_Pickup>(This))
+    // 21.40's Pickup has no OnStartTutorial of its own (the base's), unlike Build's stripped one (0x14947BD50), so on the later
+    // layout the infinite ammo of 11.21's intact body isn't given.
+    else if (AFortAthenaTutorial_Pickup* const Pickup = TutorialSlotShift == 0 ? Cast<AFortAthenaTutorial_Pickup>(This) : nullptr)
     {
         Pickup->OnStartTutorial();
     }
@@ -115,12 +122,27 @@ void AFortAthenaTutorialBase::HookVTables()
     const int32_t Index = StepCompleted ? Finder::ImplementationIndex(StepCompleted) : -1;
     void** const BaseVTable = Index >= 0 ? DefaultVTable(L"/Script/FortniteGame.FortAthenaTutorialBase") : nullptr;
     const auto IsStub = [Index](void** VTable, int32_t Slot) { return Finder::IsStubFunction(reinterpret_cast<uintptr_t>(VTable[Index + Slot])); };
+    // The base's start and stop are empty and its step isn't.
+    const auto IsLayout = [&](int32_t Shift) { return IsStub(BaseVTable, ServerStartSlot + Shift) && !IsStub(BaseVTable, ServerStepSlot + Shift) && IsStub(BaseVTable, ServerStopSlot + Shift); };
     // 9.10 to 9.30 have the class with other virtuals and no finished tutorial: Completed came with 9.40.
-    if (!BaseVTable || !FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaTutorial_Completed")
-        || !IsStub(BaseVTable, ServerStartSlot) || IsStub(BaseVTable, ServerStepSlot) || !IsStub(BaseVTable, ServerStopSlot))
+    if (!BaseVTable || !FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaTutorial_Completed"))
     {
         return;
     }
+    if (IsLayout(0))
+    {
+        TutorialSlotShift = 0;
+    }
+    else if (IsStub(BaseVTable, 1) && IsLayout(1))
+    {
+        TutorialSlotShift = 1;
+    }
+    else
+    {
+        return;
+    }
+    const int32_t StartSlot = Index + ServerStartSlot + TutorialSlotShift;
+    const int32_t StopSlot = Index + ServerStopSlot + TutorialSlotShift;
     static constexpr const wchar_t* Tutorials[] = { L"Look", L"Move", L"Harvest", L"Pickup", L"Shoot", L"Ambush", L"Heal", L"Build", L"Chest", L"Scoping", L"Completed" };
     int32_t Starts = 0;
     int32_t Stops = 0;
@@ -129,16 +151,16 @@ void AFortAthenaTutorialBase::HookVTables()
         const FString Name = FString(TEXT("AFortAthenaTutorial_")) + Tutorial;
         void** const VTable = DefaultVTable(*(FString(TEXT("/Script/FortniteGame.FortAthenaTutorial_")) + Tutorial));
         // The ones with a server start or stop of their own (Look, Harvest, Pickup and Ambush; Shoot, and Ambush from 11.10) keep it.
-        if (VTable && IsStrippedServerOverride(reinterpret_cast<uintptr_t>(VTable[Index + ServerStartSlot])))
+        if (VTable && IsStrippedServerOverride(reinterpret_cast<uintptr_t>(VTable[StartSlot])))
         {
-            Starts += Hooks::SwapVTable(*(Name + TEXT(" server start")), VTable, Index + ServerStartSlot, reinterpret_cast<void*>(&OnStartTutorial_ServerHK)) ? 1 : 0;
+            Starts += Hooks::SwapVTable(*(Name + TEXT(" server start")), VTable, StartSlot, reinterpret_cast<void*>(&OnStartTutorial_ServerHK)) ? 1 : 0;
         }
-        if (VTable && IsStrippedServerOverride(reinterpret_cast<uintptr_t>(VTable[Index + ServerStopSlot])))
+        if (VTable && IsStrippedServerOverride(reinterpret_cast<uintptr_t>(VTable[StopSlot])))
         {
-            Stops += Hooks::SwapVTable(*(Name + TEXT(" server stop")), VTable, Index + ServerStopSlot, reinterpret_cast<void*>(&OnStopTutorial_ServerHK)) ? 1 : 0;
+            Stops += Hooks::SwapVTable(*(Name + TEXT(" server stop")), VTable, StopSlot, reinterpret_cast<void*>(&OnStopTutorial_ServerHK)) ? 1 : 0;
         }
     }
-    UE_LOG(LogFort, Log, TEXT("Finder: the tutorials' empty server start (slot 0x%X) and stop (0x%X) log %d starts and %d ends"), Index + ServerStartSlot, Index + ServerStopSlot, Starts, Stops);
+    UE_LOG(LogFort, Log, TEXT("Finder: the tutorials' empty server start (slot 0x%X) and stop (0x%X) log %d starts and %d ends"), StartSlot, StopSlot, Starts, Stops);
 #endif
 }
 
@@ -147,10 +169,49 @@ bool AFortAthenaTutorialManager::IsInWorld(const UObject* WorldContextObject)
     return StaticClass() && WorldContextObject && UGameplayStatics::GetAllActorsOfClass(WorldContextObject, StaticClass()).Num() > 0;
 }
 
-void AFortAthenaTutorial_Ambush::SetAIPaused(bool bPaused)
+// The build's AFortAthenaTutorial_Ambush::SetAIPaused(bool bPaused, float Delay), intact where it was read (11.21 0x...96C5FD0, 12.40
+// 0x...4B3DE680, 12.50 0x1B623D0), whose only caller left is step 3's resume: the one function that holds both reasons it gives the
+// tree's PauseLogic and ResumeLogic and, for a Delay, binds itself to a timer. 0 on 10.40, which has neither string (no bot enemy).
+static uintptr_t BuildSetAIPaused()
 {
-    // The turret's: the Blueprint passes it on to the pawn (FortAthenaTutorial_9_Ambush_C, Tutorial_AITurretPawn_C's IsPaused). The Phoebe
-    // enemy (from 11.10, UFortRuntimeOptions' bEnableBotsInTutorial, off in the build) isn't paused here.
+    static const uintptr_t Function = []() -> uintptr_t
+    {
+        const std::vector<uintptr_t> PauseRefs = Finder::StringRefs(L"Pause behavior during ambush tutorial");
+        const std::vector<uintptr_t> ResumeRefs = Finder::StringRefs(L"Resume behavior during ambush tutorial");
+        if (PauseRefs.empty() && ResumeRefs.empty())
+        {
+            return 0;
+        }
+        const uintptr_t Start = PauseRefs.size() == 1 && ResumeRefs.size() == 1 ? Finder::FunctionStart(PauseRefs[0]) : 0;
+        const uintptr_t End = Start && Finder::FunctionStart(ResumeRefs[0]) == Start ? Finder::FunctionEnd(Start) : 0;
+        bool bBindsItself = false;
+        for (uintptr_t At = Start; End && At + 7 <= End && !bBindsItself; ++At)
+        {
+            // lea r64, [rip+X]
+            const uint8_t* const Code = reinterpret_cast<const uint8_t*>(At);
+            bBindsItself = (Code[0] == 0x48 || Code[0] == 0x4C) && Code[1] == 0x8D && (Code[2] & 0xC7) == 0x05 && At + 7 + *reinterpret_cast<const int32_t*>(Code + 3) == Start;
+        }
+        if (!bBindsItself)
+        {
+            UE_LOG(LogFort, Log, TEXT("Finder: AFortAthenaTutorial_Ambush::SetAIPaused not found (%llu and %llu string refs), the lesson's enemy is paused by the Blueprint's event only"), PauseRefs.size(), ResumeRefs.size());
+            return 0;
+        }
+        UE_LOG(LogFort, Log, TEXT("Finder: AFortAthenaTutorial_Ambush::SetAIPaused at 0x%llX"), Start - Finder::ImageBase());
+        return Start;
+    }();
+    return Function;
+}
+
+void AFortAthenaTutorial_Ambush::SetAIPaused(bool bPaused, float Delay)
+{
+    // The build's own where it has one: it stops the bot enemy's fire and pauses its tree (12.50 has no other enemy:
+    // BD_CrucibleAmbushTutorial), and passes the turret's on to the Blueprint as below (11.21, with its bot flag at +0x338 off).
+    if (const uintptr_t Function = BuildSetAIPaused())
+    {
+        reinterpret_cast<void (*)(AFortAthenaTutorial_Ambush*, bool, float)>(Function)(this, bPaused, Delay);
+        return;
+    }
+    // The turret's: the Blueprint passes it on to the pawn (FortAthenaTutorial_9_Ambush_C, Tutorial_AITurretPawn_C's IsPaused).
     UFunction* const Function = GetClass()->FindFunctionByName(FName(L"OnSetAIPaused", FNAME_Find));
     if (Function)
     {
@@ -185,7 +246,7 @@ void AFortAthenaTutorial_Ambush::HandleOnPlayerDamaged(AActor* DamagedActor, flo
     UE_LOG(LogFort, Log, TEXT("Tutorial: the ambush's enemy hit the player for %.0f, health %.0f (step %d)"), Damage, Player ? Player->GetHealth() : 0.0f, Step);
     if (Step == 1)
     {
-        SetAIPaused(true);
+        SetAIPaused(true, 0.0f);
         CompleteCurrentStep();
     }
 #endif
@@ -299,5 +360,6 @@ void AFortAthenaTutorial_Ambush::HookNatives()
     PlayerDamaged->SetNativeFunc(&execHandleOnPlayerDamaged);
     DummyDied->SetNativeFunc(&execHandleOnAIDummyDied);
     UE_LOG(LogFort, Log, TEXT("Finder: AFortAthenaTutorial_Ambush::HandleOnPlayerDamaged and HandleOnAIDummyDied are stripped, restored"));
+    BuildSetAIPaused();
 #endif
 }

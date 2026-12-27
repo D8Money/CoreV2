@@ -212,19 +212,6 @@ void AFortMission::ObjectiveStatusUpdated(AFortObjectiveBase* Objective, EFortOb
     CallVirtual<void>(this, Natives::AFortMission_ObjectiveStatusUpdatedIndex, Objective, NewStatus);
 }
 
-AFortMissionManager* AFortMission::GetMissionManager() const
-{
-    UWorld* World = GetWorld();
-    for (TObjectIterator<AFortMissionManager> It; It; ++It)
-    {
-        if (It->GetWorld() == World && !It->IsPendingKill())
-        {
-            return *It;
-        }
-    }
-    return nullptr;
-}
-
 TArray<UFortWorldItemDefinition*> AFortMission::GetRewardItemsByTag(const FGameplayTag& RewardTag)
 {
     Reflection::FParams Params(StaticFunction_GetRewardItemsByTag(), true);
@@ -260,7 +247,7 @@ void AFortMission::GrantRewardsByTag(FGameplayTag RewardTag, EFortRewardType Rew
 void AFortMission::GrantBadge(UFortBadgeItemDefinition* Badge, EFortRewardType RewardType)
 {
 #if WITH_SERVER_CODE
-    AFortMissionManager* MissionManager = Role == ROLE_Authority && Badge ? GetMissionManager() : nullptr;
+    AFortMissionManager* MissionManager = Role == ROLE_Authority && Badge ? AFortMissionManager::GetCurrent(GetWorld()) : nullptr;
     if (!MissionManager)
     {
         return;
@@ -275,11 +262,12 @@ void AFortMission::GrantBadge(UFortBadgeItemDefinition* Badge, EFortRewardType R
     CallVirtual<void>(this, Natives::AFortMission_GrantBadgeIndex, Badge, static_cast<uint8_t>(RewardType));
     UWorld* World = GetWorld();
     int32_t NumPlayers = 0;
-    for (TObjectIterator<AFortPlayerController> It; It; ++It)
+    for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
     {
-        if (It->GetWorld() == World)
+        AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+        if (PlayerController)
         {
-            MissionManager->SyncMissionRewardItems(*It);
+            MissionManager->SyncMissionRewardItems(PlayerController);
             ++NumPlayers;
         }
     }

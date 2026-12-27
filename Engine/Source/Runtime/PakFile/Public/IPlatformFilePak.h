@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Containers/UnrealString.h"
+
 #include <cstdint>
 
 class FPakPlatformFile
@@ -12,10 +14,22 @@ public:
 
     bool Mount(const wchar_t* InPakFilename, uint32_t PakOrder, const wchar_t* InPath = nullptr, bool bLoadIndex = true);
 
+    // The files under Directory in the mounted paks and, from 14.40, in the IoStore containers beside them, where the
+    // packages are: by their indexes alone, no file is opened. False where the paks' function isn't found.
+    bool FindFilesRecursively(TArray<FString>& FoundFiles, const wchar_t* Directory, const wchar_t* FileExtension);
+
+    // 14.40+: a file out of the mounted IoStore containers ("../../../FortniteGame/Content/....uasset"), which OpenRead
+    // doesn't find. A package comes as its container has it: one chunk, without the .uasset's header.
+    bool ReadContainerFile(const FString& Filename, TArray<uint8_t>& OutBytes);
+
     // 8.40+ fallback: mounts the server assets pak the launcher installs, once PreInit's own mount of it has failed. Run
     // on the engine's thread before UEngine::Init (a packed build's InstallHooks); does nothing on older builds, without
     // the pak, or when the pak-signing takeover (TakeOverPakSigning) has already mounted it.
     static void MountServerAssets();
+
+    // The paks in Content/Paks no start-up install bundle asked for (13.00: Save the World's pakchunk11). Run on the
+    // engine's thread after PreInit; does nothing on builds that mounted them all by then.
+    static void MountUnrequestedPaks();
 
     // 8.40+ (owner-approved exception, 2026-11-24): take over FPakPlatformFile's OpenRead vtable slot so the engine
     // treats paks as unsigned. CL-6005771 took UE 4.24's pak signing, which rejects every pak whose master signature

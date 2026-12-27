@@ -1,8 +1,109 @@
 #include "pch.h"
 #include "Engine/Engine.h"
 #include "Delegates/Delegate.h"
+#include "GameThread.h"
+#include "HAL/ThreadHeartBeat.h"
 #include "Hooks.h"
+#include "Log.h"
 #include "Natives.h"
+#include "Packed.h"
+#include "UObject/UObjectGlobals.h"
+
+#if WITH_SERVER_CODE
+// The map loads under way whose heartbeat suspension hasn't been given back (game thread only).
+static int32_t LoadMapSuspensions = 0;
+
+static void ResumeHeartBeatAfterLoadMap()
+{
+    if (LoadMapSuspensions > 0)
+    {
+        --LoadMapSuspensions;
+        if (FThreadHeartBeat* HB = FThreadHeartBeat::GetNoInit())
+        {
+            HB->ResumeHeartBeat();
+        }
+    }
+}
+
+static void OnPreLoadMap(const FString& MapName)
+{
+    FThreadHeartBeat* HB = FThreadHeartBeat::GetNoInit();
+    if (!HB)
+    {
+        return;
+    }
+    HB->SuspendHeartBeat();
+    if (++LoadMapSuspensions == 1)
+    {
+        // LoadMap's FPostLoadMapCaller broadcasts PostLoadMapWithWorld on every way out, so the next tick finds none left.
+        // Should one be missed, the detector must not stay off.
+        GameThread::Enqueue([]
+        {
+            if (LoadMapSuspensions > 0)
+            {
+                Log::Warning(L"UEngine::LoadMap: {} loads ended without PostLoadMapWithWorld, the hang detector's heartbeat resumes now", LoadMapSuspensions);
+            }
+            while (LoadMapSuspensions > 0)
+            {
+                ResumeHeartBeatAfterLoadMap();
+            }
+        });
+    }
+}
+
+static void OnPostLoadMapWithWorld(UWorld* World)
+{
+    ResumeHeartBeatAfterLoadMap();
+}
+#endif
+
+void UEngine::SuspendHeartBeatDuringLoadMap()
+{
+#if WITH_SERVER_CODE
+    // A match's travel takes the old island apart and loads the next in one frame. That took 20 s on 14.00 and over 30 s on
+    // 14.10, most of it net mode queries (UWorld::InternalGetNetMode), and FThreadHeartBeat ended the server
+    // (FHeartBeatThread, "Hang detected on GameThread"). Epic's LoadMap (21.40 0x152352320) suspends
+    // FGameThreadHitchHeartBeatThreaded for the load, but not this detector.
+    static bool bBound = false;
+    if (bBound || !FThreadHeartBeat::IsAvailable())
+    {
+        return;
+    }
+    bBound = true;
+    TMulticastDelegate<const FString&>* const PreLoadMap = FCoreUObjectDelegates::GetPreLoadMap();
+    TMulticastDelegate<UWorld*>* const PostLoadMapWithWorld = FCoreUObjectDelegates::GetPostLoadMapWithWorld();
+    // The resume first: without it nothing may suspend.
+    if (PreLoadMap && PostLoadMapWithWorld && PostLoadMapWithWorld->AddStatic(&OnPostLoadMapWithWorld).IsValid() && PreLoadMap->AddStatic(&OnPreLoadMap).IsValid())
+    {
+        Log::Info(L"UEngine::LoadMap: the hang detector's heartbeat is suspended while a map loads");
+    }
+#endif
+}
+
+#if WITH_SERVER_CODE
+static void OnNetworkFailure(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString)
+{
+    // Without the connection's description at its end, which has the player's address: players share these logs.
+    const int32_t Description = ErrorString.Find(L"RemoteAddr");
+    const FString Reason = Description == -1 ? ErrorString : ErrorString.Left(Description);
+    Log::Warning(L"Network Failure: type {} (ENetworkFailure, {} is ConnectionTimeout): {}", static_cast<int32_t>(FailureType), static_cast<int32_t>(ENetworkFailure::ConnectionTimeout), *Reason);
+}
+#endif
+
+void UEngine::BindNetworkFailureLog()
+{
+#if WITH_SERVER_CODE
+    // A connection that times out broadcasts ConnectionTimeout (UNetConnection::Tick, 15.00 0x4E9CF30, through slot 0x52); a client that
+    // leaves by itself doesn't, so the log tells the two apart (#1244). From 15.00, where the event's offset was checked.
+    static bool bBound = false;
+    if (bBound || Packed::Changelist() < 14835335 || Natives::UEngine_NetworkFailureEvent <= 0 || !GEngine.operator->())
+    {
+        return;
+    }
+    bBound = true;
+    reinterpret_cast<TMulticastDelegate<UWorld*, UNetDriver*, ENetworkFailure::Type, const FString&>*>(&GEngine->OnNetworkFailure())->AddStatic(&::OnNetworkFailure);
+#endif
+}
 
 void FOnNetworkFailure::Broadcast(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString) const
 {

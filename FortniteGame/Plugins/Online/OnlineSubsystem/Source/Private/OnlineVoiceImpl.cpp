@@ -1,11 +1,14 @@
 #include "pch.h"
 #include "OnlineVoiceImpl.h"
 #include "Containers/Map.h"
+#include "Misc/Optional.h"
 #include "Finder.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "Natives.h"
 #include "ObjectLayout.h"
+#include "OnlineSubsystemImpl.h"
+#include "Packed.h"
 #include "GameFramework/OnlineReplStructs.h"
 #include "HAL/PlatformTime.h"
 
@@ -20,6 +23,46 @@ static TAtomic<int64_t> LocalPackets = 0;
 static FOnlineVoiceImpl* LocalVoice = nullptr;
 // Whether Init ran through the hook. On a packed build it can run before the hook is in (TickHK).
 static bool bInitSeen = false;
+#if !UE_SERVER
+static void* (*GetOnlineSubSystemOG)(void* VoiceEngine) = nullptr;
+static bool (*RegisterLocalTalkerOG)(FOnlineVoiceImpl* This, uint32_t LocalUserNum) = nullptr;
+// The subsystem whose voice interface is starting and the thread that starts it, while FOnlineVoiceImpl::Init runs.
+static void* StartingSubsystem = nullptr;
+static uint32_t StartingThread = 0;
+
+// FVoiceEngineImpl::GetOnlineSubSystem (14.00 0xBE01A0, 11.31 0x8E96B0) returns the subsystem of GEngine's game world.
+// FOnlineSubsystemMcp::Init (14.00 0xF47F40) starts voice before the engine and its world exist, so the voice engine's
+// Init got none and failed without a word: nobody's microphone ever started. In the slot only while Init runs.
+static void* GetOnlineSubSystemHK(void* VoiceEngine)
+{
+    void* const Subsystem = GetOnlineSubSystemOG(VoiceEngine);
+    return Subsystem || GetCurrentThreadId() != StartingThread ? Subsystem : StartingSubsystem;
+}
+
+// FOnlineSessionMcp registers the local players at every session it creates or joins (1.7.2 0x3A20C30, 4.1 0x4E38D0,
+// 7.40 0x656740, 14.00 0xF5FED0), and FOnlineVoiceImpl::RegisterLocalTalker (1.7.2 0x3928930, 14.00 0xBF71F0) runs
+// StartNetworkedVoice first. The first time that fails, the device has no owner yet; with the player already registered
+// (another session still there: only the last one's end unregisters, 1.7.2 0x39F7600) it starts the microphone, whatever
+// the voice chat settings. Only the push to talk key and the open microphone setting may have it on
+// (AFortPlayerController): it is stopped again at once, or, if one of them has it on, started for the new registration.
+bool FOnlineVoiceImpl::RegisterLocalTalkerHK(FOnlineVoiceImpl* This, uint32_t LocalUserNum)
+{
+    const bool bRegistered = RegisterLocalTalkerOG(This, LocalUserNum);
+    if (LocalUserNum == 0)
+    {
+        static bool bLogged = false;
+        if (!bLogged)
+        {
+            bLogged = true;
+            Log::Info(L"Voice chat: {}", bRegistered ? L"the recording device is ready" : L"the recording device could not be opened (Windows' default one; the game's log has LogVoiceCapture lines), so nobody hears this player");
+        }
+        using FNetworkedVoice = void (*)(FOnlineVoiceImpl*, uint8_t);
+        const int32_t Index = bLocalPlayerSpeaking ? Natives::FOnlineVoiceImpl_StartNetworkedVoiceIndex : Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex;
+        reinterpret_cast<FNetworkedVoice>(Natives::FOnlineVoiceImpl_VTable[Index])(This, 0);
+    }
+    return bRegistered;
+}
+#endif
 namespace
 {
 
@@ -65,6 +108,10 @@ void FOnlineVoiceImpl::Hook()
         return;
     }
     bHooked = true;
+#if !UE_SERVER
+    // Here and not in InitHK: Init runs on the engine's thread, and the finders are this thread's.
+    Finder::ResolveVoiceEngineSubsystem();
+#endif
     Hooks::SwapVTable(L"FOnlineVoiceImpl::Init", Natives::FOnlineVoiceImpl_VTable, Natives::FOnlineVoiceImpl_InitIndex, reinterpret_cast<void*>(&InitHK), reinterpret_cast<void**>(&InitOG));
     Hooks::SwapVTable(L"FOnlineVoiceImpl::SerializeRemotePacket", Natives::FOnlineVoiceImpl_VTable, Natives::FOnlineVoiceImpl_SerializeRemotePacketIndex, reinterpret_cast<void*>(&SerializeRemotePacketHK), reinterpret_cast<void**>(&SerializeRemotePacketOG));
     if (Natives::FOnlineVoiceImpl_GetLocalPacketIndex >= 0)
@@ -75,6 +122,10 @@ void FOnlineVoiceImpl::Hook()
     if (Natives::FOnlineVoiceImpl_TickIndex >= 0)
     {
         Hooks::SwapVTable(L"FOnlineVoiceImpl::Tick", Natives::FOnlineVoiceImpl_VTable, Natives::FOnlineVoiceImpl_TickIndex, reinterpret_cast<void*>(&TickHK), reinterpret_cast<void**>(&TickOG));
+    }
+    if (Natives::FOnlineVoiceImpl_StopNetworkedVoiceIndex >= 0)
+    {
+        Hooks::SwapVTable(L"FOnlineVoiceImpl::RegisterLocalTalker", Natives::FOnlineVoiceImpl_VTable, Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex, reinterpret_cast<void*>(&RegisterLocalTalkerHK), reinterpret_cast<void**>(&RegisterLocalTalkerOG));
     }
 #endif
 }
@@ -87,7 +138,43 @@ bool FOnlineVoiceImpl::InitHK(FOnlineVoiceImpl* This)
     {
         Callback();
     }
+#if UE_SERVER
+    // Packed builds: the subsystem asks IsDedicated in its own Init before it makes this interface, which runs the server
+    // config merge (FOnlineSubsystemImpl::BeforeFirstDedicatedCheck). 13.00 can ask before either thread swapped the
+    // slots; Init (+0x1116900) then reads [OnlineSubsystem] bHasVoiceEnabled live from GConfig, false without the merge,
+    // and returns before its own IsDedicated call (the subsystem's vtable +0x118). So the slots go in now, and a merge no
+    // ask has run yet goes in before Init reads the switch: Init's IsDedicated call, through the swapped slot, then
+    // records the subsystem (FFortMcpConfig). Where Core won the race (12.61 and before) the merge has already run.
+    if (Packed::IsPacked())
+    {
+        if (FOnlineSubsystemImpl::HookVTablesOnce())
+        {
+            Log::Info(L"Voice chat: the online subsystem started its voice interface before Core had swapped IsDedicated, swapped now");
+        }
+        if (FOnlineSubsystemImpl::RunBeforeFirstDedicatedCheck())
+        {
+            Log::Info(L"Server config: the online subsystem asked whether it is dedicated before Core's hook, merged as it starts its voice interface");
+        }
+    }
+#endif
+#if !UE_SERVER
+    const bool bAsksSubsystem = !GetOnlineSubSystemOG && Natives::FVoiceEngineImpl_VTable;
+    if (bAsksSubsystem)
+    {
+        StartingSubsystem = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(This) + Natives::FOnlineVoiceImpl_OnlineSubsystemOffset);
+        StartingThread = GetCurrentThreadId();
+        Hooks::SwapVTable(L"FVoiceEngineImpl::GetOnlineSubSystem", Natives::FVoiceEngineImpl_VTable, Natives::FVoiceEngineImpl_GetOnlineSubSystemIndex, reinterpret_cast<void*>(&GetOnlineSubSystemHK), reinterpret_cast<void**>(&GetOnlineSubSystemOG));
+    }
+#endif
     const bool bReady = InitOG(This);
+#if !UE_SERVER
+    if (bAsksSubsystem && GetOnlineSubSystemOG)
+    {
+        Hooks::SwapVTable(L"FVoiceEngineImpl::GetOnlineSubSystem (put back)", Natives::FVoiceEngineImpl_VTable, Natives::FVoiceEngineImpl_GetOnlineSubSystemIndex, reinterpret_cast<void*>(GetOnlineSubSystemOG));
+        GetOnlineSubSystemOG = nullptr;
+    }
+    StartingSubsystem = nullptr;
+#endif
     bInitSeen = true;
     if (bReady)
     {
@@ -96,7 +183,7 @@ bool FOnlineVoiceImpl::InitHK(FOnlineVoiceImpl* This)
     }
     else
     {
-        Log::Warning(L"Voice chat: voice interface failed to start (no recording device, or the voice module is off)");
+        Log::Warning(L"Voice chat: voice interface failed to start, so there is no voice chat (a LogVoice line in the game's log says why, if the engine knows)");
     }
     return bReady;
 }
@@ -163,9 +250,8 @@ void FOnlineVoiceImpl::RegisterLocalTalker(uint32_t LocalUserNum)
     // currently owned by another user" until the player is registered as a local talker, which the session interface
     // does when it creates or joins a session; Battle Royale's matchmaking never did, so pressing push to talk sent
     // nothing (Core-Backend #54: "talking" on both clients, no voice packets on the server). Registering an already
-    // registered talker does nothing.
-    static bool bRegistered = false;
-    if (bRegistered || !LocalVoice || Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex < 0)
+    // registered talker does nothing. Not only once: the end of the last session unregisters them (RegisterLocalTalkerHK).
+    if (!LocalVoice || Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex < 0)
     {
         return;
     }
@@ -188,8 +274,13 @@ void FOnlineVoiceImpl::RegisterLocalTalker(uint32_t LocalUserNum)
         return;
     }
     using FRegisterLocalTalker = bool (*)(FOnlineVoiceImpl*, uint32_t);
-    bRegistered = reinterpret_cast<FRegisterLocalTalker>(VoiceVTable[Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex])(LocalVoice, LocalUserNum);
-    Log::Info(L"Voice chat: local talker {} {}", LocalUserNum, bRegistered ? L"registered" : L"failed to register (no voice engine, or no account id yet)");
+    const bool bRegistered = reinterpret_cast<FRegisterLocalTalker>(VoiceVTable[Natives::FOnlineVoiceImpl_RegisterLocalTalkerIndex])(LocalVoice, LocalUserNum);
+    static TOptional<bool> Logged;
+    if (!Logged.IsSet() || Logged.GetValue() != bRegistered)
+    {
+        Logged = bRegistered;
+        Log::Info(L"Voice chat: local talker {} {}", LocalUserNum, bRegistered ? L"registered" : L"failed to register (no voice engine, or no account id yet)");
+    }
 }
 
 void FOnlineVoiceImpl::TickHK(FOnlineVoiceImpl* This, float DeltaTime)

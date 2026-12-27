@@ -1,6 +1,5 @@
 #include "pch.h"
 #include "Creative/FortCreativeMoveTool.h"
-#include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Building/BuildingSMActor.h"
 #include "Camera/PlayerCameraManager.h"
@@ -8,6 +7,7 @@
 #include "Creative/CreativeUserContentManager.h"
 #include "Creative/FortLevelSaveComponent.h"
 #include "Creative/FortVolume.h"
+#include "FortPlaysetPropVariants.inl"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/LevelStreaming.h"
@@ -15,20 +15,26 @@
 #include "Finder.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerState.h"
 #include "GameplayTagContainer.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
 #include "HAL/UnrealMemory.h"
 #include "Hooks.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Log.h"
 #include "Math/Rotator.h"
+#include "Misc/Char.h"
+#include "Misc/Crc.h"
 #include "Natives.h"
 #include "ObjectLayout.h"
+#include "Pawns/FortPawn.h"
 #include "Player/FortPlayerController.h"
 #include "PlaysetLevelStreamComponent.h"
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
 #include "Templates/Sorting.h"
+#include "Templates/TypeHash.h"
 #include "Templates/UnrealTemplate.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/Class.h"
@@ -39,6 +45,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <xmmintrin.h>
 #include "Logging/LogMacros.h"
 
@@ -198,17 +205,19 @@ static float ClampScale(float Previous, float Scale)
     return Scale < -Max ? -Max : FMath::Min(Scale, -Min);
 }
 
+// Both read a second flag, bIncludeFromChildActors, by 12.21 (12.00 has none, 12.61 0x3F64D90 takes it in r9b), and the phone's
+// own call passes false (12.61 0x2658C60, 14.50 0x2E6E160). Builds without it ignore it.
 static FBox ComponentsBoundingBox(AActor* Actor, bool bNonColliding)
 {
     FBox Box;
-    CallVirtual<FBox*>(Actor, Natives::AActor_GetComponentsBoundingBoxIndex, &Box, bNonColliding);
+    CallVirtual<FBox*>(Actor, Natives::AActor_GetComponentsBoundingBoxIndex, &Box, bNonColliding, false);
     return Box;
 }
 
 static FBox ComponentsBoundingBoxInLocalSpace(AActor* Actor, bool bNonColliding)
 {
     FBox Box;
-    CallVirtual<FBox*>(Actor, Natives::AActor_CalculateComponentsBoundingBoxInLocalSpaceIndex, &Box, bNonColliding);
+    CallVirtual<FBox*>(Actor, Natives::AActor_CalculateComponentsBoundingBoxInLocalSpaceIndex, &Box, bNonColliding, false);
     return Box;
 }
 
@@ -404,6 +413,32 @@ static FString ClassNameOf(const UObject* Object)
     return Object ? Object->GetClass()->GetName() : FString(L"none");
 }
 
+// What the behaviours' CanInteract (13.00 0x2AB2AF0) asks of the player before it takes an actor, for the refusals' log
+// lines: an island the volume manager has them in (0x1DB53E0) that is saved and that they may edit (0x2343D70).
+static FString DescribeEditRights(const AFortCreativeMoveTool* MoveTool)
+{
+    const APawn* const Pawn = Cast<APawn>(static_cast<UObject*>(MoveTool->GetOwner()));
+    const AController* const Controller = Pawn ? static_cast<AController*>(Pawn->Controller) : nullptr;
+    APlayerState* const PlayerState = Controller ? static_cast<APlayerState*>(Controller->PlayerState) : nullptr;
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(MoveTool);
+    AFortVolume* const Volume = PlayerState && IsLive(VolumeManager) ? VolumeManager->GetVolumeForPlayerState(PlayerState) : nullptr;
+    if (!Volume)
+    {
+        return PlayerState ? L"the volume manager has the player on no island" : L"the phone has no player";
+    }
+    const FString Island = NameOf(reinterpret_cast<const UObject*>(Volume));
+    if (AFortVolume::HasNeverAllowSaving() && Volume->bNeverAllowSaving)
+    {
+        return L"the player is on " + Island + L", an island nobody can edit (the hub or a featured one)";
+    }
+    const UFortLevelSaveComponent* const LevelSave = UFortLevelSaveComponent::GetForVolume(reinterpret_cast<AActor*>(Volume));
+    if (LevelSave && !LevelSave->DoesPlayerHavePermissionToEdit(PlayerState->UniqueId))
+    {
+        return L"the player may not edit " + Island;
+    }
+    return L"the player may edit " + Island + L", so it is the actor's class or place";
+}
+
 static uintptr_t ImplementationOf(UFunction* Function)
 {
     UObject* Default = Function ? AFortCreativeMoveTool::StaticClass()->GetDefaultObject(false) : nullptr;
@@ -479,12 +514,15 @@ FTransform& AFortCreativeMoveTool::CameraToWorldAtDragStart() const
 
 float& AFortCreativeMoveTool::TargetTractorBeamOffset() const
 {
-    return *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(this) + Member_bIsAutoTractorBeamRunning.GetOffsetChecked() + 4);
+    // The next aligned float after the bool: +4 where the bool is aligned itself (9.41 +0xCA8 to 13.20 +0xFA8), +1 on 8.51
+    // (+0xC07, without bIsQuickbarSupported before it), where +4 and +8 would reach the rotation and scaling bools.
+    const uintptr_t Offset = (static_cast<uintptr_t>(Member_bIsAutoTractorBeamRunning.GetOffsetChecked()) + sizeof(bool) + alignof(float) - 1) & ~(alignof(float) - 1);
+    return *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(this) + Offset);
 }
 
 float& AFortCreativeMoveTool::TractorBeamOffset() const
 {
-    return *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(this) + Member_bIsAutoTractorBeamRunning.GetOffsetChecked() + 8);
+    return *(&TargetTractorBeamOffset() + 1);
 }
 
 uint8_t* AFortCreativeMoveTool::CachedMoveToolSettings() const
@@ -614,7 +652,7 @@ void AFortCreativeMoveTool::StartInteracting(const TArray<AActor*>& Actors)
     {
         FCreativeSelectedActorInfo& Info = Selected[Index];
         AActor* Actor = Info.Actor;
-        Info.ActorToSelectionAtDragStart = Actor->GetTransform() * SelectionTransform.Inverse();
+        Info.UnscaledActorToSelectionAtDragStart = Actor->GetTransform() * SelectionTransform.Inverse();
         Info.DragStartGridSnapPoint = SelectionTransform.Translation - SnapToBuildingGrid(SelectionTransform.Translation);
 
         FVector Scale = Actor->GetActorScale3D();
@@ -776,7 +814,7 @@ AActor* AFortCreativeMoveTool::SpawnActorWithTransform(AActor* ActorToSpawn, FTr
         {
             if (IsChildOf(Spawned, ABuildingActor::StaticClass()))
             {
-                CallVirtual<void>(Spawned, Natives::ABuildingActor_ResolveCollisionTouchesIndex);
+                CallVirtual<void>(Spawned, Natives::ABuildingActor_ResolveCollisionTouchesIndex, true);
             }
             // 12.40+: the client's OnRep_NewlyPlacedActors (12.41 0x25D1490) only shows a preview pair again, where a
             // placed one goes to the active behaviour.
@@ -863,9 +901,7 @@ AActor* AFortCreativeMoveTool::SpawnActorWithTransform(AActor* ActorToSpawn, FTr
     const int32_t QueryResult = CallVirtual<int32_t>(Controller, Natives::AFortPlayerController_CanPlaceBuildableClassInStructuralGridIndex, ActorToSpawn->GetClass(), &Location,
         &Rotation, false, &ExistingBuildings, &MarkerOptionalAdjustment);
 
-    AFortGameStateAthena* GameState = Cast<AFortGameStateAthena>(static_cast<UObject*>(GetWorld() ? GetWorld()->GetGameState() : nullptr));
-    AFortVolumeManager* VolumeManager = GameState ? static_cast<AFortVolumeManager*>(GameState->VolumeManager) : nullptr;
-    VolumeManager = IsLive(VolumeManager) ? VolumeManager : nullptr;
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(this);
     ULevel* Level = nullptr;
     if (VolumeManager)
     {
@@ -918,7 +954,7 @@ AActor* AFortCreativeMoveTool::SpawnActorWithTransform(AActor* ActorToSpawn, FTr
             const FGameplayTag StructuralDeath{ FName(L"Gameplay.Effect.InstantDeath.StructuralSupport") };
             for (ABuildingActor* Existing : ExistingBuildings)
             {
-                if (Existing && Existing->bDestroyOnPlayerBuildingPlacement)
+                if (Existing && Existing->IsDestroyedByPlacementOf(Cast<ABuildingSMActor>(static_cast<UObject*>(ActorToSpawn)), TargetTransform))
                 {
                     Existing->Die(StructuralDeath, nullptr, nullptr);
                 }
@@ -990,9 +1026,13 @@ void AFortCreativeMoveTool::ServerStartInteracting_Implementation(const TArray<A
     {
         return;
     }
-    for (AActor* Actor : Actors)
+    // Only the originals that have a copy, as Finished_CutDuplicateStartInteractingOnServer (9.41+, intact, 10.40 0x1C19D90)
+    // goes over its pairs. 8.51's body cut every actor it was sent: the interaction's end on the server (10.40 0x1C19700)
+    // destroys all of CutActors once something was placed, so a piece whose copy the island refused was lost.
+    TStructArray<FOriginalAndSpawnedPair>& Pairs = NewlyPlacedActors;
+    for (int32_t Index = 0; Index < Pairs.Num(); ++Index)
     {
-        // Core's: a null from the client is skipped (8.51 reads through it).
+        AActor* const Actor = Pairs[Index].OriginalActor;
         if (!Actor)
         {
             continue;
@@ -1028,7 +1068,8 @@ void AFortCreativeMoveTool::ServerDuplicateStartInteracting_Implementation(const
     UObjectInteractionBehavior* MoveMode = DetermineActorMoveMode(Actors);
     if (!MoveMode)
     {
-        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s can't copy %d actor(s) (the first %s): no interaction behaviour takes them"), *NameOf(this), Actors.Num(), *ClassNameOf(Actors[0]));
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s can't copy %d actor(s) (the first %s): no interaction behaviour takes them, %s"), *NameOf(this), Actors.Num(), *ClassNameOf(Actors[0]),
+            *DescribeEditRights(this));
         return;
     }
     const bool bOnGrid = IsChildOf(MoveMode, UMoveBuildingsOnGrid::StaticClass());
@@ -1038,9 +1079,7 @@ void AFortCreativeMoveTool::ServerDuplicateStartInteracting_Implementation(const
     // of the controller's volume, bDoesRequireCreatePermission). 10.40's islands don't reach -5500 (#816), so a grid copy
     // there came back unselected and the phone waited for it for good (NumberOfReplicatedSelectedActors 1, SelectedActors
     // 0). A copy whose low spot is outside the original's island stays where the original is.
-    AFortGameStateAthena* GameState = bOnGrid && GetWorld() ? Cast<AFortGameStateAthena>(static_cast<UObject*>(GetWorld()->GetGameState())) : nullptr;
-    AFortVolumeManager* VolumeManager = GameState ? static_cast<AFortVolumeManager*>(GameState->VolumeManager) : nullptr;
-    VolumeManager = IsLive(VolumeManager) ? VolumeManager : nullptr;
+    AFortVolumeManager* const VolumeManager = bOnGrid ? AFortVolumeManager::Get(this) : nullptr;
     TArray<AActor*> Copies;
     for (AActor* Actor : Actors)
     {
@@ -1139,25 +1178,45 @@ static void ForceMoveActor(AFortCreativeMoveTool* MoveTool, AActor* Actor, const
     Actor->SetActorLocation(NewTransform.Translation, false, true);
 }
 
-bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* FortPC, const FCreativeUserContent& Content)
+static FCreativeMoveToolView ServerView(AFortPlayerControllerAthena* FortPC)
 {
-    // What the phone holds goes first: the client let go of it on its side (11.10 0x1DDDFF0). Cancelled, as HandleExitReleased
-    // (0x1DD10E0) and putting the phone away (0x1DC6FD0) do, so the behaviour's ExitCreativeInteraction destroys a copy that
-    // wasn't placed and brings a cut prop back (0x1DC8980, 0x1DC88D0). Without bExited its EndCreativeInteraction leaves the
-    // copy standing where it was held (#915).
-    if (static_cast<UObjectInteractionBehavior*>(ActiveMovementMode))
+    FCreativeMoveToolView View;
+    APawn* const Pawn = FortPC->GetPawn();
+    APlayerCameraManager* const CameraManager = static_cast<APlayerCameraManager*>(FortPC->PlayerCameraManager);
+    View.Pawn = Pawn ? Pawn->GetTransform().Translation : FVector();
+    View.Camera = IsLive(reinterpret_cast<UObject*>(CameraManager)) ? CameraManager->GetCameraLocation() : FVector();
+    View.Rotation = ServerViewRotation(FortPC);
+    return View;
+}
+
+void AFortCreativeMoveTool::CancelMovement()
+{
+#if WITH_SERVER_CODE
+    if (Member_ActiveMovementMode.IsAvailable() && static_cast<UObjectInteractionBehavior*>(ActiveMovementMode))
     {
         Reflection::FParams Clear(FindStaticFunction_ServerClearMovementMode(), true);
         Clear.Set(L"bExited", true);
         Clear.Call(this);
     }
+#endif
+}
+
+bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* FortPC, const FCreativeUserContent& Content, const FCreativeMoveToolView* RequestView)
+{
+    // What the phone holds goes first: the client let go of it on its side (11.10 0x1DDDFF0). Cancelled, as HandleExitReleased
+    // (0x1DD10E0) and putting the phone away (0x1DC6FD0) do, so the behaviour's ExitCreativeInteraction destroys a copy that
+    // wasn't placed and brings a cut prop back (0x1DC8980, 0x1DC88D0). Without bExited its EndCreativeInteraction leaves the
+    // copy standing where it was held (#915).
+    CancelMovement();
     APawn* const Pawn = FortPC->GetPawn();
-    AFortGameStateAthena* const GameState = GetWorld() ? Cast<AFortGameStateAthena>(static_cast<UObject*>(GetWorld()->GetGameState())) : nullptr;
-    AFortVolumeManager* const VolumeManager = GameState ? static_cast<AFortVolumeManager*>(GameState->VolumeManager) : nullptr;
-    const FVector Origin = Pawn ? Pawn->GetTransform().Translation : FVector();
-    AFortVolume* const Volume = Pawn && IsLive(VolumeManager) ? VolumeManager->GetVolumeForLocation(Origin) : nullptr;
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(this);
+    const FCreativeMoveToolView PlayerView = RequestView ? *RequestView : ServerView(FortPC);
+    const FVector Origin = PlayerView.Pawn;
+    AFortVolume* const Volume = Pawn && VolumeManager ? VolumeManager->GetVolumeForLocation(Origin) : nullptr;
     if (!Volume || Content.Actors.Num() <= 0)
     {
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s can't take %d actor(s) at (%.0f, %.0f, %.0f): %s"), *NameOf(this), Content.Actors.Num(), Origin.X, Origin.Y, Origin.Z,
+            !Pawn ? TEXT("no pawn") : !Volume ? TEXT("the player is in no island's volume") : TEXT("nothing is saved in it"));
         return false;
     }
     FFlashCountedActorInfo& Cut = CutActors;
@@ -1181,10 +1240,9 @@ bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* Fo
     // (ServerDuplicateStartInteracting gives it the original's transform). With grid snap on the phone never turns it:
     // 11.10's drag (0x1DDF340) takes the rotation of SelectionToWorldAtDragStart and snaps the place alone, so a turn
     // given here stayed off the grid (#915).
-    const FRotator View = ServerViewRotation(FortPC);
+    const FRotator View = PlayerView.Rotation;
     const FVector Forward = View.Quaternion().RotateVector(FVector(1.0f, 0.0f, 0.0f));
-    APlayerCameraManager* const CameraManager = static_cast<APlayerCameraManager*>(FortPC->PlayerCameraManager);
-    const FVector ClientCamera = IsLive(reinterpret_cast<UObject*>(CameraManager)) ? CameraManager->GetCameraLocation() : FVector();
+    const FVector ClientCamera = PlayerView.Camera;
     const FVector Eye = ClientCamera.SizeSquared() > 0.0f ? ClientCamera : Origin;
     const float BeamStart = FMath::Max((Origin - Eye) | Forward, 0.0f);
     const float MinInitialDistance = ConsoleFloat(L"CreativeMoveTool.MovingFreely_MinInitialDistanceToPlayer", 200.0f);
@@ -1254,7 +1312,7 @@ bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* Fo
             ForceMoveActor(this, Copy, Moved);
             VolumeManager->ResaveActor(Copy);
         }
-        CallVirtual<void>(Copy, Natives::ABuildingActor_ResolveCollisionTouchesIndex);
+        CallVirtual<void>(Copy, Natives::ABuildingActor_ResolveCollisionTouchesIndex, true);
         // The pair the client reports once the copy has replicated; nothing on the island is its original. Held, not
         // placed, as a copy ServerDuplicateStartInteracting spawns for previewing.
         AddNewlyPlacedActor(Placed, Copy, Copy, true);
@@ -1287,8 +1345,8 @@ bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* Fo
             }
             ++Kept;
         }
-        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s spawned %d actor(s) from the quickbar, but no interaction behaviour takes them: %d stay where they were spawned"),
-            *NameOf(this), Copies.Num(), Kept);
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s spawned %d actor(s) from the quickbar, but no interaction behaviour takes them: %d stay where they were spawned; %s"),
+            *NameOf(this), Copies.Num(), Kept, *DescribeEditRights(this));
         Placed.Empty();
         bClientNeedsToWaitForReplication() = false;
         return Kept > 0;
@@ -1310,24 +1368,246 @@ bool AFortCreativeMoveTool::AddContentToMoveTool(AFortPlayerControllerAthena* Fo
     return true;
 }
 
+// A grenade's PlaysetToSpawn is a TSoftObjectPtr<UFortPlaysetItemDefinition> (12.21 +0xA90), loaded as Epic's server would
+// (LoadSynchronous); read as a pointer, its weak part (INDEX_NONE while unresolved) crashed the server on 12.10 when the
+// phone placed a quick bar slot's device (#1041: reading 0x10000000F).
+static UObject* ObjectMember(UObject* Object, const wchar_t* Name)
+{
+    UProperty* const Member = Object ? Object->GetClass()->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+    uint8_t* const Value = Member ? reinterpret_cast<uint8_t*>(Object) + Member->GetOffset_ForInternal() : nullptr;
+    if (Cast<UObjectProperty>(Member))
+    {
+        return *reinterpret_cast<UObject**>(Value);
+    }
+    return Member && Member->GetClass()->HasAnyCastFlag(CASTCLASS_UAssetObjectProperty) ? reinterpret_cast<TAssetPtr<UObject>*>(Value)->LoadSynchronous() : nullptr;
+}
+
+// Whether the prop's name ends in the eight hex digits it has where several props share a class.
+static bool IsPlaysetPropVariant(const FString& PropName)
+{
+    const int32_t Suffix = PropName.Len() - 9;
+    bool bHasHash = Suffix > 5 && PropName[Suffix] == L'_';
+    for (int32_t Index = Suffix + 1; bHasHash && Index < PropName.Len(); ++Index)
+    {
+        const wchar_t Digit = FChar::ToLower(PropName[Index]);
+        bHasHash = FChar::IsDigit(Digit) || (Digit >= L'a' && Digit <= L'f');
+    }
+    return bHasHash;
+}
+
+// Whether the class is the one the prop was saved from: PPID_<class>, with a variant's digits, and its CP_ copy for some.
+// 12.61's records: 17030 of 17090 by the name itself.
+static bool IsClassOfPlaysetProp(const FString& ActorClassName, const FString& PropName)
+{
+    const FString Name = (IsPlaysetPropVariant(PropName) ? PropName.Mid(5, PropName.Len() - 14) : PropName.Mid(5)).ToLower();
+    const FString Class = ActorClassName.ToLower();
+    return Class == Name + L"_c" || Class == FString(L"cp_") + Name + L"_c";
+}
+
+// The end of an actor's tagged properties: the name None (its length, its letters, its number).
+static const uint8_t NoMoreProperties[] = { 5, 0, 0, 0, 'N', 'o', 'n', 'e', 0, 0, 0, 0, 0 };
+
+// The digits of a prop's name: its record's class path and data, hashed by Epic's editor as it saved the prop (that code is
+// in no client). 12512 of 12.61's 12562 variants without component data have exactly these, and so do the actors in
+// 13.00's own levels. The second hash is the record's DataHash (CreateTemplate, 13.20 0x254E3E0, by MemCrc32 0x31C8870).
+static uint32_t PlaysetPropDigits(const FString& ClassPath, const TArray<uint8_t>& ActorData)
+{
+    return HashCombine(FCrc::StrCrc32(*ClassPath), FCrc::MemCrc32(ActorData.GetData(), ActorData.Num()));
+}
+
+// Whether the prop was saved from an actor like the template's: a variant by its digits, and a prop without them has no
+// data of its own (all 4438 of 12.61's).
+static bool IsPlaysetPropTemplate(const FActorTemplateRecord& Template, const FString& PropName)
+{
+    if (!IsPlaysetPropVariant(PropName))
+    {
+        return Template.ActorData.Num() == static_cast<int32_t>(sizeof(NoMoreProperties));
+    }
+    const uint32_t Digits = static_cast<uint32_t>(std::wcstoul(*PropName.Right(8), nullptr, 16));
+    return PlaysetPropDigits(Template.ActorClassPath.ToString(), Template.ActorData) == Digits;
+}
+
+static void AddDataBytes(TArray<uint8_t>& ActorData, const void* Bytes, int32_t Num)
+{
+    for (int32_t Index = 0; Index < Num; ++Index)
+    {
+        ActorData.Add(static_cast<const uint8_t*>(Bytes)[Index]);
+    }
+}
+
+// Its length with the ending zero, then one byte a letter.
+static void AddDataString(TArray<uint8_t>& ActorData, const FString& Text)
+{
+    const int32_t Size = Text.Len() + 1;
+    AddDataBytes(ActorData, &Size, sizeof(Size));
+    for (int32_t Index = 0; Index < Text.Len(); ++Index)
+    {
+        ActorData.Add(static_cast<uint8_t>(Text[Index]));
+    }
+    ActorData.Add(0);
+}
+
+// The start of a tagged property. A struct's or enum's name and the GUID (a byte that says whether there is one) follow.
+static void AddDataTag(TArray<uint8_t>& ActorData, const wchar_t* Name, const wchar_t* Type, int32_t Size, int32_t ArrayIndex)
+{
+    AddDataString(ActorData, Name);
+    AddDataString(ActorData, Type);
+    AddDataBytes(ActorData, &Size, sizeof(Size));
+    AddDataBytes(ActorData, &ArrayIndex, sizeof(ArrayIndex));
+}
+
+// A variant's data as CreateTemplate writes it, from the table; false for a prop that isn't in it.
+static bool MakePlaysetPropVariantData(uint32_t Digits, TArray<uint8_t>& ActorData)
+{
+    const FPlaysetPropVariant* Variant = nullptr;
+    for (const FPlaysetPropVariant& Entry : PlaysetPropVariants)
+    {
+        if (Entry.Digits == Digits)
+        {
+            Variant = &Entry;
+            break;
+        }
+    }
+    if (!Variant)
+    {
+        return false;
+    }
+    for (int32_t Slot = 0; Slot < 4; ++Slot)
+    {
+        if (Variant->Textures[Slot] < 0)
+        {
+            continue;
+        }
+        const FString Texture = PlaysetPropTextures[Variant->Textures[Slot]];
+        // The data names it only, so it has to be in memory as the build reads the data.
+        if (Texture != L"None" && !LoadObject<UObject>(nullptr, *Texture))
+        {
+            return false;
+        }
+        AddDataTag(ActorData, L"TextureData", L"ObjectProperty", Texture.Len() + 5, Slot);
+        ActorData.Add(0);
+        AddDataString(ActorData, Texture);
+    }
+    if (Variant->ResourceType)
+    {
+        const FString ResourceType = FString(L"EFortResourceType::") + Variant->ResourceType;
+        AddDataTag(ActorData, L"ResourceType", L"ByteProperty", ResourceType.Len() + 5, 0);
+        AddDataString(ActorData, L"EFortResourceType");
+        ActorData.Add(0);
+        AddDataString(ActorData, ResourceType);
+    }
+    if (Variant->bMirrored)
+    {
+        const uint8_t Yes[] = { 1, 0 };
+        AddDataTag(ActorData, L"bMirrored", L"BoolProperty", 0, 0);
+        AddDataBytes(ActorData, Yes, sizeof(Yes));
+    }
+    AddDataBytes(ActorData, NoMoreProperties, sizeof(NoMoreProperties));
+    return true;
+}
+
+// The GUID of the Creative music blocks' note variable (Index, int), from 12.61's prop records: the editor wrote it into the
+// data the names were hashed from, and 13.x's cooked files leave it out, so no actor in a level fits a note's name. The
+// digits confirm each note found with it (404 props).
+static const FGuid MusicBlockIndexGuid = { 0x3EF417B2, 0x414F05D1, 0x7530209A, 0xCD98F453 };
+
+// Gives the template the note its prop's digits stand for; false where none fits, as for every other prop.
+static bool FindMusicBlockNote(FActorTemplateRecord& Template, const FString& PropName)
+{
+    // Two octaves: 13.00's music block gallery.
+    for (int32_t Note = 0; Note < 24; ++Note)
+    {
+        Template.ActorData.Empty();
+        AddDataTag(Template.ActorData, L"Index", L"IntProperty", sizeof(Note), 0);
+        Template.ActorData.Add(1);
+        AddDataBytes(Template.ActorData, &MusicBlockIndexGuid, sizeof(MusicBlockIndexGuid));
+        AddDataBytes(Template.ActorData, &Note, sizeof(Note));
+        AddDataBytes(Template.ActorData, NoMoreProperties, sizeof(NoMoreProperties));
+        if (IsPlaysetPropTemplate(Template, PropName))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The record of a prop no level has (13.30's Primitive Shapes gallery: 178 classes, its level isn't in the paks). The class
+// is one the prop's playsets count in ActorClassCount. A prop without digits has nothing else in its record (110 of
+// 12.61's list components, all without data too); a variant's data is in the table, or a note's, and is only used where it
+// gives the prop's own digits. Null where neither fits.
+static TSharedPtr<const FActorTemplateRecord> MakePlaysetPropTemplate(UFortPlaysetPropItemDefinition* Prop)
+{
+    const FString PropName = Prop->GetName();
+    if (!UFortPlaysetItemDefinition::HasActorClassCount())
+    {
+        return nullptr;
+    }
+    TSharedPtr<FActorTemplateRecord> Template = MakeShared<FActorTemplateRecord>();
+    bool bMayBeNote = false;
+    if (!IsPlaysetPropVariant(PropName))
+    {
+        AddDataBytes(Template->ActorData, NoMoreProperties, sizeof(NoMoreProperties));
+    }
+    else if (!MakePlaysetPropVariantData(static_cast<uint32_t>(std::wcstoul(*PropName.Right(8), nullptr, 16)), Template->ActorData))
+    {
+        bMayBeNote = true;
+    }
+    bool bIsCopy = false;
+    const FScriptMapLayout Layout = FScriptMap::GetScriptLayout(sizeof(FSoftObjectPtr), alignof(FSoftObjectPtr), sizeof(int32_t), alignof(int32_t));
+    const TArray<TAssetPtr<UObject>>& Playsets = Prop->AssociatedPlaysets;
+    for (int32_t PlaysetIndex = 0; PlaysetIndex < Playsets.Num(); ++PlaysetIndex)
+    {
+        UObject* const Owner = SoftElementAt(Playsets, PlaysetIndex).LoadSynchronous();
+        if (!Owner || !Owner->IsA(UFortPlaysetItemDefinition::StaticClass()))
+        {
+            continue;
+        }
+        const FScriptMap& Counts = static_cast<UFortPlaysetItemDefinition*>(Owner)->ActorClassCount;
+        for (int32_t Index = 0; Index < Counts.GetMaxIndex(); ++Index)
+        {
+            if (!Counts.IsValidIndex(Index))
+            {
+                continue;
+            }
+            const FName Path = reinterpret_cast<const FSoftObjectPtr*>(Counts.GetData(Index, Layout))->ObjectID.AssetPathName;
+            const FString PathString = Path.ToString();
+            const FString ClassName = PathString.Mid(PathString.Find(L".", ESearchCase::CaseSensitive, ESearchDir::FromEnd) + 1);
+            if (!IsClassOfPlaysetProp(ClassName, PropName))
+            {
+                continue;
+            }
+            // The class of the prop's own name before its CP_ copy.
+            const bool bCopy = ClassName.Left(3).ToLower() == L"cp_" && PropName.Mid(5, 3).ToLower() != L"cp_";
+            if (Template->ActorClassPath.IsNone() || (bIsCopy && !bCopy))
+            {
+                const FName Previous = Template->ActorClassPath;
+                Template->ActorClassPath = Path;
+                if (bMayBeNote ? FindMusicBlockNote(*Template, PropName) : IsPlaysetPropTemplate(*Template, PropName))
+                {
+                    // The digits fit one class only.
+                    bIsCopy = bCopy && !IsPlaysetPropVariant(PropName);
+                }
+                else
+                {
+                    Template->ActorClassPath = Previous;
+                }
+            }
+        }
+    }
+    const UClass* const ActorClass = Template->ActorClassPath.IsNone() ? nullptr : Template->GetActorClass();
+    // The phone moves building actors only.
+    if (!ActorClass || !ActorClass->IsChildOf(ABuildingActor::StaticClass()))
+    {
+        return nullptr;
+    }
+    return Template;
+}
+
 // The own record of the menu's playset or prop as content; null without one.
 static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool* MoveTool, UObject* Item)
 {
     // 11.00 to 11.11 send the playset itself. 11.20 (CL-10297577) sends the menu's UFortItemDefinition: a prefab's grenade
     // (PlaysetToSpawn) or a prop (UFortPlaysetPropItemDefinition, its one actor in ActorSaveRecord).
-    // A grenade's PlaysetToSpawn is a TSoftObjectPtr<UFortPlaysetItemDefinition> (12.21 +0xA90), loaded as Epic's server
-    // would (LoadSynchronous); read as a pointer, its weak part (INDEX_NONE while unresolved) crashed the server on 12.10
-    // when the phone placed a quick bar slot's device (#1041: reading 0x10000000F).
-    const auto ObjectMember = [](UObject* Object, const wchar_t* Name) -> UObject*
-    {
-        UProperty* const Member = Object ? Object->GetClass()->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
-        uint8_t* const Value = Member ? reinterpret_cast<uint8_t*>(Object) + Member->GetOffset_ForInternal() : nullptr;
-        if (Cast<UObjectProperty>(Member))
-        {
-            return *reinterpret_cast<UObject**>(Value);
-        }
-        return Member && Member->GetClass()->HasAnyCastFlag(CASTCLASS_UAssetObjectProperty) ? reinterpret_cast<TAssetPtr<UObject>*>(Value)->LoadSynchronous() : nullptr;
-    };
     UObject* const PlaysetObject = !Item || Item->IsA(UFortPlaysetItemDefinition::StaticClass()) ? Item : ObjectMember(Item, L"PlaysetToSpawn");
     UFortPlaysetItemDefinition* const Playset = PlaysetObject && PlaysetObject->IsA(UFortPlaysetItemDefinition::StaticClass()) ? static_cast<UFortPlaysetItemDefinition*>(PlaysetObject) : nullptr;
     // The records to read, each with its place in the content. A prop playset (bUsePlaysetProps, e.g. 12.10's
@@ -1336,8 +1616,34 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
     // PPID's PlaysetPropActorSaveRecord) and its Transform in the playset. Epic merges them with
     // ULevelSaveRecordCollection::CreateLevelSaveRecord (21.40 PDB; its signature isn't exported), best guess: each
     // prop record's actors at the item's transform, as read here.
+    if (Playset)
+    {
+        Playset->RebuildLevelSaveRecord();
+    }
     TArray<TPair<const ULevelSaveRecord*, FTransform>> Records;
-    if (const ULevelSaveRecord* const Own = Playset ? Playset->GetLevelSaveRecord() : static_cast<ULevelSaveRecord*>(ObjectMember(Item, L"ActorSaveRecord")))
+    // 13.00 to 13.30 have no prop records either (ActorSaveRecord is null): the prop is taken from the rebuilt record of a
+    // playset it is part of, the actor its name's digits fit. Where none does, its record is made (MakePlaysetPropTemplate),
+    // and only then it is the first actor of the class.
+    FString PropName;
+    if (Item && !Playset && UFortPlaysetPropItemDefinition::HasAssociatedPlaysets() && Item->IsA(UFortPlaysetPropItemDefinition::StaticClass()) && !ObjectMember(Item, L"ActorSaveRecord"))
+    {
+        PropName = Item->GetName();
+        const TArray<TAssetPtr<UObject>>& Playsets = static_cast<UFortPlaysetPropItemDefinition*>(Item)->AssociatedPlaysets;
+        for (int32_t Index = 0; Index < Playsets.Num(); ++Index)
+        {
+            UObject* const Owner = SoftElementAt(Playsets, Index).LoadSynchronous();
+            UFortPlaysetItemDefinition* const OwnerPlayset = Owner && Owner->IsA(UFortPlaysetItemDefinition::StaticClass()) ? static_cast<UFortPlaysetItemDefinition*>(Owner) : nullptr;
+            if (OwnerPlayset)
+            {
+                OwnerPlayset->RebuildLevelSaveRecord();
+                if (const ULevelSaveRecord* const OwnerRecord = OwnerPlayset->GetLevelSaveRecord())
+                {
+                    Records.Add(TPair<const ULevelSaveRecord*, FTransform>{ OwnerRecord, FTransform() });
+                }
+            }
+        }
+    }
+    else if (const ULevelSaveRecord* const Own = Playset ? Playset->GetLevelSaveRecord() : static_cast<ULevelSaveRecord*>(ObjectMember(Item, L"ActorSaveRecord")))
     {
         Records.Add(TPair<const ULevelSaveRecord*, FTransform>{ Own, FTransform() });
     }
@@ -1367,7 +1673,7 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
     const UScriptStruct* const InstanceStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.ActorInstanceRecord");
     const UScriptStruct* const TemplateStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.ActorTemplateRecord");
     const int32_t InstanceSize = InstanceStruct ? InstanceStruct->GetStructureSize() : 0;
-    if (Records.Num() <= 0 || !ULevelSaveRecord::HasActorInstanceRecords() || (InstanceSize != sizeof(FActorInstanceRecord) && InstanceSize != sizeof(FActorInstanceRecordGuid))
+    if ((Records.Num() <= 0 && PropName.IsEmpty()) || !ULevelSaveRecord::HasActorInstanceRecords() || (InstanceSize != sizeof(FActorInstanceRecord) && InstanceSize != sizeof(FActorInstanceRecordGuid))
         || !TemplateStruct || TemplateStruct->GetStructureSize() != sizeof(FActorTemplateRecord))
     {
         return nullptr;
@@ -1375,6 +1681,8 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
     TSharedPtr<FCreativeUserContent> Content = MakeShared<FCreativeUserContent>();
     int32_t NumLeftOut = 0;
     int32_t NumInstances = 0;
+    const FActorTemplateRecord* PropTemplate = nullptr;
+    const FActorTemplateRecord* FirstOfClass = nullptr;
     for (const TPair<const ULevelSaveRecord*, FTransform>& Entry : Records)
     {
         const ULevelSaveRecord* const Record = Entry.Key;
@@ -1383,6 +1691,16 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
         {
             ++NumInstances;
             const FActorTemplateRecord* const Template = Templates.Find(TemplateRecordID);
+            if (PropName.Len() > 0)
+            {
+                if (!PropTemplate && Template && Template->GetActorClass() && Template->GetActorClass()->IsChildOf(ABuildingActor::StaticClass())
+                    && IsClassOfPlaysetProp(Template->GetActorClass()->GetName(), PropName))
+                {
+                    FirstOfClass = FirstOfClass ? FirstOfClass : Template;
+                    PropTemplate = IsPlaysetPropTemplate(*Template, PropName) ? Template : nullptr;
+                }
+                return;
+            }
             // The phone moves building actors only.
             if (!Template || !Template->GetActorClass() || !Template->GetActorClass()->IsChildOf(ABuildingActor::StaticClass()))
             {
@@ -1410,6 +1728,26 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
             }
         }
     }
+    if (PropName.Len() > 0)
+    {
+        static int32_t NumFound = 0;
+        static int32_t NumMade = 0;
+        static int32_t NumFirst = 0;
+        static int32_t NumRefused = 0;
+        const TSharedPtr<const FActorTemplateRecord> Made = PropTemplate ? nullptr : MakePlaysetPropTemplate(static_cast<UFortPlaysetPropItemDefinition*>(Item));
+        const TSharedPtr<const FActorTemplateRecord> Template = Made ? Made
+            : TSharedPtr<const FActorTemplateRecord>(TSharedPtr<const FActorTemplateRecord>(), PropTemplate ? PropTemplate : FirstOfClass);
+        ++(PropTemplate ? NumFound : Made ? NumMade : FirstOfClass ? NumFirst : NumRefused);
+        if (Template.Get())
+        {
+            // A prop's own record has it at the origin, unturned (all of 12.61's).
+            Content->Actors.Add(FCreativeUserContent::FSavedActor{ Template, FTransform() });
+            Content->Bounds += FBox(FVector(-256.0f, -256.0f, 0.0f), FVector(256.0f, 256.0f, 384.0f));
+        }
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: the prop %s is %s (so far %d right, %d made, %d first of their class, %d refused)"), *PropName,
+            PropTemplate ? TEXT("the one in its playset's level") : Made ? TEXT("made from its class and name, no level has it") : FirstOfClass ? TEXT("the first of its class, none fits its name") : TEXT("in no level and not known"),
+            NumFound, NumMade, NumFirst, NumRefused);
+    }
     // A playset's level is made on the building grid, from its origin.
     Content->bRequiresGridPlacement = Playset != nullptr;
     if (NumLeftOut > 0)
@@ -1419,8 +1757,199 @@ static TSharedPtr<FCreativeUserContent> ReadPlaysetContent(AFortCreativeMoveTool
     return Content->Actors.Num() > 0 ? Content : nullptr;
 }
 
-void AFortCreativeMoveTool::ServerAddItemToMoveTool_Implementation(AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn)
+void AFortCreativeMoveTool::OnPlaysetSelected(UFortPlaysetItemDefinition* SelectedPlayset)
 {
+    Reflection::FParams Params(FindStaticFunction_OnPlaysetSelected(), true);
+    if (Params.Has(L"SelectedPlayset") && Params.Set(L"SelectedPlayset", SelectedPlayset))
+    {
+        Params.Call(this);
+    }
+}
+
+namespace
+{
+    // A menu request whose levels and class still load in the background, and what its player had as they asked.
+    struct FMenuItemRequest
+    {
+        int32_t Id = 0;
+        FWeakObjectPtr Tool;
+        FWeakObjectPtr Player;
+        FWeakObjectPtr Item;
+        bool bUseVolume = false;
+        int32_t NumWaiting = 0;
+        double Asked = 0.0;
+        // The client holds the selection by its camera at the request (AddContentToMoveTool).
+        FCreativeMoveToolView View;
+        FWeakObjectPtr Volume;
+        bool bToolInHand = false;
+        FWeakObjectPtr MovementMode;
+        TArray<FWeakObjectPtr> Selected;
+    };
+}
+
+// One for each phone at most: the menu's newest request is the one its player wants.
+static TArray<FMenuItemRequest> MenuItemRequests;
+// The request being carried out now that everything it waited for is there.
+static const FMenuItemRequest* AnsweredMenuItem = nullptr;
+
+static UObject* VolumeAt(const AFortCreativeMoveTool* MoveTool, const FVector& Location)
+{
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(MoveTool);
+    return VolumeManager ? reinterpret_cast<UObject*>(VolumeManager->GetVolumeForLocation(Location)) : nullptr;
+}
+
+static bool IsInHand(const AFortCreativeMoveTool* MoveTool, AFortPlayerControllerAthena* FortPC)
+{
+    AFortPawn* const Pawn = AFortPawn::HasCurrentWeapon() ? Cast<AFortPawn>(reinterpret_cast<UObject*>(FortPC->GetPawn())) : nullptr;
+    return Pawn && reinterpret_cast<const void*>(static_cast<AFortWeapon*>(Pawn->CurrentWeapon)) == MoveTool;
+}
+
+// Why a request that waited isn't carried out any more; null while it is. What the phone let go of since doesn't matter:
+// the client lets go as it asks.
+static const wchar_t* WhyMovedOn(AFortCreativeMoveTool* MoveTool, AFortPlayerControllerAthena* FortPC, const FMenuItemRequest& Request)
+{
+    if (Request.bToolInHand && !IsInHand(MoveTool, FortPC))
+    {
+        return L"the phone was put away meanwhile";
+    }
+    if (VolumeAt(MoveTool, FortPC->GetPawn()->GetTransform().Translation) != Request.Volume.Get())
+    {
+        return L"the player went to another island meanwhile";
+    }
+    UObject* const MovementMode = reinterpret_cast<UObject*>(static_cast<UObjectInteractionBehavior*>(MoveTool->ActiveMovementMode));
+    bool bHoldsAnother = MovementMode && MovementMode != Request.MovementMode.Get();
+    const TStructArray<FCreativeSelectedActorInfo>& Selected = MoveTool->SelectedActors;
+    for (int32_t Index = 0; Index < Selected.Num() && !bHoldsAnother; ++Index)
+    {
+        UObject* const Actor = reinterpret_cast<UObject*>(static_cast<AActor*>(Selected[Index].Actor));
+        bHoldsAnother = Actor && !Request.Selected.ContainsByPredicate([Actor](const FWeakObjectPtr& Held) { return Held.Get() == Actor; });
+    }
+    return bHoldsAnother ? L"the phone took something else meanwhile" : nullptr;
+}
+
+// False once a newer request replaced this one, or it will be refused.
+static bool IsMenuItemWanted(int32_t Id)
+{
+    const FMenuItemRequest* const Request = MenuItemRequests.FindByPredicate([Id](const FMenuItemRequest& Entry) { return Entry.Id == Id; });
+    AFortCreativeMoveTool* const Tool = Request ? reinterpret_cast<AFortCreativeMoveTool*>(Request->Tool.Get()) : nullptr;
+    AFortPlayerControllerAthena* const FortPC = Request ? reinterpret_cast<AFortPlayerControllerAthena*>(Request->Player.Get()) : nullptr;
+    return Tool && FortPC && FortPC->GetPawn() && !WhyMovedOn(Tool, FortPC, *Request);
+}
+
+static void MenuItemPartReady(int32_t Id)
+{
+    const int32_t Index = MenuItemRequests.IndexOfByPredicate([Id](const FMenuItemRequest& Request) { return Request.Id == Id; });
+    if (Index < 0 || --MenuItemRequests[Index].NumWaiting > 0)
+    {
+        return;
+    }
+    const FMenuItemRequest Request = MoveTemp(MenuItemRequests[Index]);
+    MenuItemRequests.RemoveAt(Index);
+    AFortCreativeMoveTool* const Tool = reinterpret_cast<AFortCreativeMoveTool*>(Request.Tool.Get());
+    if (!Tool)
+    {
+        return;
+    }
+    const FMenuItemRequest* const Previous = AnsweredMenuItem;
+    AnsweredMenuItem = &Request;
+    Tool->ServerAddItemToMoveTool_Implementation(reinterpret_cast<AFortPlayerControllerAthena*>(Request.Player.Get()), Request.Item.Get(), Request.bUseVolume);
+    AnsweredMenuItem = Previous;
+}
+
+// True while the menu's prefab, or a playset the prop is part of, has no record yet: the levels load in the background, and the
+// request goes on once they are in. The menu waits for ClientAddItemToMoveToolComplete meanwhile. What ReadPlaysetContent still
+// misses then, it loads at once.
+static bool WaitForPlaysetRecord(AFortCreativeMoveTool* MoveTool, AFortPlayerControllerAthena* FortPC, UObject* Item, bool bUseVolume)
+{
+    UObject* const PlaysetObject = Item->IsA(UFortPlaysetItemDefinition::StaticClass()) ? Item : ObjectMember(Item, L"PlaysetToSpawn");
+    TArray<UFortPlaysetItemDefinition*> Playsets;
+    // A prop no level has is made from its class (MakePlaysetPropTemplate).
+    TArray<FString> Classes;
+    if (PlaysetObject && PlaysetObject->IsA(UFortPlaysetItemDefinition::StaticClass()))
+    {
+        Playsets.Add(static_cast<UFortPlaysetItemDefinition*>(PlaysetObject));
+    }
+    else if (!PlaysetObject && UFortPlaysetItemDefinition::HasActorClassCount() && UFortPlaysetPropItemDefinition::HasAssociatedPlaysets()
+        && Item->IsA(UFortPlaysetPropItemDefinition::StaticClass()) && !ObjectMember(Item, L"ActorSaveRecord"))
+    {
+        const FString PropName = Item->GetName();
+        const FScriptMapLayout Layout = FScriptMap::GetScriptLayout(sizeof(FSoftObjectPtr), alignof(FSoftObjectPtr), sizeof(int32_t), alignof(int32_t));
+        const TArray<TAssetPtr<UObject>>& Owners = static_cast<UFortPlaysetPropItemDefinition*>(Item)->AssociatedPlaysets;
+        for (int32_t OwnerIndex = 0; OwnerIndex < Owners.Num(); ++OwnerIndex)
+        {
+            UObject* const Owner = SoftElementAt(Owners, OwnerIndex).LoadSynchronous();
+            if (!Owner || !Owner->IsA(UFortPlaysetItemDefinition::StaticClass()))
+            {
+                continue;
+            }
+            Playsets.Add(static_cast<UFortPlaysetItemDefinition*>(Owner));
+            const FScriptMap& Counts = static_cast<UFortPlaysetItemDefinition*>(Owner)->ActorClassCount;
+            for (int32_t Index = 0; Index < Counts.GetMaxIndex(); ++Index)
+            {
+                if (!Counts.IsValidIndex(Index))
+                {
+                    continue;
+                }
+                const FString Path = reinterpret_cast<const FSoftObjectPtr*>(Counts.GetData(Index, Layout))->ObjectID.AssetPathName.ToString();
+                if (IsClassOfPlaysetProp(Path.Mid(Path.Find(L".", ESearchCase::CaseSensitive, ESearchDir::FromEnd) + 1), PropName) && !Classes.Contains(Path)
+                    && !FindObject<UClass>(nullptr, *Path))
+                {
+                    Classes.Add(Path);
+                }
+            }
+        }
+    }
+    if (Playsets.Num() <= 0)
+    {
+        return false;
+    }
+
+    static int32_t LastId = 0;
+    const int32_t Id = ++LastId;
+    const auto PartReady = [Id]() { MenuItemPartReady(Id); };
+    int32_t NumWaiting = 0;
+    for (UFortPlaysetItemDefinition* const Playset : Playsets)
+    {
+        NumWaiting += Playset->RebuildLevelSaveRecordAsync(reinterpret_cast<UObject*>(FortPC), PartReady, [Id]() { return IsMenuItemWanted(Id); });
+    }
+    for (const FString& Class : Classes)
+    {
+        NumWaiting += UFortPlaysetItemDefinition::LoadAssetAsync(reinterpret_cast<UObject*>(FortPC), Class, PartReady);
+    }
+    if (NumWaiting <= 0)
+    {
+        return false;
+    }
+    // The answers come with the world's latent actions, never from the calls above.
+    FMenuItemRequest Request;
+    Request.Id = Id;
+    Request.Tool = FWeakObjectPtr(reinterpret_cast<UObject*>(MoveTool));
+    Request.Player = FWeakObjectPtr(reinterpret_cast<UObject*>(FortPC));
+    Request.Item = FWeakObjectPtr(Item);
+    Request.bUseVolume = bUseVolume;
+    Request.NumWaiting = NumWaiting;
+    Request.Asked = FPlatformTime::Seconds();
+    Request.View = ServerView(FortPC);
+    Request.Volume = FWeakObjectPtr(VolumeAt(MoveTool, Request.View.Pawn));
+    Request.bToolInHand = IsInHand(MoveTool, FortPC);
+    Request.MovementMode = FWeakObjectPtr(reinterpret_cast<UObject*>(static_cast<UObjectInteractionBehavior*>(MoveTool->ActiveMovementMode)));
+    const TStructArray<FCreativeSelectedActorInfo>& Selected = MoveTool->SelectedActors;
+    for (int32_t Index = 0; Index < Selected.Num(); ++Index)
+    {
+        Request.Selected.Add(FWeakObjectPtr(reinterpret_cast<UObject*>(static_cast<AActor*>(Selected[Index].Actor))));
+    }
+    MenuItemRequests.Add(MoveTemp(Request));
+    return true;
+}
+
+void AFortCreativeMoveTool::ServerAddItemToMoveTool_Implementation(AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn, bool bUseVolume)
+{
+    const FMenuItemRequest* const Waited = AnsweredMenuItem;
+    const double Started = FPlatformTime::Seconds();
+    if (!Waited)
+    {
+        MenuItemRequests.RemoveAll([this](const FMenuItemRequest& Request) { return !Request.Tool.Get() || Request.Tool.Get() == reinterpret_cast<UObject*>(this); });
+    }
     const wchar_t* Refusal = nullptr;
     if (!FortPC || !FortPC->GetPawn() || !PlaysetToSpawn)
     {
@@ -1430,14 +1959,58 @@ void AFortCreativeMoveTool::ServerAddItemToMoveTool_Implementation(AFortPlayerCo
     {
         Refusal = L"no edit rights here";
     }
-    else
+    else if (Waited)
+    {
+        Refusal = WhyMovedOn(this, FortPC, *Waited);
+    }
+    else if (WaitForPlaysetRecord(this, FortPC, PlaysetToSpawn, bUseVolume))
+    {
+        return;
+    }
+    if (!Refusal && bUseVolume)
+    {
+        // 12.50's own body (slot 0x179, 0x...255CDD10) keeps Epic's frame: the mode is cleared, and with bUseVolume a
+        // UFortPlaysetGrenadeItemDefinition's GetPlaysetToSpawn (0x...24F854A0) is read and dropped, the stripped call
+        // that took it; then ClientAddItemToMoveToolComplete. Best guess at that call: OnPlaysetSelected, the intact
+        // UFunction that makes the playset preview (UPlaysetPreview: the prefab's box, S_Deaddrop_VoidArea1024 in the
+        // tower grenade's holo) the movement mode. The client's Paste then asks SpawnPlaysetVolumeOnServer (intact,
+        // slot 0x15F), whose Blueprint SpawnPlaysetVolume spawns the prefab's volume (AFortVolumeManager::SpawnVolume).
+        static UClass* const GrenadeClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortPlaysetGrenadeItemDefinition");
+        UObject* const PlaysetObject = GrenadeClass && PlaysetToSpawn->IsA(GrenadeClass) ? ObjectMember(PlaysetToSpawn, L"PlaysetToSpawn") : nullptr;
+        UFortPlaysetItemDefinition* const Playset = PlaysetObject && PlaysetObject->IsA(UFortPlaysetItemDefinition::StaticClass()) ? static_cast<UFortPlaysetItemDefinition*>(PlaysetObject) : nullptr;
+        UObjectInteractionBehavior* const Preview = Member_PlaysetPreviewInteractionBehavior.IsAvailable() ? static_cast<UObjectInteractionBehavior*>(PlaysetPreviewInteractionBehavior) : nullptr;
+        if (Playset)
+        {
+            // Its volume asks for the record as it spawns.
+            Playset->RebuildLevelSaveRecord();
+        }
+        if (Playset && Preview && FindStaticFunction_OnPlaysetSelected())
+        {
+            CancelMovement();
+            OnPlaysetSelected(Playset);
+        }
+        if (Playset && Preview && static_cast<UObjectInteractionBehavior*>(ActiveMovementMode) == Preview)
+        {
+            UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s takes the prefab %s from the menu as its volume's preview (%s)"), *GetNameSafe(reinterpret_cast<UObject*>(FortPC)),
+                *NameOf(PlaysetToSpawn), *NameOf(Playset));
+            Reflection::FParams Params(FindStaticFunction_ClientAddItemToMoveToolComplete(), true);
+            if (Params.Set(L"FortPC", FortPC))
+            {
+                Params.Call(this);
+            }
+            return;
+        }
+        // Without the preview (no grenade, no PlaysetPreview behaviour) the record's actors are held as below.
+    }
+    if (!Refusal)
     {
         const TSharedPtr<FCreativeUserContent> Content = ReadPlaysetContent(this, PlaysetToSpawn);
-        Refusal = !Content ? L"its record has nothing to spawn" : !AddContentToMoveTool(FortPC, *Content) ? L"the phone didn't take it" : nullptr;
+        Refusal = !Content ? L"its record has nothing to spawn" : !AddContentToMoveTool(FortPC, *Content, Waited ? &Waited->View : nullptr) ? L"the phone didn't take it" : nullptr;
     }
     const TStructArray<FCreativeSelectedActorInfo>& Held = SelectedActors;
-    UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s takes the prefab %s from the menu: %s"), *GetNameSafe(reinterpret_cast<UObject*>(FortPC)), *NameOf(PlaysetToSpawn),
-        *(Refusal ? FString(L"refused, ") + Refusal : FString::Printf(L"%d actor(s) selected", Held.Num())));
+    UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s takes the prefab %s from the menu: %s (%.1f ms, asked %.0f ms ago)"), *GetNameSafe(reinterpret_cast<UObject*>(FortPC)), *NameOf(PlaysetToSpawn),
+        *(Refusal ? FString(L"refused, ") + Refusal : FString::Printf(L"%d actor(s) selected", Held.Num())), (FPlatformTime::Seconds() - Started) * 1000.0,
+        (FPlatformTime::Seconds() - (Waited ? Waited->Asked : Started)) * 1000.0);
     // The build's own body always ends with it, and the menu waits for it.
     if (Refusal)
     {
@@ -1449,15 +2022,28 @@ void AFortCreativeMoveTool::ServerAddItemToMoveTool_Implementation(AFortPlayerCo
     }
 }
 
-static void ServerAddItemToMoveTool_ImplementationHK(AFortCreativeMoveTool* This, AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn)
+static void ServerAddItemToMoveTool_ImplementationHK(AFortCreativeMoveTool* This, AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn, bool bUseVolume)
 {
-    This->ServerAddItemToMoveTool_Implementation(FortPC, PlaysetToSpawn);
+    // The UFunction's third parameter where it has one (12.50); before, the register holds nothing of it.
+    static const bool bTakesUseVolume = This->FindFunction(FName(L"ServerAddItemToMoveTool", FNAME_Find))->FindPropertyByName(FName(L"bUseVolume", FNAME_Find)) != nullptr;
+    This->ServerAddItemToMoveTool_Implementation(FortPC, PlaysetToSpawn, bTakesUseVolume && bUseVolume);
 }
 
 void AFortCreativeMoveTool::ServerSpawnActorWithTransform_Implementation(AActor* ActorToSpawn, const FTransform& TargetTransform, bool bAllowOverlap, bool bAllowGravity,
     bool bIgnoreStructuralIssues, bool bForPreviewing)
 {
-    // 8.51 0x186EBF0.
+    // 8.51 0x186EBF0. The refusal is Core's: the interaction behaviours ask for the edit permission and the player's own
+    // island before an actor is taken (DescribeEditRights), but this request reaches the spawn without them.
+    AFortPlayerControllerAthena* const FortPC = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(GetOwningFortPlayerController()));
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(this);
+    AFortVolume* const TargetVolume = VolumeManager ? VolumeManager->GetVolumeForLocation(TargetTransform.Translation) : nullptr;
+    APlayerState* const PlayerState = FortPC && AFortVolumeManager::FindStaticFunction_GetVolumeForPlayerState() ? static_cast<APlayerState*>(FortPC->PlayerState) : nullptr;
+    const bool bOtherIsland = TargetVolume && PlayerState && VolumeManager->GetVolumeForPlayerState(PlayerState) != TargetVolume;
+    if (FortPC && (bOtherIsland || !FortPC->CanPlayerCreateInCurrentVolume()))
+    {
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s doesn't place %s: %s"), *NameOf(this), *NameOf(ActorToSpawn), bOtherIsland ? L"it is on another island" : *DescribeEditRights(this));
+        return;
+    }
     AActor* Spawned = SpawnActorWithTransform(ActorToSpawn, TargetTransform, bAllowGravity, bAllowOverlap, bIgnoreStructuralIssues, bForPreviewing);
     ABuildingSMActor* Building = Cast<ABuildingSMActor>(static_cast<UObject*>(Spawned));
     if (!bForPreviewing && Building && Building->bRegisterWithStructuralGrid)
@@ -1489,6 +2075,14 @@ void AFortCreativeMoveTool::ServerSpawnSelectedActorsWithTransform_Implementatio
             Actors.Add(Actor);
         }
     }
+    if (Actors.Num() <= 0)
+    {
+        UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s places nothing, no actor is selected"), *NameOf(this));
+    }
+    // The cut original of each selected copy: ServerStartInteracting fills both lists from the same pairs, in their order.
+    FFlashCountedActorInfo& Cut = CutActors;
+    const bool bIsCut = Cut.Actors.Num() > 0 && Cut.Actors.Num() == Selected.Num();
+    TArray<AActor*> NotPlaced;
     StableSort(Actors.GetData(), Actors.Num(), [](AActor& A, AActor& B) { return A.GetTransform().Translation.Z < B.GetTransform().Translation.Z; });
     const TStructArray<FOriginalAndSpawnedPair>& Placed = NewlyPlacedActors;
     for (AActor* Actor : Actors)
@@ -1498,6 +2092,32 @@ void AFortCreativeMoveTool::ServerSpawnSelectedActorsWithTransform_Implementatio
         if (Placed.Num() == PlacedBefore)
         {
             UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s didn't place %s (%s)"), *NameOf(this), *NameOf(Actor), *ClassNameOf(Actor));
+            NotPlaced.Add(Actor);
+        }
+    }
+    // A cut piece that couldn't be placed beside others that were (memory, a class limit, a top outside the island) stays
+    // where it was: the interaction's end destroys what CutActors still holds. With nothing placed it restores them itself.
+    // The multicast shows every cut actor, so the placed ones' originals are cut again: here, and on the clients as the
+    // changed CutActors replicates (OnRep_CutActors, 10.40 0x1C28560; 12.00+ asks for MulticastHideCutActors from there).
+    if (bIsCut && NotPlaced.Num() > 0 && NotPlaced.Num() < Actors.Num())
+    {
+        Reflection::FParams Restore(FindStaticFunction_MulticastRestoreCutActors(), true);
+        if (Restore.Call(this))
+        {
+            for (int32_t Index = Selected.Num() - 1; Index >= 0; --Index)
+            {
+                if (NotPlaced.Contains(static_cast<AActor*>(Selected[Index].Actor)))
+                {
+                    Cut.Actors.RemoveAt(Index);
+                }
+                else if (AActor* const Original = Cut.Actors[Index].Actor)
+                {
+                    Original->SetActorEnableCollision(false);
+                    Original->SetActorHiddenInGame(true);
+                }
+            }
+            Cut.FlashCounter = static_cast<int8_t>(Cut.FlashCounter + 1);
+            UE_LOG(LogFortCreativeMoveTool, Log, TEXT("Creative phone: %s leaves %d cut actor(s) where they were"), *NameOf(this), NotPlaced.Num());
         }
     }
     const FMulticastScriptDelegate& Finished = OnFinishedSpawningSelectedActors;

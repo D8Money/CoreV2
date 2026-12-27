@@ -7,11 +7,13 @@
 #include "Finder.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
+#include "FortTeamInfo.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Math/UnrealMathUtility.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "Algo/StableSort.h"
+#include "Hooks.h"
 #include "Log.h"
 #include "Math/Vector.h"
 #include "Natives.h"
@@ -64,6 +66,43 @@ static TArray<UFortControllerComponent_IndicatedActorManagement*> GetSquadCompon
     return Components;
 }
 
+// The components ShareActorWith (12.21+) shares an add with. AllTeam is the whole team, not the squad: Epic's Blueprints
+// choose between the two (13.00: GAB_InterrogatePlayer_Reveal passes SquadOnTeam, GA_SpyTech_Informant and
+// GA_SpyTech_TracerRounds AllTeam) in modes whose teams hold several squads (Playlist_Respawn_Op: MaxTeamSize 16,
+// MaxSquadSize 4).
+static TArray<UFortControllerComponent_IndicatedActorManagement*> GetSharedComponents(const UFortControllerComponent_IndicatedActorManagement* ManagementComponent, uint8_t ShareActorWith)
+{
+    TArray<UFortControllerComponent_IndicatedActorManagement*> Components;
+    if (ShareActorWith == 0)
+    {
+        return Components;
+    }
+    Components = GetSquadComponents(ManagementComponent);
+    if (ShareActorWith != EShareActorWith::StaticEnumInfo().FindValue(L"AllTeam") || !AFortPlayerState::HasPlayerTeam() || !AFortTeamInfo::HasTeamMembers())
+    {
+        return Components;
+    }
+    AFortPlayerControllerAthena* PlayerController = Cast<AFortPlayerControllerAthena>(ManagementComponent->GetOwner());
+    AFortPlayerStateAthena* PlayerState = PlayerController ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerController->PlayerState))) : nullptr;
+    AFortTeamInfo* Team = PlayerState ? static_cast<AFortTeamInfo*>(PlayerState->PlayerTeam) : nullptr;
+    if (!Team)
+    {
+        return Components;
+    }
+    const TArray<AController*>& TeamMembers = Team->TeamMembers;
+    for (int32_t Index = 0; Index < TeamMembers.Num(); ++Index)
+    {
+        // A bot's AI controller has no such component.
+        AFortPlayerControllerAthena* Member = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(TeamMembers[Index]));
+        UFortControllerComponent_IndicatedActorManagement* Component = Member && Member != PlayerController ? Member->IndicatedActorManagementComponent : nullptr;
+        if (Component)
+        {
+            Components.AddUnique(Component);
+        }
+    }
+    return Components;
+}
+
 template <class PredicateType>
 static void RemoveIndicatedActors(UFortControllerComponent_IndicatedActorManagement* ManagementComponent, const PredicateType& Predicate)
 {
@@ -91,8 +130,11 @@ static void RemoveIndicatedActors(UFortControllerComponent_IndicatedActorManagem
     }
 }
 
-static void AddIndicatedActors(UFortControllerComponent_IndicatedActorManagement* ManagementComponent, const TArray<AActor*>& SortedActors, const FIndicatedActorData& IndicatedActorData, float Now)
+static void AddIndicatedActors(UFortControllerComponent_IndicatedActorManagement* ManagementComponent, const TArray<AActor*>& SortedActors, const FIndicatedActorData& IndicatedActorData, float Now,
+    bool bAllowOwningPlayer)
 {
+    AController* Controller = Cast<AController>(ManagementComponent->GetOwner());
+    AActor* OwningPawn = Controller ? Controller->GetPawn() : nullptr;
     UScriptStruct* DataStruct = FIndicatedActorData::StaticStruct();
     FIndicatedActorInfoArray* DeferredList = ManagementComponent->GetDeferredIndicatedActorList();
     const float StepTime = IndicatedActorData.StepTime;
@@ -101,7 +143,7 @@ static void AddIndicatedActors(UFortControllerComponent_IndicatedActorManagement
     for (int32_t Index = 0; Index < SortedActors.Num(); ++Index)
     {
         AActor* Actor = SortedActors[Index];
-        if (!Actor)
+        if (!Actor || (!bAllowOwningPlayer && Actor == OwningPawn))
         {
             continue;
         }
@@ -129,7 +171,7 @@ static void AddIndicatedActors(UFortControllerComponent_IndicatedActorManagement
     }
 }
 
-void UFortControllerComponent_IndicatedActorManagement::AddActorsToIndicatedList(TArray<AActor*>& IndicatedActors, const FIndicatedActorData& IndicatedActorData)
+void UFortControllerComponent_IndicatedActorManagement::AddActorsToIndicatedList(TArray<AActor*>& IndicatedActors, const FIndicatedActorData& IndicatedActorData, bool bAllowOwningPlayer)
 {
 #if WITH_SERVER_CODE
     // Best guess at the stripped body (12.00's exec 0x25CD970 keeps only the parameters). The tick times entries with
@@ -155,20 +197,21 @@ void UFortControllerComponent_IndicatedActorManagement::AddActorsToIndicatedList
         });
     }
     const float Now = World->GetTimeSeconds();
-    AddIndicatedActors(this, IndicatedActors, IndicatedActorData, Now);
+    AddIndicatedActors(this, IndicatedActors, IndicatedActorData, Now, bAllowOwningPlayer);
     // The tick's bIncludeSquad branch (stripped) would have copied deferred entries to the squad as they start; the
-    // squad gets its copies here instead, at the same times. 12.21's ShareActorWith (SquadOnTeam or AllTeam) shares
-    // with the squad too: best guess for AllTeam, as a Battle Royale team is the squad.
-    if (IndicatedActorData.bIncludeSquad || IndicatedActorData.ShareActorWith != 0)
+    // squad gets its copies here instead, at the same times. 12.21+ has ShareActorWith in its place.
+    const TArray<UFortControllerComponent_IndicatedActorManagement*> SharedComponents = IndicatedActorData.bIncludeSquad ? GetSquadComponents(this)
+        : GetSharedComponents(this, IndicatedActorData.ShareActorWith);
+    if (SharedComponents.Num() > 0)
     {
         FStructOnScope SquadData(FIndicatedActorData::StaticStruct());
         FIndicatedActorData& Data = *reinterpret_cast<FIndicatedActorData*>(SquadData.GetStructMemory());
         FIndicatedActorData::StaticStruct()->CopyScriptStruct(&Data, &IndicatedActorData);
         Data.bIncludeSquad = false;
         Data.ShareActorWith = 0;
-        for (UFortControllerComponent_IndicatedActorManagement* Component : GetSquadComponents(this))
+        for (UFortControllerComponent_IndicatedActorManagement* Component : SharedComponents)
         {
-            AddIndicatedActors(Component, IndicatedActors, Data, Now);
+            AddIndicatedActors(Component, IndicatedActors, Data, Now, bAllowOwningPlayer);
         }
     }
 #endif
@@ -330,12 +373,13 @@ void UFortControllerComponent_IndicatedActorManagement::AddActorsToStenciledList
     Resolved.EnemyStencilIndex = StencilIndexOf(Collection, Resolved.EnemyStencilName);
     const float Now = World->GetTimeSeconds();
     AddStenciledActors(this, StenciledActors, Resolved, Now);
-    // The tick's ShareActorWith branch is stripped to a GroupIdentifier copy; the squad gets its copies here, at the same
-    // times (AllTeam as the squad, as for the indicated actors).
-    if (Resolved.ShareActorWith != 0)
+    // The tick's ShareActorWith branch is stripped to a GroupIdentifier copy; the squad or team gets its copies here,
+    // at the same times.
+    const TArray<UFortControllerComponent_IndicatedActorManagement*> SharedComponents = GetSharedComponents(this, Resolved.ShareActorWith);
+    if (SharedComponents.Num() > 0)
     {
         Resolved.ShareActorWith = 0;
-        for (UFortControllerComponent_IndicatedActorManagement* Component : GetSquadComponents(this))
+        for (UFortControllerComponent_IndicatedActorManagement* Component : SharedComponents)
         {
             AddStenciledActors(Component, StenciledActors, Resolved, Now);
         }
@@ -380,6 +424,123 @@ void UFortControllerComponent_IndicatedActorManagement::RemoveGroupFromStenciled
 #endif
 }
 
+// Moves a deferred list's started entries into the replicated one, as 14.30's tick (0x23F8E40) does.
+template <class ArrayType, class EntryType, class DataType>
+static int32_t MoveStartedEntries(ArrayType& List, ArrayType& DeferredList, float Now)
+{
+    TStructArray<EntryType>& Entries = List.Entries;
+    TStructArray<EntryType>& DeferredEntries = DeferredList.Entries;
+    int32_t Moved = 0;
+    for (int32_t Index = 0; Index < DeferredEntries.Num();)
+    {
+        EntryType& Deferred = DeferredEntries[Index];
+        if (static_cast<float>(Deferred.StartTime) > Now)
+        {
+            ++Index;
+            continue;
+        }
+        EntryType& Entry = Entries.AddDefaulted();
+        Entry.Actor = static_cast<AActor*>(Deferred.Actor);
+        Entry.StartTime = static_cast<float>(Deferred.StartTime);
+        Entry.EndTime = static_cast<float>(Deferred.EndTime);
+        DataType& Data = Entry.Data;
+        const DataType& DeferredData = Deferred.Data;
+        DataType::StaticStruct()->CopyScriptStruct(&Data, &DeferredData);
+        List.MarkItemDirty(Entry);
+        DeferredEntries.RemoveAt(Index);
+        ++Moved;
+    }
+    return Moved;
+}
+
+void UFortControllerComponent_IndicatedActorManagement::TickComponent()
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = GetWorld();
+    AActor* const Owner = GetOwner();
+    if (!World || !Owner || Owner->Role != ROLE_Authority)
+    {
+        return;
+    }
+    const float Now = World->GetTimeSeconds();
+    FIndicatedActorInfoArray* const DeferredIndicated = GetDeferredIndicatedActorList();
+    FStenciledActorInfoArray* const DeferredStenciled = HasStenciledActorList() ? GetDeferredStenciledActorList() : nullptr;
+    const int32_t Indicated = DeferredIndicated ? MoveStartedEntries<FIndicatedActorInfoArray, FIndicatedActorInfoEntry, FIndicatedActorData>(GetMember_IndicatedActorList(), *DeferredIndicated, Now) : 0;
+    const int32_t Stenciled = DeferredStenciled ? MoveStartedEntries<FStenciledActorInfoArray, FStenciledActorInfoEntry, FStenciledActorData>(GetMember_StenciledActorList(), *DeferredStenciled, Now) : 0;
+    if (Indicated > 0 || Stenciled > 0)
+    {
+        Owner->ForceNetUpdate();
+        UE_LOG(LogFort, Log, TEXT("IndicatedActorManagement: %s is shown %d deferred icon(s) and %d outline(s)"), *Owner->GetName(), Indicated, Stenciled);
+    }
+#endif
+}
+
+void UFortControllerComponent_IndicatedActorManagement::TickComponentHK(UFortControllerComponent_IndicatedActorManagement* This, float DeltaTime, int32_t TickType, void* ThisTickFunction)
+{
+    // First: the build's own body throws the started entries away.
+    This->TickComponent();
+    TickComponentOG(This, DeltaTime, TickType, ThisTickFunction);
+}
+
+void UFortControllerComponent_IndicatedActorManagement::HookTickComponent()
+{
+#if WITH_SERVER_CODE
+    // The tick is the virtual that reads both lists' Entries. One that moves the started entries comes back to
+    // IndicatedActorList's after it has read the deferred ones (12.00 to 14.30: 0x1B0BC20, 0x23F8E40); 14.40's (0x24390C0,
+    // slot 0x69) and 14.50's (0x24334D0) never do.
+    UFortControllerComponent_IndicatedActorManagement* const Default = static_cast<UFortControllerComponent_IndicatedActorManagement*>(StaticClass()->GetDefaultObject(false));
+    FIndicatedActorInfoArray* const DeferredList = Default ? Default->GetDeferredIndicatedActorList() : nullptr;
+    if (!DeferredList || TickComponentOG)
+    {
+        return;
+    }
+    TStructArray<FIndicatedActorInfoEntry>& Entries = Default->GetMember_IndicatedActorList().Entries;
+    TStructArray<FIndicatedActorInfoEntry>& DeferredEntries = DeferredList->Entries;
+    const int32_t EntriesOffset = static_cast<int32_t>(reinterpret_cast<uint8_t*>(&Entries) - reinterpret_cast<uint8_t*>(Default));
+    const int32_t DeferredEntriesOffset = static_cast<int32_t>(reinterpret_cast<uint8_t*>(&DeferredEntries) - reinterpret_cast<uint8_t*>(Default));
+    void** const VTable = *reinterpret_cast<void***>(Default);
+    for (int32_t Index = 0x40; Index < 0x80; ++Index)
+    {
+        const uintptr_t Function = Finder::Unthunk(reinterpret_cast<uintptr_t>(VTable[Index]));
+        if (Function < Finder::TextBegin() || Function >= Finder::TextEnd())
+        {
+            continue;
+        }
+        uintptr_t FirstEntries = 0;
+        uintptr_t LastEntries = 0;
+        uintptr_t FirstDeferred = 0;
+        for (const auto& [Begin, End] : Finder::FunctionChunks(Function))
+        {
+            for (uintptr_t Address = Begin; Address + sizeof(int32_t) <= End; ++Address)
+            {
+                const int32_t Value = *reinterpret_cast<const int32_t*>(Address);
+                if (Value == EntriesOffset)
+                {
+                    FirstEntries = FirstEntries ? FMath::Min(FirstEntries, Address) : Address;
+                    LastEntries = FMath::Max(LastEntries, Address);
+                }
+                else if (Value == DeferredEntriesOffset)
+                {
+                    FirstDeferred = FirstDeferred ? FMath::Min(FirstDeferred, Address) : Address;
+                }
+            }
+        }
+        if (!FirstEntries || !FirstDeferred)
+        {
+            continue;
+        }
+        if (FirstEntries < FirstDeferred && LastEntries < FirstDeferred)
+        {
+            TickComponentOG = reinterpret_cast<decltype(TickComponentOG)>(VTable[Index]);
+            Hooks::SwapVTable(L"UFortControllerComponent_IndicatedActorManagement::TickComponent", VTable, Index, reinterpret_cast<void*>(&TickComponentHK));
+            UE_LOG(LogFort, Log, TEXT("Finder: UFortControllerComponent_IndicatedActorManagement::TickComponent (slot 0x%X) no longer shows deferred entries, restored"), Index);
+        }
+        return;
+    }
+    UE_LOG(LogFort, Warning, TEXT("Finder: UFortControllerComponent_IndicatedActorManagement::TickComponent not found"));
+#endif
+}
+
 DEFINE_FUNCTION(UFortControllerComponent_IndicatedActorManagement::execAddActorsToIndicatedList)
 {
     // IndicatedActors is a reference parameter: Blueprint bytecode steps a copy of it into the array (a ProcessEvent
@@ -395,9 +556,26 @@ DEFINE_FUNCTION(UFortControllerComponent_IndicatedActorManagement::execAddActors
     {
         P_GET_UBOOL(Z_Param_bAddAsUnique);
     }
+    // 13.20 (CL-13777676) adds bool bAllowOwningPlayer, read from its name: false leaves a player's own pawn out of what they are shown.
+    // BGA_Athena_PurpleMouse_Jumper passes false with every pawn in its blast, its Instigator's among them;
+    // GA_ApplyMarkerOnFire, which can mark the shooter, passes a variable (default true). Older builds have no such filter.
+    bool bAllowOwningPlayer = true;
+    static const bool bTakesAllowOwningPlayer = FindStaticFunction_AddActorsToIndicatedList()->FindPropertyByName(FName(L"bAllowOwningPlayer", FNAME_Find)) != nullptr;
+    if (bTakesAllowOwningPlayer)
+    {
+        P_GET_UBOOL(Z_Param_bAllowOwningPlayer);
+        bAllowOwningPlayer = Z_Param_bAllowOwningPlayer;
+    }
+    // 14.30 (CL-14456520) adds bool bReplaceExistingEntry; Core's add always replaces an actor's entry, so it is only stepped.
+    static const bool bTakesReplaceExistingEntry = FindStaticFunction_AddActorsToIndicatedList()->FindPropertyByName(FName(L"bReplaceExistingEntry", FNAME_Find)) != nullptr;
+    if (bTakesReplaceExistingEntry)
+    {
+        P_GET_UBOOL(Z_Param_bReplaceExistingEntry);
+    }
     P_FINISH;
     P_NATIVE_BEGIN;
-    static_cast<UFortControllerComponent_IndicatedActorManagement*>(Context)->AddActorsToIndicatedList(Z_Param_IndicatedActors, *reinterpret_cast<const FIndicatedActorData*>(Z_Param_IndicatedActorData.GetStructMemory()));
+    static_cast<UFortControllerComponent_IndicatedActorManagement*>(Context)->AddActorsToIndicatedList(Z_Param_IndicatedActors, *reinterpret_cast<const FIndicatedActorData*>(Z_Param_IndicatedActorData.GetStructMemory()),
+        bAllowOwningPlayer);
     P_NATIVE_END;
 }
 
@@ -443,6 +621,11 @@ DEFINE_FUNCTION(UFortControllerComponent_IndicatedActorManagement::execAddActors
     P_STACK.StepCompiledIn<UStructProperty>(Z_Param_Data.GetStructMemory());
     // Core's add already replaces an actor's entry, so the list stays unique either way.
     P_GET_UBOOL(Z_Param_bAddAsUnique);
+    static const bool bTakesReplaceExistingEntry = FindStaticFunction_AddActorsToStenciledList()->FindPropertyByName(FName(L"bReplaceExistingEntry", FNAME_Find)) != nullptr;
+    if (bTakesReplaceExistingEntry)
+    {
+        P_GET_UBOOL(Z_Param_bReplaceExistingEntry);
+    }
     P_FINISH;
     P_NATIVE_BEGIN;
     static_cast<UFortControllerComponent_IndicatedActorManagement*>(Context)->AddActorsToStenciledList(Z_Param_StenciledActors, *reinterpret_cast<const FStenciledActorData*>(Z_Param_Data.GetStructMemory()));
@@ -489,6 +672,7 @@ void UFortControllerComponent_IndicatedActorManagement::HookNatives()
     AddActors->SetNativeFunc(&execAddActorsToIndicatedList);
     RemoveActor->SetNativeFunc(&execRemoveActorFromIndicatedList);
     RemoveGroup->SetNativeFunc(&execRemoveGroupFromIndicatedList);
+    HookTickComponent();
     const UFortControllerComponent_IndicatedActorManagement* Default = static_cast<const UFortControllerComponent_IndicatedActorManagement*>(StaticClass()->GetDefaultObject());
     UE_LOG(LogFort, Log, TEXT("Hook UFortControllerComponent_IndicatedActorManagement: AddActorsToIndicatedList, RemoveActorFromIndicatedList, RemoveGroupFromIndicatedList natives%s"),
         Default && Default->GetDeferredIndicatedActorList() ? L"" : L" (no deferred list: every entry starts at once)");

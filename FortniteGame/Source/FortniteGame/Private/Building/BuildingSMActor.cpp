@@ -34,6 +34,7 @@
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectIterator.h"
+#include "Vehicles/FortCharacterVehicle_Ostrich.h"
 
 #include <vector>
 
@@ -153,10 +154,10 @@ void ABuildingSMActor::PostUpdate(EFortBuildingPersistentState State, FFortBuild
 #endif
 }
 
-float& ABuildingSMActor::ResourceRemainder()
+static float& ResourceRemainder(ABuildingSMActor* Building)
 {
     // The fraction of a resource left over from the last hit: the native float after MaxResourcesToSpawn.
-    return *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(&GetMember_MaxResourcesToSpawn()) + sizeof(int32_t));
+    return *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(&Building->GetMember_MaxResourcesToSpawn()) + sizeof(int32_t));
 }
 
 bool ABuildingSMActor::ResolveHarvest()
@@ -181,33 +182,33 @@ bool ABuildingSMActor::ResolveLootQuota()
     return Natives::ABuildingSMActor_GetMaximumQuotaLevelBoundIndex >= 0 || Finder::ResolveLootQuotaLive(Member_MaximumQuotaLevelBound.GetOffsetChecked());
 }
 
-void* ABuildingSMActor::GetQuotaFunction(int32_t SlotFromBound)
+static void* GetQuotaFunction(ABuildingSMActor* Building, int32_t SlotFromBound)
 {
-    if (!ResolveLootQuota())
+    if (!ABuildingSMActor::ResolveLootQuota())
     {
         return nullptr;
     }
-    return (*reinterpret_cast<void***>(this))[Natives::ABuildingSMActor_GetMaximumQuotaLevelBoundIndex + SlotFromBound];
+    return (*reinterpret_cast<void***>(Building))[Natives::ABuildingSMActor_GetMaximumQuotaLevelBoundIndex + SlotFromBound];
 }
 
 const FName& ABuildingSMActor::GetQuotaLootTierGroup()
 {
     using FGetQuotaLootTierGroup = const FName* (*)(ABuildingSMActor* This);
-    void* Function = GetQuotaFunction(-2);
+    void* Function = GetQuotaFunction(this, -2);
     return Function ? *reinterpret_cast<FGetQuotaLootTierGroup>(Function)(this) : DestructionLootTierGroup;
 }
 
 bool ABuildingSMActor::CanSpawnAtLowerQuotaLevels()
 {
     using FCanSpawnAtLowerQuotaLevels = bool (*)(ABuildingSMActor* This);
-    void* Function = GetQuotaFunction(-1);
+    void* Function = GetQuotaFunction(this, -1);
     return Function ? reinterpret_cast<FCanSpawnAtLowerQuotaLevels>(Function)(this) : bCanSpawnAtLowerQuotaLevels;
 }
 
 ELootQuotaLevel ABuildingSMActor::GetMaximumQuotaLevelBound()
 {
     using FGetMaximumQuotaLevelBound = uint8_t* (*)(ABuildingSMActor* This, uint8_t* OutLevel);
-    void* Function = GetQuotaFunction(0);
+    void* Function = GetQuotaFunction(this, 0);
     uint8_t Level = MaximumQuotaLevelBound;
     if (Function)
     {
@@ -219,7 +220,7 @@ ELootQuotaLevel ABuildingSMActor::GetMaximumQuotaLevelBound()
 void ABuildingSMActor::SetChosenQuotaInfo(const FName& LootTierKey, int32_t LootTier)
 {
     using FSetChosenQuotaInfo = void (*)(ABuildingSMActor* This, const FName* LootTierKey, int32_t LootTier);
-    if (void* Function = GetQuotaFunction(1))
+    if (void* Function = GetQuotaFunction(this, 1))
     {
         reinterpret_cast<FSetChosenQuotaInfo>(Function)(this, &LootTierKey, LootTier);
     }
@@ -228,7 +229,7 @@ void ABuildingSMActor::SetChosenQuotaInfo(const FName& LootTierKey, int32_t Loot
 void ABuildingSMActor::OnQuotaNotChosen()
 {
     using FOnQuotaNotChosen = void (*)(ABuildingSMActor* This);
-    if (void* Function = GetQuotaFunction(3))
+    if (void* Function = GetQuotaFunction(this, 3))
     {
         reinterpret_cast<FOnQuotaNotChosen>(Function)(this);
     }
@@ -247,6 +248,29 @@ static void SendHarvestStatEvent(AFortPlayerController* PlayerController, UFortW
     }
 }
 #endif
+
+void ABuildingSMActor::GiveResourcesToPlayer(AFortPlayerController* PlayerController, UFortWorldItemDefinition* ResourceItem, int32_t ResourceCount, bool bDestroyed, bool bJustHitWeakspot)
+{
+#if WITH_SERVER_CODE
+    UFortKismetLibrary::K2_GiveItemToPlayer(PlayerController, ResourceItem, ResourceCount, false);
+    AFortPlayerStateZone* PlayerState = Cast<AFortPlayerStateZone>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerController->PlayerState)));
+    const uint8_t StatType = UFortResourceItemDefinition::GetAccumulatingStatType(ResourceItem);
+    if (OwnerPersistentID == -1 && PlayerState && StatType != EFortReplicatedStat::GetNone())
+    {
+        PlayerState->ModifyStat(EFortReplicatedStat{ StatType }, ResourceCount, ResourceCount, GetCentroid());
+    }
+    PlayerController->ClientReportDamagedResourceBuilding(this, EFortResourceType{ static_cast<uint8_t>(ResourceType) }, ResourceCount, bDestroyed, bJustHitWeakspot);
+    SendHarvestStatEvent(PlayerController, ResourceItem, ResourceCount);
+#endif
+}
+
+void ABuildingSMActor::GiveResourcesToPlayerHK(ABuildingSMActor* This, AFortPlayerController* PlayerController, FFortItemEntry* ItemEntry, bool bDestroyed, bool bJustHitWeakspot, bool, UFortResourceItemDefinition* ResourceItemDefinition, uint8_t, int32_t ResourceCount, int32_t)
+{
+    if (PlayerController && ResourceItemDefinition && ResourceCount > 0)
+    {
+        This->GiveResourcesToPlayer(PlayerController, ResourceItemDefinition, ResourceCount, bDestroyed, bJustHitWeakspot);
+    }
+}
 
 void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Damage, bool bJustHitWeakspot)
 {
@@ -327,9 +351,9 @@ void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Da
             GameState->AdjustResourcesEarned(InstigatorPawn, Amount);
             bEarnsResources = Amount > 0.0f;
         }
-        Amount += ResourceRemainder();
+        Amount += ResourceRemainder(this);
         ResourceCount = static_cast<int32_t>(Amount);
-        ResourceRemainder() = Amount - static_cast<float>(ResourceCount);
+        ResourceRemainder(this) = Amount - static_cast<float>(ResourceCount);
     }
 
     UWorld* World = GetWorld();
@@ -382,7 +406,7 @@ void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Da
                 {
                     const FVector Direction = UKismetMathLibrary::RandomUnitVectorInCone(FVector(0.0f, 0.0f, 1.0f), 0.2617994f);
                     // Staggered by 0.3 s per drop from the first, computed in double as the native does.
-                    const float FlyTime = static_cast<float>(static_cast<double>(AFortPickup::CalculateItemFlyTime()) + static_cast<double>(Index + 1) * 0.3);
+                    const float FlyTime = static_cast<float>(static_cast<double>(Pickup->GetFlyTime()) + static_cast<double>(Index + 1) * 0.3);
                     Pickup->SetPickupTarget(InstigatorPawn, FlyTime, Direction, true);
                 }
                 EntryStruct->DestroyStruct(Entry);
@@ -397,15 +421,21 @@ void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Da
     }
     else if (ResourceCount > 0 && AthenaGameMode)
     {
-        UFortKismetLibrary::K2_GiveItemToPlayer(PlayerController, ResourceItem, ResourceCount, false);
-        AFortPlayerStateZone* PlayerState = Cast<AFortPlayerStateZone>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerController->PlayerState)));
-        const uint8_t StatType = UFortResourceItemDefinition::GetAccumulatingStatType(ResourceItem);
-        if (OwnerPersistentID == -1 && PlayerState && StatType != EFortReplicatedStat::GetNone())
+        bool bShared = false;
+        if (AFortCharacterVehicle_Ostrich* const Vehicle = Cast<AFortCharacterVehicle_Ostrich>(InstigatorPawn))
         {
-            PlayerState->ModifyStat(EFortReplicatedStat{ StatType }, ResourceCount, ResourceCount, GetCentroid());
+            // Until 10.20 a B.R.U.T.E.'s stomp and dash harvest: best guess, for both riders.
+            TArray<uint8_t> EntryStorage;
+            EntryStorage.AddZeroed(static_cast<int32_t>(EntryStruct->GetStructureSize()));
+            FFortItemEntry* const Entry = reinterpret_cast<FFortItemEntry*>(EntryStorage.GetData());
+            FFortItemEntry::Construct(Entry, ResourceItem, ResourceCount, 0);
+            bShared = Vehicle->AttemptShareInventoryWithAllSeats(this, Entry, bDestroyed, bJustHitWeakspot, Cast<UFortResourceItemDefinition>(ResourceItem), Resource);
+            EntryStruct->DestroyStruct(Entry);
         }
-        PlayerController->ClientReportDamagedResourceBuilding(this, EFortResourceType{ Resource }, ResourceCount, bDestroyed, bJustHitWeakspot);
-        SendHarvestStatEvent(PlayerController, ResourceItem, ResourceCount);
+        if (!bShared)
+        {
+            GiveResourcesToPlayer(PlayerController, ResourceItem, ResourceCount, bDestroyed, bJustHitWeakspot);
+        }
     }
     else if (ResourceCount > 0)
     {
@@ -427,7 +457,7 @@ void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Da
                 }
             }
             const FVector Direction = UKismetMathLibrary::RandomUnitVector();
-            Pickup->SetPickupTarget(InstigatorPawn, AFortPickup::CalculateItemFlyTime(), Direction, true);
+            Pickup->SetPickupTarget(InstigatorPawn, Pickup->GetFlyTime(), Direction, true);
             PlayerController->ClientReportDamagedResourceBuilding(this, EFortResourceType{ Resource }, ResourceCount, bDestroyed, bJustHitWeakspot);
             SendHarvestStatEvent(PlayerController, ResourceItem, ResourceCount);
         }
@@ -436,9 +466,37 @@ void ABuildingSMActor::AttemptSpawnResources(AFortPawn* InstigatorPawn, float Da
 #endif
 }
 
+int32_t ABuildingSMActor::FindDestructionLootTier()
+{
+    const FName LootTierKey = DestructionLootTierKey;
+    return LootTierKey.IsNone() ? -1 : UFortLootTier::FindLootTierFromKey(LootTierKey);
+}
+
+DEFINE_FUNCTION(ABuildingSMActor::execFindDestructionLootTier)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    *static_cast<int32_t*>(RESULT_PARAM) = reinterpret_cast<ABuildingSMActor*>(Context)->FindDestructionLootTier();
+    P_NATIVE_END;
+}
+
+// mov eax, -1; ret
+static bool ReturnsNoLootTier(uintptr_t Function)
+{
+    return Finder::BodyIs(Function, { 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3 });
+}
+
 void ABuildingSMActor::HookVTables()
 {
     HookPostLevelSaveSpawnCleanup();
+
+    // 14.30's exec (0x2F0FA30) calls the shared return -1. Clip's High Caliber Harvest (GA_Perk_H_DeadDrop_T01_C) asks it
+    // for the tier of the ore vein it broke, to pay the same ore again.
+    if (UFunction* const FindTier = FindStaticFunction_FindDestructionLootTier(); FindTier && Finder::StrippedBodyCall(FindTier, &ReturnsNoLootTier))
+    {
+        FindTier->SetNativeFunc(&execFindDestructionLootTier);
+        UE_LOG(LogFortBuilding, Log, TEXT("Finder: ABuildingSMActor::FindDestructionLootTier is stripped, restored"));
+    }
 
     // 1.2: the resource spawn every building inherits is the shared empty function.
     if (Natives::ABuildingSMActor_AttemptSpawnResourcesIndex >= 0 || ResolveHarvest())

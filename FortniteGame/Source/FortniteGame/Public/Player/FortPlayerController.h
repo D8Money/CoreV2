@@ -23,6 +23,7 @@ class APawn;
 class IFortInventoryOwnerInterface;
 class AFortQuickBars;
 class AFortSprayDecalInstance;
+class UFortControllerComponent_Collections;
 class UFortHero;
 class UFortItem;
 class UFortItemDefinition;
@@ -31,6 +32,7 @@ class UFortMinigameManager;
 class UFortMontageItemDefinitionBase;
 class UFortPersonalVehicleItem;
 class UFortQuestManager;
+class EFortCollectedVariantClientUpdate;
 class ESubGame;
 class EFortResourceType;
 class EStatMod;
@@ -38,7 +40,9 @@ class UFortRegisteredPlayerInfo;
 class UFortSchematicItem;
 class UAthenaSprayItemDefinition;
 class UFortWorldItem;
+class UMcpProfile;
 class UStatManager;
+struct FFortMcpCollectedItemProperties;
 struct FFortItemEntry;
 struct FGameplayTagContainer;
 struct FFortPickupTossOverrideData;
@@ -91,6 +95,12 @@ public:
     uint32_t GetActionId() const;
 };
 
+class EFortDelayedQuickBarAction
+{
+    DefineUnrealEnum(EFortDelayedQuickBarAction, FortniteGame)
+    DefineUEnumValue(Add)
+};
+
 // 8.00 (CL-5203069) on: the fast array DelayedQuickBarActions became (Items holds the queue).
 struct FDelayedQuickBarActionContainer : public FFastArraySerializer
 {
@@ -133,12 +143,16 @@ public:
     // Destroyed 0x12B8B90), before APlayerController::Destroyed's PawnLeavingGame kills the pawn.
     DefineBitfieldUProperty(bIsDisconnecting)
     bool IsDisconnecting() const { return Member_bIsDisconnecting.IsAvailable() && bIsDisconnecting; }
+    // Set by OnReadyToStartMatch (ServerReadyToStartMatch): the player's client is ready for its pawn.
+    DefineBitfieldUProperty(bReadyToStartMatch)
+    static bool HasReadyToStartMatch() { return Member_bReadyToStartMatch.IsAvailable(); }
     DefineUProperty(AFortInventory*, WorldInventory)
     DefineUProperty(AFortInventory*, OutpostInventory)
     DefineUProperty(AFortPawn*, MyFortPawn)
     // 7.30+: broadcast with the new pawn as the player possesses it (the minigame's OnPlayerPawnPossessed and
     // PutPlayerIntoStasis, Athena_PlayerController's ReactToPawnPossession for the Creative devices).
     DefineUProperty(FMulticastScriptDelegate, OnPlayerPawnPossessed)
+    static bool HasOnPlayerPawnPossessed() { return Member_OnPlayerPawnPossessed.IsAvailable(); }
     // From 7.00: the player's creative profile on the server, copied from their registration (UFortRegisteredPlayerInfo
     // +0x108 on 7.00, 0x12AB7FF), which ServerLoadPlotForPortal finds their plot items in.
     DefineUProperty(UObject*, CreativeModeProfile)
@@ -149,6 +163,11 @@ public:
     // The player's gameplay stats (SelfRevives, RevivesFromTeammate, TeammateRevives, the damage, shots, distance and
     // materials the end-of-match screen shows, ...).
     DefineUProperty(UStatManager*, StatManager)
+    // 13.30+: the player's collections, and the profile that has them.
+    DefineUProperty(UFortControllerComponent_Collections*, CollectionsComponent)
+    static bool HasCollectionsComponent() { return StaticClass() && Member_CollectionsComponent.IsAvailable(); }
+    DefineUProperty(UMcpProfile*, CollectionsMcpProfile)
+    static bool HasCollectionsMcpProfile() { return StaticClass() && Member_CollectionsMcpProfile.IsAvailable(); }
     // CraftFree's flag, replicated: crafting costs nothing.
     DefineBitfieldUProperty(bCraftFree)
     static bool HasCraftFreeFlag() { return Member_bCraftFree.IsAvailable(); }
@@ -183,10 +202,14 @@ public:
     DefineUProperty(TAssetPtr<UObject>, StartRepairSound)
     // The building material (EFortResourceType) and level (EFortResourceLevel, 0-based) this machine's build tool places,
     // and the class it places. Transient and not replicated: the client picks the class it sends in
-    // ServerCreateBuildingActor, so the game's BuildWith only changes the pieces of the machine it runs on.
+    // ServerCreateBuildingActor, so the game's BuildWith only changes the pieces of the machine it runs on. A build with
+    // ServerOnMaterialSelection (10.40 has it, 7.40 doesn't) sends the server the material and level as the player changes them.
     DefineUProperty(uint8_t, CurrentResourceType)
     DefineUProperty(uint8_t, CurrentResourceLevel)
     DefineUProperty(UClass*, CurrentBuildableClass)
+    // The building piece the player has in edit mode, on their client; null once they leave it.
+    DefineUProperty(ABuildingSMActor*, EditBuildingActor)
+    static bool HasEditBuildingActor() { return Member_EditBuildingActor.IsAvailable(); }
     // 4.0: the player's sprays still on the map, oldest first (fort.NumSpraysAlivePerPlayer of them at most).
     DefineUProperty(TArray<AFortSprayDecalInstance*>, ActiveSprayInstances)
     // 5.0: the player's toys still on the map, oldest first (fort.NumToysAlivePerPlayer of them at most), and how many
@@ -220,6 +243,9 @@ public:
     DefineUFunction(TossSpecificItem)
     // From 5.10 (CL-4240749): the inventory's quick bar slotting puts a stack onto a slot that holds the same item.
     DefineUFunction(ServerCombineInventoryItems)
+    // The player's collections (14.00's fish): the server RPC for a kind the player has looked at, and the client's copy.
+    DefineUFunction(MarkCollectionItemSeen)
+    DefineUFunction(UpdateClientCollection)
     DefineUFunction(ServerRemoveInventoryStateValue)
     DefineUFunction(ServerSpotActor)
     DefineUFunction(ServerDisassembleInventoryItem)
@@ -238,6 +264,9 @@ public:
     DefineUFunction(Cheat)
     DefineUFunction(ServerCheat)
     DefineUFunction(ServerReturnToMainMenu)
+    // Creative: a device's options and channels, picked in its menu.
+    DefineUFunction(ServerUpdateActorOptions)
+    DefineUFunction(ServerUpdateMessageComponents)
     // BlueprintCallable. Called on the server, it runs ServerReturnToMainMenu there (10.40 0x19C4BE0 ends in its ProcessEvent).
     DefineUFunction(ReturnToMainMenu)
     // Suicide's RPC: the exec Suicide (BlueprintCallable) sends it while the controller is in the Playing state.
@@ -254,6 +283,7 @@ public:
     DefineUFunction(ServerEndEditingBuildingActor)
     DefineUFunction(ServerRepairBuildingActor)
     DefineUFunction(ServerUpgradeBuildingActor)
+    DefineUFunction(ServerOnMaterialSelection)
     DefineUFunction(FortClientPlaySoundAtLocation)
     DefineUFunction(ClientFailedToBeginEditingBuildingActor)
     DefineUFunction(ServerPlayEmoteItem)
@@ -303,6 +333,9 @@ public:
     void ReconnectOutpostInventory(AFortInventory* InOutpostInventory);
     void GiveStartingItems(const TStructArray<FItemAndCount>& Items);
     void TryAddToQuickBar(UFortWorldItem* Item);
+    // 7.40: queues a change for the client's quickbars in DelayedQuickBarActions (the game's own, 0x13EB8B0). QuickBar
+    // Max_None lets the client pick the bar and slot (its TryAddToQuickBar).
+    void AddDelayedQuickBarAction(EFortDelayedQuickBarAction Action, const UFortItem* Item, EFortQuickBars QuickBar, int32_t Slot);
     // 7.40 (CL-5046157), Save the World's quickbar layout with client-side quickbars: the client sends its layout when it
     // changes (HandleQuickBarChanged, 0x14082A0), and the server keeps it here and in the player's saved layout
     // (AFortWorldManager::UpdatePlayerQuickBarRecords). The _Implementation is stripped (slot 0x20F).
@@ -316,9 +349,10 @@ public:
     void ServerAcknowledgeDelayedQuickBarAction_Implementation(const TArray<uint16_t>& ProcessedActionIds);
     // 8.00 (CL-5203069) on: the ids are uint32 and the queue is the fast array container.
     void ServerAcknowledgeDelayedQuickBarAction_Implementation(const TArray<uint32_t>& ProcessedActionIds);
-    // 21.40 (slot 914) returns bool; the builds Core detours it on return void (1.7.2's AFortPlayerController 0x829740;
-    // its Athena override 0x44A7F0 calls it and returns nothing meaningful), so Core keeps their void.
-    void TrySetHeroImplementation(const UFortHero* NewHero, bool bSendToServer, bool bUnused);
+    // 21.40's signature (slot 914, 0x14ABB9AF0). 1.7.2's body (0x829740) returns void, but by 7.40 (+0x1439170) it
+    // returns whether the hero was set and AFortPlayerControllerAthena's override (+0xDB2BB0) reads that to set
+    // StrongMyHero, so the detour must hand the original's result back. On a void build the callers ignore it.
+    bool TrySetHeroImplementation(const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn);
     void ApplyHeroAbilityKitItems(const UFortHero* Hero);
     void ApplyHarvestingTool();
     void ServerExecuteInventoryItem_Implementation(FGuid ItemGuid);
@@ -326,11 +360,12 @@ public:
     void ServerSpawnInventoryDrop_Implementation(const FGuid& ItemGuid, int32_t Count, bool bTrash = false);
     // The stripped drop's body, Core's split of it: DropInventoryItem takes Count of the item out of the inventory and
     // tosses it, bIgnoreCanBeDropped skipping the definition's bCanBeDropped (cheat forcedrop); TossDropPickup is the
-    // part after the item has left the inventory, a pickup of DropEntry tossed from the pawn as the player's drop
+    // part after the item has left the inventory, a pickup of DropEntry tossed from the pawn as the player's drop, or the
+    // actor the item drops as (UFortItemEntryComponent::SpawnDroppedActor)
     // (cheat spawnpickup, which never puts the item in the inventory). A valid TossOverrideData sets the toss's
     // distance and cone (TossSpecificItem).
     bool DropInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bIgnoreCanBeDropped, const FFortPickupTossOverrideData* TossOverrideData = nullptr);
-    AFortPickup* TossDropPickup(const FFortItemEntry& DropEntry, const FFortPickupTossOverrideData* TossOverrideData = nullptr);
+    AActor* TossDropPickup(const FFortItemEntry& DropEntry, const FFortPickupTossOverrideData* TossOverrideData = nullptr);
     // A gadget with bDropAllOnEquip (4.1's Infinity Gauntlet) makes its taker drop everything else (#297): the pickup's
     // LocalOnAttemptInteract sends ServerDropAllItems(the gadget) before ServerHandlePickup, and the gadget's
     // ApplyGadgetData calls DropAllItems on the server. 4.1 strips both bodies.
@@ -339,14 +374,17 @@ public:
     void DropSpecificItem(const UFortItemDefinition* DropItemDef);
     void TossSpecificItem(const UFortItemDefinition* DropItemDef, const FFortPickupTossOverrideData& TossOverrideData);
     void ServerCombineInventoryItems_Implementation(FGuid TargetItemGuid, FGuid SourceItemGuid);
+    void MarkCollectionItemSeen_Implementation(const FString& CollectionType, const FString& Category, const FString& Variant);
+    void UpdateClientCollection(const FString& CollectionType, const FString& Category, const FFortMcpCollectedItemProperties& Properties, EFortCollectedVariantClientUpdate UpdateKind);
     // The game's own virtual (from 6.01, CL-4424678 slot 0x31D; the mutators' side of it is 21.40's
     // FortGameStateAthena_ShouldDropItem): whether the player's death drops an item of this definition, bShouldDrop
     // being what it would do otherwise. AFortPlayerController's returns that; AFortPlayerControllerAthena's (0xC26970)
     // asks the game state's active mutators, the first to override deciding (AFortAthenaMutator_ItemDropOverride,
     // 0xC78A90: its DropAllItemsOverride, else the one of the item's type, ForceDrop or ForceKeep, for ammo,
     // consumables, ingredients, Battle Royale gadgets, traps, weapons and resources). The death's item drop that called
-    // it is stripped, so Core's asks. bShouldDrop where the build has no such virtual.
-    bool ShouldDropItem(const UFortWorldItemDefinition* ItemDefinition, bool bShouldDrop);
+    // it is stripped, so Core's asks. bShouldDrop where the build has no such virtual. From 9.30 it also answers whether
+    // the item is destroyed (EAthenaLootDropOverride::ForceDestroy, ForceDestroyUnlessRespawning), which isn't a drop.
+    bool ShouldDropItem(const UFortWorldItemDefinition* ItemDefinition, bool bShouldDrop, bool& bOutShouldDestroy);
     void ServerSpotActor_Implementation(AActor* NewlySpottedActor);
     void ServerDisassembleInventoryItem_Implementation(const FGuid& ItemGuid);
     void ServerDisassembleInventoryItems_Implementation(const TArray<FGuid>& ItemGuids, const TArray<int32_t>& ItemCounts);
@@ -361,6 +399,9 @@ public:
     void ServerCreateBuildingActor_Implementation(const FBuildingClassData& BuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored);
     // 8.30 on: the same build, from the one FCreateBuildingActorData parameter.
     void ServerCreateBuildingActor_Implementation(const FCreateBuildingActorData& CreateBuildingData);
+    // 21.40's ServerCreateBuildingActorInternal, stripped where AFortGameMode::ProcessContestedBuildingRequests calls it.
+    static ABuildingSMActor* ServerCreateBuildingActorInternalHK(AFortPlayerController* This, const FBuildingClassData& BuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored,
+        float SyncKey, bool bIgnoreInteractBuildCheck, bool bIgnoreCost, bool bIgnoreBuildingValidity);
     // The piece ServerCreateBuildingActor_Implementation places, returned; 7.40's AFortDecoTool::ServerCreateBuildingAndSpawnDeco_
     // Implementation calls it for a trap's floor (Core's name: the build's call is into the stub, 21.40 has no name for it).
     // The bIgnore flags are a trap's (CreateBuildingActorHK), false for a piece the player builds.
@@ -373,6 +414,8 @@ public:
     void ServerEndEditingBuildingActor_Implementation(ABuildingSMActor* BuildingActorToStopEditing);
     void ServerRepairBuildingActor_Implementation(ABuildingSMActor* BuildingActorToRepair);
     void ServerUpgradeBuildingActor_Implementation(ABuildingActor* BuildingActorToUpgrade, int32_t NewUpgradeLevel);
+    // 10.40 has it, 7.40 doesn't. NewResourceLevel is 21.40's EFortResourceLevel::Type, a byte like CurrentResourceLevel.
+    void ServerOnMaterialSelection_Implementation(EFortResourceType NewResourceType, uint8_t NewResourceLevel);
     void FortClientPlaySoundAtLocation(UObject* Sound, const FVector& Location, float VolumeMultiplier, float PitchMultiplier);
     void ClientFailedToBeginEditingBuildingActor(ABuildingSMActor* BuildingActorToStopEditing);
     // Emotes (FortPlayerControllerEmote.cpp): 1.9 strips the emote RPC's play body; Core's follows 1.8.2's.
@@ -401,7 +444,12 @@ public:
     UFortPersonalVehicleItem* GetCurrentlySelectedPersonalVehicle() const;
     // bForceRemoval (3.2 added it to IFortInventoryOwnerInterface::RemoveInventoryItem) takes an item whose definition
     // persists it at 0 (UFortWorldItemDefinition::ShouldPersistInInventoryWhenFinalStackEmpty) out of the inventory too.
-    bool RemoveInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval = false);
+    // bForcePersistWhenEmpty (12.00) leaves a used up item in it at 0; bForceRemoval goes first.
+    bool RemoveInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval = false, bool bForcePersistWhenEmpty = false);
+    // 21.40's (0x14AB8A5B0, a return-0 stub there as in 10.40 to 12.50): takes AmountToRemove of the item's stack, all of
+    // it for a negative amount, and returns what it took. UFortKismetLibrary::K2_RemoveFortItemFromPlayer and
+    // UFortCreativeCostComponent::TakeWorldResourcesFromPlayer call it.
+    int32_t RemoveFortItemFromPlayer(const UFortItem* Item, int32_t AmountToRemove, bool bForceRemoval);
     AFortPickup* SpawnDropPickup(const FFortItemEntry& ItemEntry, const FVector* SpawnLocation, const FRotator* SpawnRotation);
     // 21.40's AFortPlayerController::EPawnDestructionReason.
     enum class EPawnDestructionReason : uint8_t
@@ -447,6 +495,8 @@ public:
     static ptrdiff_t QuickBarsOffset();
     static ptrdiff_t MyFortPawnOffset() { return Member_MyFortPawn.GetOffsetChecked(); }
     static bool ResolveDurability();
+    // The RPC 8.00 dropped; from there on Core restores the wear itself, for Save the World.
+    static bool HasServerModDurability();
 
     static void Hook();
     static void HookVTables();
@@ -465,8 +515,15 @@ public:
     // Client: Fortnite's push to talk key (PushToTalk, Y) talks through engine voice chat instead of Vivox, and with the
     // player's open microphone setting (3.0 on) the microphone is open while the server asks for it.
     static void HookVoice();
+    // Client, only with the launcher's Edit on Release or Reset on Release on (FCoreConfiguration).
+    static void HookEditActions();
     static void HookClientNatives();
 
+    // After the finders that read the two requests' natives (UFortActorOptionsComponent::HookCallSites,
+    // UFortGameplayMessageDispatcherComponent::HookMessageComponents). See the .cpp.
+    static void HookActorOptionsNatives();
+    DECLARE_FUNCTION(execServerUpdateActorOptions);
+    DECLARE_FUNCTION(execServerUpdateMessageComponents);
     DECLARE_FUNCTION(execActivateSlot);
     DECLARE_FUNCTION(execGivePlayerAmmo);
     DECLARE_FUNCTION(execDropSpecificItem);
@@ -480,6 +537,8 @@ public:
 
 private:
     static inline bool (*InitializeMcpProfileOG)(AFortPlayerController* This, const void* OnComplete) = nullptr;
+    // Whether the build's CanRestartPlayer refuses a pawn while the player's profiles are still being fetched.
+    static inline bool bMcpLoginBlocksRestart = false;
     static bool InitializeMcpProfileHK(AFortPlayerController* This, const void* OnComplete);
     static inline void (*PossessOG)(AFortPlayerController* This, APawn* InPawn) = nullptr;
     static inline void (*AthenaPossessOG)(AFortPlayerController* This, APawn* InPawn) = nullptr;
@@ -489,16 +548,20 @@ private:
     static inline TMap<void**, FPossessFunction> ZonePossessOGs;
     static void PossessHK(AFortPlayerController* This, APawn* InPawn);
     static bool ForceEquipValidWeaponHK(AFortPlayerController* This);
+    static void SetupInputComponentHK(AFortPlayerController* This);
     static void PushToTalkPressedHK(AFortPlayerController* This);
     static void PushToTalkReleasedHK(AFortPlayerController* This);
-    static inline void (*TrySetHeroImplementationOG)(AFortPlayerController* This, const UFortHero* NewHero, bool bSendToServer, bool bUnused) = nullptr;
-    static void TrySetHeroImplementationHK(AFortPlayerController* This, const UFortHero* NewHero, bool bSendToServer, bool bUnused);
+    static inline bool (*TrySetHeroImplementationOG)(AFortPlayerController* This, const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn) = nullptr;
+    static bool TrySetHeroImplementationHK(AFortPlayerController* This, const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn);
     static void ServerExecuteInventoryItem_ImplementationHK(AFortPlayerController* This, FGuid ItemGuid);
     static void ServerSpawnInventoryDrop_ImplementationHK(AFortPlayerController* This, const FGuid& ItemGuid, int32_t Count);
     static void ServerAttemptInventoryDrop_ImplementationHK(AFortPlayerController* This, const FGuid& ItemGuid, int32_t Count, bool bTrash);
     static void ServerDropAllItems_ImplementationHK(AFortPlayerController* This, const UFortItemDefinition* IgnoreItemDef);
+    // UFortGadgetItemDefinition::ApplyGadgetData's stripped DropAllItems call.
+    static void ApplyGadgetDataDropAllItemsCall(AFortPlayerController* This, UFortItemDefinition* IgnoreItemDef);
     // The FGuids by value: the caller's copies, passed by address.
     static void ServerCombineInventoryItems_ImplementationHK(AFortPlayerController* This, FGuid TargetItemGuid, FGuid SourceItemGuid);
+    static void MarkCollectionItemSeen_ImplementationHK(AFortPlayerController* This, const FString& CollectionType, const FString& Category, const FString& Variant);
     bool HasRequiredBuildingLevel(int32_t BuildingLevel, EFortResourceType ResourceType);
     static void ServerCreateBuildingActor_ImplementationHK(AFortPlayerController* This, const FBuildingClassData& BuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored);
     static void ServerCreateBuildingActor_ImplementationHK(AFortPlayerController* This, const FCreateBuildingActorData& CreateBuildingData);
@@ -509,6 +572,7 @@ private:
     static void ServerEndEditingBuildingActor_ImplementationHK(AFortPlayerController* This, ABuildingSMActor* BuildingActorToStopEditing);
     static void ServerRepairBuildingActor_ImplementationHK(AFortPlayerController* This, ABuildingSMActor* BuildingActorToRepair);
     static void ServerUpgradeBuildingActor_ImplementationHK(AFortPlayerController* This, ABuildingActor* BuildingActorToUpgrade, int32_t NewUpgradeLevel);
+    static void ServerOnMaterialSelection_ImplementationHK(AFortPlayerController* This, uint8_t NewResourceType, uint8_t NewResourceLevel);
     // EmoteRandomNumber is only there on 11.10+: older builds pass nothing in its register.
     static inline void (*ServerPlayEmoteItem_ImplementationOG)(AFortPlayerController* This, const UFortMontageItemDefinitionBase* EmoteAsset, float EmoteRandomNumber) = nullptr;
     static void ServerPlayEmoteItem_ImplementationHK(AFortPlayerController* This, const UFortMontageItemDefinitionBase* EmoteAsset, float EmoteRandomNumber);
@@ -519,8 +583,9 @@ private:
     static void ServerCheat_ImplementationHK(AFortPlayerController* This, const FString& Msg);
     static void ServerRemoveInventoryStateValue_ImplementationHK(AFortPlayerController* This, FGuid ItemGuid, EFortItemEntryState StateType);
     static inline void (*ServerRemoveInventoryStateValue_ImplementationOG)(AFortPlayerController* This, FGuid ItemGuid, EFortItemEntryState StateType) = nullptr;
-    static bool RemoveInventoryItemHK(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval);
-    static inline bool (*RemoveInventoryItemOG)(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval) = nullptr;
+    static bool RemoveInventoryItemHK(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval, bool bForcePersistWhenEmpty);
+    static int32_t RemoveFortItemFromPlayerHK(AFortPlayerController* This, const UFortItem* Item, int32_t AmountToRemove, bool bForceRemoval);
+    static inline bool (*RemoveInventoryItemOG)(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval, bool bForcePersistWhenEmpty) = nullptr;
     static bool ModDurabilityHK(void* InventoryOwner, const FGuid& ItemGuid, float DurabilityMod, bool bForceSet);
     static void ServerDisassembleInventoryItem_ImplementationHK(AFortPlayerController* This, const FGuid& ItemGuid);
     static void ServerDisassembleInventoryItems_ImplementationHK(AFortPlayerController* This, const TArray<FGuid>& ItemGuids, const TArray<int32_t>& ItemCounts);

@@ -1,21 +1,59 @@
 #pragma once
 
+#include "Abilities/FortAbilitySet.h"
+#include "Components/ActorComponent.h"
 #include "GameFramework/Actor.h"
 #include "GameplayAbilitySpec.h"
 #include "Misc/Guid.h"
+#include "UObject/Stack.h"
 
+class UAnimMontage;
 class UFortWeaponItemDefinition;
+
+// 14.10+.
+class EFortWeaponAbilityRemovalPolicy
+{
+    DefineUnrealEnum(EFortWeaponAbilityRemovalPolicy, FortniteGame)
+    DefineUEnumValue(Remove)
+    DefineUEnumValue(Persist)
+};
+
+class EFortWeaponAbilityRemovalReason
+{
+    DefineUnrealEnum(EFortWeaponAbilityRemovalReason, FortniteGame)
+    DefineUEnumValue(EndPlay)
+    DefineUEnumValue(Unequipped)
+};
+
+// 14.10+: a melee weapon's own abilities, given as it is equipped.
+class UFortAdvancedMeleeComponent : public UActorComponent
+{
+    DefineUnrealClass(UFortAdvancedMeleeComponent, FortniteGame)
+
+public:
+    DefineUProperty(TArray<FGameplayAbilitySpecHandle>, FightListHandles)
+    static bool HasFightListHandles() { return Member_FightListHandles.IsAvailable(); }
+};
 
 class AFortWeapon : public AActor
 {
     DefineUnrealClass(AFortWeapon, FortniteGame)
     DefineUFunction(GetBulletsPerClip)
     DefineUFunction(GetLocalMagazineAmmoCount)
+    DefineUFunction(Reload)
+    DefineUFunction(TryReloadAmmoFromAbility)
 
 public:
     DefineUProperty(UFortWeaponItemDefinition*, WeaponData)
     DefineUProperty(FGuid, ItemEntryGuid)
     DefineUProperty(int32_t, AmmoCount)
+    // The montage the pawn plays as it equips the weapon.
+    DefineUProperty(UAnimMontage*, EquipAnimation)
+    static bool HasEquipAnimation() { return Member_EquipAnimation.IsAvailable(); }
+    static ptrdiff_t EquipAnimationOffset() { return Member_EquipAnimation.GetOffsetChecked(); }
+    // 13.20+: the item's PhantomReserveAmmo while the weapon is held.
+    DefineUProperty(int32_t, PhantomReserveAmmo)
+    static bool HasPhantomReserveAmmo() { return Member_PhantomReserveAmmo.IsAvailable(); }
     // From 3.0 at least: the weapon's ammo changed (5.30 0x13056D0, which every change of the magazine count runs, the
     // server's ModAmmo included, with the magazine and reserve counts), a Blueprint delegate.
     DefineUProperty(FMulticastScriptDelegate, OnLocalAmmoChanged)
@@ -24,6 +62,14 @@ public:
     DefineUProperty(FGameplayAbilitySpecHandle, PrimaryAbilitySpecHandle)
     DefineUProperty(UObject*, ActiveAbility)
     static bool HasPrimaryAbilitySpecHandle() { return Member_PrimaryAbilitySpecHandle.IsAvailable(); }
+    // The rest of what OnEquip gives the owner's ability system.
+    DefineUProperty(FGameplayAbilitySpecHandle, SecondaryAbilitySpecHandle)
+    DefineUProperty(FGameplayAbilitySpecHandle, ReloadAbilitySpecHandle)
+    DefineUProperty(FGameplayAbilitySpecHandle, ImpactAbilitySpecHandle)
+    DefineUProperty(TArray<FGameplayAbilitySpecHandle>, EquippedAbilityHandles)
+    DefineUStructArrayProperty(FFortAbilitySetHandle, EquippedAbilitySetHandles)
+    // 14.10+: the first of a fixed array, one for each EFortWeaponAbilityRemovalReason. Nothing in the build reads it.
+    DefineUProperty(EFortWeaponAbilityRemovalPolicy, GrantedAbilityRemovalPolicy)
     DefineBitfieldUProperty(bPendingDestroyDueToDurability)
     DefineBitfieldUProperty(bPendingDestroyDueToDurabilityOrStackCount)
 
@@ -36,6 +82,14 @@ public:
     // weapon that traces its shots (AFortWeapon's, 0xFFFF8008995D16B0).
     float GetProjectileSpeed(float ChargePercent) const;
     void ModAmmo(int32_t AmmoDelta);
+    // One reload's worth of ammo from the reserve into the magazine, by the weapon's reload type; false when nothing moved.
+    bool TryReloadAmmo();
+    // 12.30+: what an ability calls to reload a weapon that isn't in hand.
+    bool TryReloadAmmoFromAbility();
+    DECLARE_FUNCTION(execTryReloadAmmoFromAbility);
+    static void HookNatives();
+    // Takes back what OnEquip gave the owner's ability system (14.10+, see HookAbilityRemoval; Epic's name isn't known).
+    void RemoveGrantedAbilities(EFortWeaponAbilityRemovalReason Reason);
     void DestroyedDueToDurability();
     bool IsPendingDestroyDueToDurability() const;
     void SetPendingDestroyDueToDurability();
@@ -44,10 +98,17 @@ public:
     bool HandlePendingDestroy();
 
     static ptrdiff_t PendingDestroyDueToDurabilityOffset();
+    static ptrdiff_t ItemEntryGuidOffset();
     static uint8_t PendingDestroyDueToDurabilityMask();
 
 private:
     static Reflection::FMemberInfo& PendingDestroyDueToDurabilityMember();
+    static void HookAbilityRemoval();
+    bool ShouldRemoveGrantedAbilities(EFortWeaponAbilityRemovalReason Reason) const;
+    // AFortWeapon::ClearMobileProjectileTrajectory (Core's name for it), and what its calls in OnUnEquip and EndPlay run instead.
+    static inline void (*ClearMobileProjectileTrajectory)(AFortWeapon* This) = nullptr;
+    static void OnUnEquipRemoveAbilities(AFortWeapon* This);
+    static void EndPlayRemoveAbilities(AFortWeapon* This);
 };
 
 class ABuildingSMActor;

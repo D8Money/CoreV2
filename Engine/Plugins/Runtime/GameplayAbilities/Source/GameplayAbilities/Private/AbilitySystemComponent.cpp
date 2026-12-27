@@ -28,10 +28,36 @@ void UAbilitySystemComponent::AddLooseGameplayTag(const FGameplayTag& GameplayTa
         return;
     }
     void* const TagCountContainer = reinterpret_cast<uint8_t*>(this) + Natives::UAbilitySystemComponent_GameplayTagCountContainer;
-    if (Natives::FGameplayTagCountContainer_UpdateTagCount(TagCountContainer, &GameplayTag, Count))
+    if (Natives::FGameplayTagCountContainer_UpdateTagCount(TagCountContainer, &GameplayTag, Count, false))
     {
         CallVirtual<void>(this, Natives::UAbilitySystemComponent_OnTagUpdatedIndex, &GameplayTag, Count > 0);
     }
+}
+
+void UAbilitySystemComponent::AddGameplayCue(const FGameplayTag& GameplayCueTag)
+{
+#if WITH_SERVER_CODE
+    if (!HasActiveGameplayCues() || GameplayCueTag.TagName.IsNone())
+    {
+        return;
+    }
+    static_cast<FActiveGameplayCueContainer&>(ActiveGameplayCues).AddCue(GameplayCueTag);
+    if (AActor* const Owner = GetOwner())
+    {
+        Owner->ForceNetUpdate();
+    }
+#endif
+}
+
+void UAbilitySystemComponent::RemoveGameplayCue(const FGameplayTag& GameplayCueTag)
+{
+#if WITH_SERVER_CODE
+    AActor* const Owner = HasActiveGameplayCues() && static_cast<FActiveGameplayCueContainer&>(ActiveGameplayCues).RemoveCue(GameplayCueTag) ? GetOwner() : nullptr;
+    if (Owner)
+    {
+        Owner->ForceNetUpdate();
+    }
+#endif
 }
 
 FOnGameplayAttributeChange* UAbilitySystemComponent::RegisterGameplayAttributeEvent(FGameplayAttribute Attribute)

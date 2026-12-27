@@ -1,9 +1,14 @@
 #include "pch.h"
 #include "AI/FortQueryGenerators.h"
+#if WITH_SERVER_CODE
+#include "Athena/AI/FortServerBotManagerAthena.h"
+#endif
 #include "Containers/Set.h"
 #include "Containers/UnrealString.h"
 #include "Engine/World.h"
 #include "Finder.h"
+#include "GameFramework/GameStateBase.h"
+#include "GameFramework/PlayerState.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "Natives.h"
@@ -14,7 +19,6 @@
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
-#include "UObject/UObjectIterator.h"
 #include "UObject/WeakObjectPtr.h"
 
 #include <cfloat>
@@ -116,19 +120,33 @@ void UFortQueryGenerator_Enemies::GenerateItems(void* QueryInstance) const
         return;
     }
 
+    AFortAIPawn* const AIPawn = Cast<AFortAIPawn>(reinterpret_cast<UObject*>(Pawn));
+    // 21.40 0x153402690.
+    const bool bOnlyPerceived = bPerceivedEnemiesOnly
+        || (Member_bSleepCapableAIUsePerceivedEnemiesOnly.IsAvailable() && bSleepCapableAIUsePerceivedEnemiesOnly && AIPawn && AIPawn->CanSleep());
+    const bool bSkipSleeping = Member_bIgnoreSleepingAIs.IsAvailable() && bIgnoreSleepingAIs;
+
     TArray<AActor*> Enemies;
-    if (bPerceivedEnemiesOnly)
+    if (bOnlyPerceived)
     {
         Enemies = PerceivedHostileActors(Controller);
     }
     else
     {
-        UWorld* World = Controller->GetWorld();
-        for (TObjectIterator<AFortPlayerController> It; It; ++It)
+        // Epic asks the goal manager's own enemy list (21.40 0x153402690, GetValidGoalEnemiesForGoalComponentEQI). The goal
+        // manager runs a goal query every frame, and one of an AI that perceives nobody ends here: walking every object
+        // for the player controllers took 28 ms of each frame (13.30).
+        UWorld* const World = Controller->GetWorld();
+        AGameStateBase* const GameState = World ? World->GetGameState() : nullptr;
+        if (GameState)
         {
-            if (It->GetWorld() == World && It->MyFortPawn)
+            for (APlayerState* PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
             {
-                Enemies.Add(reinterpret_cast<AActor*>(static_cast<AFortPawn*>(It->MyFortPawn)));
+                AFortPlayerController* const Player = PlayerState ? Cast<AFortPlayerController>(reinterpret_cast<UObject*>(PlayerState->GetOwner())) : nullptr;
+                if (Player && Player->MyFortPawn)
+                {
+                    Enemies.Add(reinterpret_cast<AActor*>(static_cast<AFortPawn*>(Player->MyFortPawn)));
+                }
             }
         }
     }
@@ -137,7 +155,8 @@ void UFortQueryGenerator_Enemies::GenerateItems(void* QueryInstance) const
     for (AActor* Enemy : Enemies)
     {
         AFortPawn* EnemyPawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(Enemy));
-        if (Enemy && !(EnemyPawn && EnemyPawn->IsDead()))
+        AFortAIPawn* const EnemyAI = bSkipSleeping ? Cast<AFortAIPawn>(reinterpret_cast<UObject*>(Enemy)) : nullptr;
+        if (Enemy && !(EnemyPawn && EnemyPawn->IsDead()) && !(EnemyAI && EnemyAI->IsSleeping()))
         {
             AddGoalItem(QueryInstance, Enemy, nullptr, nullptr);
             ++Added;
@@ -151,11 +170,11 @@ void UFortQueryGenerator_Enemies::GenerateItems(void* QueryInstance) const
     bool bLogged = true;
     if (Logged.Num() < 200)
     {
-        Logged.Add(PawnClass + (bPerceivedEnemiesOnly ? L"|perceived" : L"|all") + (Added ? L"|some" : L"|none"), &bLogged);
+        Logged.Add(PawnClass + (bOnlyPerceived ? L"|perceived" : L"|all") + (Added ? L"|some" : L"|none"), &bLogged);
     }
     if (!bLogged)
     {
-        UE_LOG(LogFortAI, Log, TEXT("UFortQueryGenerator_Enemies: %s's goal query: %d %s enemies"), *PawnClass, Added, bPerceivedEnemiesOnly ? L"perceived" : L"living player");
+        UE_LOG(LogFortAI, Log, TEXT("UFortQueryGenerator_Enemies: %s's goal query: %d %s enemies"), *PawnClass, Added, bOnlyPerceived ? L"perceived" : L"living player");
     }
 #endif
 }
@@ -174,7 +193,9 @@ void UFortQueryGenerator_SpecificAssignmentGoals::GenerateItems(void* QueryInsta
     const FFortAIAssignmentIdentifier& Identifier = AssignmentIdentifier;
     const EAssignmentType Type = Identifier.AssignmentType;
     UObject* Encounter = Type == EAssignmentType::GetEncounter() ? Controller->GetEncounterInfo() : nullptr;
-    UObject* Assignment = GoalManager->FindAssignment(Identifier, Encounter);
+    // 21.40 0x15340B4D0.
+    UObject* Assignment = Type == EAssignmentType::GetEncounter() && !Encounter ? nullptr
+        : GoalManager->FindOrCreateAssignmentForAI(Identifier, Controller, Member_AssignmentSettings.IsAvailable() ? AssignmentSettings : nullptr, Member_GoalProvider.IsAvailable() ? GoalProvider : nullptr);
     if (!Assignment)
     {
         LogAssignmentGoals(Pawn, Identifier, Type == EAssignmentType::GetEncounter() && !Encounter ? L"no encounter" : L"no such assignment", 0, 0);
@@ -251,7 +272,7 @@ void UFortQueryGenerator_AssignmentGoal::GenerateItems(void* QueryInstance) cons
     const int32_t RawDataBefore = RawData.Num();
     GoalManager->AddValidGoalsForAIToEQI(Pawn, QueryInstance);
 
-    // Core's diagnostics: what a pawn class's assignment goal query got, once per pawn class and outcome.
+    // Core's diagnostics (#406): what a pawn class's assignment goal query got, once per pawn class and outcome.
     const uint16_t ValueSize = *reinterpret_cast<const uint16_t*>(static_cast<uint8_t*>(QueryInstance) + Natives::FEnvQueryInstance_ValueSize);
     const int32_t Added = ValueSize ? (RawData.Num() - RawDataBefore) / ValueSize : 0;
     static TSet<FString> Logged;
@@ -327,4 +348,25 @@ void UFortQueryGenerator_Enemies::GenerateItemsHK(UFortQueryGenerator_Enemies* T
 void UFortQueryGenerator_SpecificAssignmentGoals::GenerateItemsHK(UFortQueryGenerator_SpecificAssignmentGoals* This, void* QueryInstance)
 {
     This->GenerateItems(QueryInstance);
+}
+
+void UFortQueryGenerator_LootGoalsAthena::HookCallSites()
+{
+#if WITH_SERVER_CODE
+    // After UFortQueryGenerator_Enemies::HookVTables, which finds the GenerateItems slot and the query owner offset.
+    // 13.00 (CL-13649278) GenerateItems 0x1AB7BC0 needs both the server bot manager (its loot octree, +0x610) and the
+    // goal manager of its query owner; AFortAIGoalManager::HookCallSites redirects the second (0x1AB7BF6).
+    UClass* const Class = StaticClass();
+    UObject* const Default = Class ? Class->GetDefaultObject(false) : nullptr;
+    void** const VTable = Default ? *reinterpret_cast<void***>(Default) : nullptr;
+    const int32_t Index = Natives::UEnvQueryGenerator_GenerateItemsIndex;
+    if (!VTable || Index < 0 || Natives::FEnvQueryInstance_Owner < 0 || !UFortServerBotManagerAthena::StaticClass())
+    {
+        return;
+    }
+    if (uint8_t* const Call = Finder::LootGoalsServerBotManagerCall(reinterpret_cast<uintptr_t>(VTable[Index]), static_cast<int32_t>(Natives::FEnvQueryInstance_Owner)))
+    {
+        Hooks::RedirectCall(L"UFortQueryGenerator_LootGoalsAthena::GenerateItems GetServerBotManager", Call, reinterpret_cast<void*>(&UFortServerBotManagerAthena::GetServerBotManager));
+    }
+#endif
 }

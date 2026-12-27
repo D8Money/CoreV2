@@ -10,6 +10,7 @@
 
 class APawn;
 class UFortItemDefinition;
+struct FScalableFloat;
 
 // The items a player bot starts with (11.00+; BP_PhoebeSpawningItemData's: WID_Harvest_Pickaxe_Athena_C_T01).
 class UFortAthenaAIBotInventoryItems : public UObject
@@ -17,7 +18,8 @@ class UFortAthenaAIBotInventoryItems : public UObject
     DefineUnrealClass(UFortAthenaAIBotInventoryItems, FortniteGame)
 
 public:
-    DefineUProperty(TArray<UFortItemDefinition*>, Items)
+    // UFortItemDefinition* up to 13.00; the build's reflection says what the elements are.
+    DefineUProperty(FScriptArray, Items)
 };
 
 // A player bot's look (11.00+): the loadout the bot manager's configure step copies into the bot controller's
@@ -84,6 +86,17 @@ public:
     bool PickPredefinedCosmeticSet(const FGameplayTag& SetTag, FFortAthenaLoadout& OutLoadout) const;
 };
 
+// Core's, shared by the Phoebe cosmetic picks (defined in FortAthenaMutator_SpawningPolicyData.cpp): a library of
+// Libraries drawn by LibraryWeight at its index, loaded (null when none has weight or it doesn't load); and up to Count
+// distinct rows of a FFortBotCosmeticItemDataTableRow table, each drawn by its Weight from the rows not yet drawn, loaded
+// (OutWeightedRows: the table's rows with weight, -1 when the table didn't load). A table the build doesn't ship is read
+// from Core's baked copy (FortAthenaAIBotCosmeticTableData), skipping rows whose item doesn't load.
+UFortAthenaAIBotCosmeticLibraryData* PickWeightedCosmeticLibrary(const TArray<TAssetPtr<UObject>>& Libraries, const FScalableFloat& LibraryWeight);
+TArray<UObject*> PickWeightedCosmetics(const TAssetPtr<UObject>& TableAsset, int32_t Count, int32_t& OutWeightedRows);
+// For the log: the table's path and where its rows come from (the build's table with its row count, Core's baked copy,
+// or neither).
+FString DescribeCosmeticTable(const TAssetPtr<UObject>& TableAsset);
+
 // The cosmetic libraries a bot policy item picks from (Phoebe_CosmeticSettings), weighted by the item's
 // CosmeticLibraryWeight at each library's index.
 class UFortAthenaAIBotCosmeticData : public UObject
@@ -128,7 +141,8 @@ public:
     // (11.31 0x162C838, 11.50 0x16EB4F4; Finder::SpawnBotCosmeticLoadoutCall) that fills the bot's loadout from this
     // BotData when bOverrideCharacterCustomization is set, before the configure step gets it.
     // 12.00+ passes SpawnBot's InRuntimeBotData: in library mode its PredefinedCosmeticSetTag picks the library's
-    // predefined set (the henchmen's faction outfit). Null before 12.00.
+    // predefined set (the henchmen's faction outfit). Null before 12.00. UFortServerBotManagerAthena::SpawnAI (12.61; Finder::
+    // SpawnAICosmeticLoadoutCall) makes the same call for an AISpawnerData's BotData.
     void GetOverrideCosmeticLoadout(APawn* BotPawn, FFortAthenaLoadout& OutLoadout, const FFortAthenaAIBotRunTimeCustomizationData* RuntimeBotData) const;
     static void HookSpawnBotCall();
 
@@ -136,6 +150,8 @@ private:
     // The 4th argument: SpawnBot's InRuntimeBotData from 12.00 (its r9 = the exec's local struct); 11.31-11.50 pass a
     // leftover register there, so it is read only where the build reflects FFortAthenaAIBotRunTimeCustomizationData.
     static void GetOverrideCosmeticLoadoutCall(const UFortAthenaAIBotCustomizationData* This, APawn* BotPawn, FFortAthenaLoadout* OutLoadout, const void* RuntimeBotData);
+    // SpawnAI's 4th argument is FGameplayTag::EmptyTag (12.61 0xFFFF8009A1343D30), not a runtime data struct: no set tag.
+    static void GetOverrideCosmeticLoadoutSpawnAICall(const UFortAthenaAIBotCustomizationData* This, APawn* BotPawn, FFortAthenaLoadout* OutLoadout, const void* EmptyTag);
 
 public:
     static bool IsAvailable()

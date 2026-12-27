@@ -1,17 +1,21 @@
 #pragma once
 
 #include "AttributeSet.h"
+#include "Containers/ScriptMap.h"
 #include "Containers/UnrealString.h"
 #include "Engine/DataTable.h"
 #include "GameplayEffect.h"
 #include "GameplayTagContainer.h"
+#include "Internationalization/Text.h"
 #include "StructArray.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/Object.h"
+#include "UObject/Stack.h"
 
 class AFortPlayerController;
 struct FFortItemEntry;
 class IFortInventoryOwnerInterface;
+class UCustomCharacterPart;
 class UFortAbilitySet;
 class UFortItem;
 class UFortWorldItem;
@@ -106,6 +110,8 @@ class UFortItemDefinition : public UObject
 public:
     DefineUProperty(EFortItemType, ItemType)
     DefineUProperty(int32_t, MaxStackSize)
+    // Up to 21.x or so; a text without data where the build has none.
+    DefineOptionalUProperty(FText, DisplayName)
     // 12.10 (CL-11883027) makes MaxStackSize an FScalableFloat, whose Value comes first. Read it through here, not
     // MaxStackSize (21.40: the virtual GetMaxStackSize(UAbilitySystemComponent*), slot 127, evaluates the float).
     int32_t GetMaxStackSize() const;
@@ -132,12 +138,14 @@ public:
     }
 };
 
-// What a drop does with an item (from 3.2): DropAsPickup (0, the default), DestroyOnDrop, DropAsPickupDestroyOnEmpty.
+// What a drop does with an item (from 3.2): DropAsPickup (0, the default), DestroyOnDrop, DropAsPickupDestroyOnEmpty,
+// and later DropAsPickupEvenWhenEmpty.
 class EWorldItemDropBehavior
 {
     DefineUnrealEnum(EWorldItemDropBehavior, FortniteGame)
     DefineUEnumValue(DestroyOnDrop)
     DefineUEnumValue(DropAsPickupDestroyOnEmpty)
+    DefineUEnumValue(DropAsPickupEvenWhenEmpty)
 };
 
 class UFortWorldItemDefinition : public UFortItemDefinition
@@ -150,13 +158,18 @@ public:
     // 21.40 has it as a virtual (UFortWorldItemDefinition vtable slot 183); Core reads the member
     // directly. (The 11.20 address cited here before, 0xA220030, lies past 11.20's image: unverified.)
     EWorldItemDropBehavior GetDropBehavior() const { return DropBehavior; }
+    // The mesh a pickup of the item shows. A definition with neither has an unseen pickup, unless its class picks one itself.
+    DefineOptionalUProperty(TAssetPtr<UObject>, PickupStaticMesh)
+    DefineOptionalUProperty(TAssetPtr<UObject>, PickupSkeletalMesh)
+    bool HasPickupMesh() const { return PickupStaticMesh.ToStringReference().IsValid() || PickupSkeletalMesh.ToStringReference().IsValid(); }
     // Whether a drop of Count of this item destroys it instead of leaving a pickup (Core's name). The server drops that
     // asked GetDropBehavior are compiled out with the drops themselves (11.20: the getter's direct calls are HUD code);
     // Core's drops ask here. 11.20's data: AGID_SpookyMist, AGID_NightNight,
     // AGID_Ghost, AGID_SmokeBomb and AGID_InvisibilityPowerup (droppable gadgets), their D_ decos, Save the World's
     // ability weapons (LeftyAndRighty, GoinCommando/Constructor) and WID_CrucibleAmbushTutorial are DestroyOnDrop;
-    // Athena_C4, Athena_SmokeBomb and Athena_SneakySnowman are DropAsPickupDestroyOnEmpty (best guess: an empty stack,
-    // as the C4 detonator kept at 0 by bPersistInInventoryWhenFinalStackEmpty, leaves no pickup).
+    // Athena_C4, Athena_SmokeBomb and Athena_SneakySnowman are DropAsPickupDestroyOnEmpty: an empty stack, as
+    // the C4 detonator kept at 0 by bPersistInInventoryWhenFinalStackEmpty, leaves no pickup (AFortPickup::CreateFromData's
+    // own test, below).
     bool ShouldDestroyOnDrop(int32_t Count) const
     {
         if (!Member_DropBehavior.IsAvailable())
@@ -166,12 +179,21 @@ public:
         const uint8_t Behavior = GetDropBehavior();
         return Behavior == EWorldItemDropBehavior::GetDestroyOnDrop() || (Count <= 0 && Behavior == EWorldItemDropBehavior::GetDropAsPickupDestroyOnEmpty());
     }
+    // Whether Count of this item can be a pickup (Core's name): an empty one only with DropAsPickupEvenWhenEmpty (the
+    // Bottomless Chug Jug between drinks), as the build's own AFortPickup::CreateFromData has it (13.00 0x2499920: Count > 0
+    // or GetDropBehavior() == 3).
+    bool CanBePickupWithCount(int32_t Count) const
+    {
+        const uint8_t EvenWhenEmpty = EWorldItemDropBehavior::GetDropAsPickupEvenWhenEmpty();
+        return Count > 0 || (Count == 0 && Member_DropBehavior.IsAvailable() && EvenWhenEmpty != Reflection::InvalidEnumValue && GetDropBehavior() == EvenWhenEmpty);
+    }
     // From 4.x (the Infinity Gauntlet's SpecialActor.Jim.Pickup): the special actor a pickup of this item is on the map.
     // 8.50's Endgame stones' (SpecialActor.Ashton.Object.P.Pickup) name their stone under the mutator's
     // StoneDataList GameplayTag.
     DefineUProperty(FGameplayTag, SpecialActorPickupTag)
     static bool HasSpecialActorPickupTag() { return Member_SpecialActorPickupTag.IsAvailable(); }
     DefineBitfieldUProperty(bCanBeDropped)
+    static ptrdiff_t CanBeDroppedOffset() { return Member_bCanBeDropped.IsAvailable() ? Member_bCanBeDropped.GetOffsetChecked() : -1; }
     DefineBitfieldUProperty(bCanBeDepositedInStorageVault)
     DefineBitfieldUProperty(bPersistInInventoryWhenFinalStackEmpty)
     DefineBitfieldUProperty(bItemHasDurability)
@@ -205,6 +227,16 @@ public:
     // the Infinity Blade, the flag, Tina's boss item, the Smoke Bomb, BluGlo. False where the build doesn't reflect the flag.
     DefineBitfieldUProperty(bDropOnLogout)
     bool ShouldDropOnLogout() const { return Member_bDropOnLogout.IsAvailable() && bDropOnLogout; }
+    // A pickup may take the item's place (a swap). The client's overflow bypass (AFortPlayerControllerAthena, 7.40 0xD98CE0,
+    // 13.00 0x1DD2380) wants it and bCanBeDropped of the held item; the Infinity Blade and the Creative flag turn it off.
+    // True where the build doesn't reflect the flag.
+    DefineBitfieldUProperty(bCanBeReplacedByPickup)
+    bool CanBeReplacedByPickup() const { return !Member_bCanBeReplacedByPickup.IsAvailable() || bCanBeReplacedByPickup; }
+    // The item stays past a full backpack (13.40's data: AGID_SmokeBomb, AGID_Ghost, AGID_AshtonPack_Milo). 13.00 has no
+    // reader left.
+    DefineBitfieldUProperty(bForceIntoOverflow)
+    DefineBitfieldUProperty(bForceStayInOverflow)
+    static bool HasForceStayInOverflow() { return Member_bForceIntoOverflow.IsAvailable() && Member_bForceStayInOverflow.IsAvailable(); }
     // Focusing the item's quickbar slot activates (equips) it. True where the build doesn't reflect the flag.
     bool ShouldActivateWhenFocused() const { return !Member_bShouldActivateWhenFocused.IsAvailable() || bShouldActivateWhenFocused; }
 
@@ -223,6 +255,12 @@ public:
     DefineUStructProperty(FScalableFloat, VehicleMinSpawnPercent)
     DefineUStructProperty(FScalableFloat, VehicleMaxSpawnPercent)
     DefineUProperty(TAssetSubclassOf<UClass>, VehicleActorClass)
+    DefineUStructProperty(FScalableFloat, MinPercentWithGas)
+    DefineUStructProperty(FScalableFloat, MaxPercentWithGas)
+    DefineUStructProperty(FScalableFloat, MinPercentInoperable)
+    DefineUStructProperty(FScalableFloat, MaxPercentInoperable)
+    static bool HasPercentWithGas() { return StaticClass() && Member_MinPercentWithGas.IsAvailable() && Member_MaxPercentWithGas.IsAvailable() && Member_VehicleActorClass.IsAvailable(); }
+    static bool HasPercentInoperable() { return StaticClass() && Member_MinPercentInoperable.IsAvailable() && Member_MaxPercentInoperable.IsAvailable() && Member_VehicleActorClass.IsAvailable(); }
     static bool HasSpawnPercents() { return StaticClass() && Member_VehicleMinSpawnPercent.IsAvailable() && Member_VehicleMaxSpawnPercent.IsAvailable() && Member_VehicleActorClass.IsAvailable(); }
 };
 
@@ -255,6 +293,8 @@ public:
     // Taking the gadget drops everything else its taker carries (4.1's Infinity Gauntlet; #297).
     DefineBitfieldUProperty(bDropAllOnEquip)
     static bool HasDropAllOnEquip() { return Member_bDropAllOnEquip.IsAvailable(); }
+    static int32_t DropAllOnEquipOffset() { return Member_bDropAllOnEquip.GetOffsetChecked(); }
+    static uint8_t DropAllOnEquipMask() { return Member_bDropAllOnEquip.GetFieldMask(); }
     // From 6.00 (ApplyGadgetData pushes them on the taker's pawn): the gadget's priority over other overrides, the anim
     // Blueprint its taker's pawn plays while it is held (6.21's AGID_Butterfly: Fortnite_Butterfly_Ghost_AnimBlueprint)
     // and the footstep bank. Only their offsets are read (Finder::GadgetOverrideCalls).
@@ -334,6 +374,14 @@ class UFortItemCacheItemDefinition : public UFortWorldItemDefinition
     DefineUnrealClass(UFortItemCacheItemDefinition, FortniteGame)
 };
 
+// A Save the World pack that carries other items in its pickup's MultiItemPickupEntries: the mission reward gift
+// (UGameDataSTW::MissionRewardPackItemDefinition) and the death backpack (BackpackItemDefinition). StaticClass is null
+// on a build without the class.
+class UFortBackpackItemDefinition : public UFortWorldItemDefinition
+{
+    DefineUnrealClass(UFortBackpackItemDefinition, FortniteGame)
+};
+
 // An emote or a dance (an account item): the montage it plays (TSoftObjectPtr<UAnimMontage>).
 class UFortMontageItemDefinitionBase : public UFortItemDefinition
 {
@@ -388,18 +436,100 @@ struct FFortBaseWeaponStats
 {
     DefineUnrealStruct(FFortBaseWeaponStats, FortniteGame)
     DefineUProperty(int32_t, ClipSize)
+    DefineUProperty(int32_t, InitialClips)
+    static bool HasInitialClips() { return Member_InitialClips.IsAvailable(); }
+    // The AlterationNamedExclusions row of the perks the weapon never gets ("Blunt_Heavy").
+    DefineOptionalUProperty(FName, NamedWeightRow)
+};
+
+// The rows of the game data's perk (alteration) tables, Save the World's (4.2 on; the names and types are 11.31's).
+// A slot of a weapon's perk loadout: the level and rarity that unlock it, and the rarities its first perk is between
+// (SlotRarityInitRow weighs them, but its rows are cooked out of the client).
+struct FAlterationSlot
+{
+    DefineUnrealStruct(FAlterationSlot, FortniteGame)
+    DefineOptionalUProperty(int32_t, UnlockLevel)
+    DefineOptionalUProperty(uint8_t, UnlockRarity)
+    DefineOptionalUProperty(FName, SlotDefinitionRow)
+    DefineOptionalUProperty(uint8_t, SlotInitMin)
+    DefineOptionalUProperty(uint8_t, SlotInitMax)
+};
+
+struct FAlterationSlotsLoadout
+{
+    DefineUnrealStruct(FAlterationSlotsLoadout, FortniteGame)
+    DefineUStructArrayProperty(FAlterationSlot, AlterationSlots)
+    static bool HasAlterationSlots() { return Member_AlterationSlots.IsAvailable(); }
+};
+
+struct FAlterationSlotDefinition
+{
+    DefineUnrealStruct(FAlterationSlotDefinition, FortniteGame)
+    DefineOptionalUProperty(FName, InitTierGroup)
+};
+
+// A perk by template id ("Alteration:AID_Att_Damage_T01"), and the names other perks and weapons rule it out by.
+struct FAlterationWeightData
+{
+    DefineUnrealStruct(FAlterationWeightData, FortniteGame)
+    DefineOptionalUProperty(FString, AID)
+    DefineOptionalUProperty(int32_t, InitialRollWeight)
+    DefineOptionalUProperty(TArray<FString>, ExclusionNames)
+};
+
+struct FAlterationWeightSet
+{
+    DefineUnrealStruct(FAlterationWeightSet, FortniteGame)
+    DefineUStructArrayProperty(FAlterationWeightData, WeightData)
+    static bool HasWeightData() { return Member_WeightData.IsAvailable(); }
+};
+
+struct FAlterationGroup
+{
+    DefineUnrealStruct(FAlterationGroup, FortniteGame)
+    // TMap<EFortRarity, FAlterationWeightSet>.
+    DefineUProperty(FScriptMap, RarityMapping)
+    static bool HasRarityMapping() { return Member_RarityMapping.IsAvailable(); }
+};
+
+struct FAlterationNamedExclusions
+{
+    DefineUnrealStruct(FAlterationNamedExclusions, FortniteGame)
+    DefineOptionalUProperty(TArray<FString>, ExclusionNames)
 };
 
 class UFortWeaponItemDefinition : public UFortWorldItemDefinition
 {
     DefineUnrealClass(UFortWeaponItemDefinition, FortniteGame)
+    DefineUFunction(InitializeAlterationsBasedOnLootLevel)
 
 public:
     DefineUStructProperty(FDataTableRowHandle, WeaponStatHandle)
     DefineUProperty(TAssetPtr<UFortWorldItemDefinition>, AmmoData)
+    DefineUProperty(TAssetSubclassOf<UGameplayAbility>, SecondaryFireAbility)
+    static bool HasSecondaryFireAbility() { return Member_SecondaryFireAbility.IsAvailable(); }
+    // 13.20+: its spare ammo is a count on the item, not ammo items in the inventory (the Flare Gun).
+    DefineBitfieldUProperty(bUsesPhantomReserveAmmo)
+    // 13.20+: the character parts whoever holds it wears (14.40's Repulsors: the gauntlets).
+    DefineUProperty(TArray<UCustomCharacterPart*>, EquippedCharacterParts)
+    static bool HasEquippedCharacterParts() { return Member_EquippedCharacterParts.IsAvailable(); }
+    bool UsesPhantomReserveAmmo() const { return Member_bUsesPhantomReserveAmmo.IsAvailable() && bUsesPhantomReserveAmmo; }
 
     // The magazine of the weapon's stats row (FFortBaseWeaponStats::ClipSize), 0 without one.
     int32_t GetClipSize() const;
+
+    // The weapon's AlterationSlotsLoadouts row, None for one without perks.
+    DefineOptionalUProperty(FName, AlterationSlotsLoadoutRow)
+    // Gives a rolled weapon's entry its perks, those its level unlocks.
+    static void InitializeAlterationsBasedOnLootLevel(FFortItemEntry& ItemEntry);
+    DECLARE_FUNCTION(execInitializeAlterationsBasedOnLootLevel);
+    static void HookNatives();
+
+    // The reserve such a weapon starts with: its stats row's InitialClips less the loaded one. 0 for any other weapon.
+    int32_t GetInitialPhantomReserveAmmo() const;
+
+private:
+    const FFortBaseWeaponStats* GetBaseWeaponStats() const;
 };
 
 // A gun's or a launcher's definition.

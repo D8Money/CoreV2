@@ -2,6 +2,7 @@
 #include "Building/BGAConsumableSpawner.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Engine/EngineTypes.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "Finder.h"
 #include "EnvironmentQuery/EnvQueryInstanceBlueprintWrapper.h"
@@ -40,10 +41,12 @@ static constexpr int32_t QueryChecks = 100;
 namespace
 {
 
-    // What the spawners of the current world spawned, taken out when the match's loot tables roll them again.
+    // What the spawners of the current world spawned, taken out when the match's loot tables roll them again, and the
+    // spawners that rolled (SpawnLateWorldConsumables).
     struct FSpawnedConsumables
     {
         FWeakObjectPtr World;
+        TSet<FWeakObjectPtr> Rolled;
         TArray<FWeakObjectPtr> Actors;
     };
 }
@@ -71,6 +74,15 @@ static FSpawnTally Tally;
 // Team Terror, 4 s after the world's roll): their late ends would spawn the new roll's consumables a second time and
 // count in the new roll's tally, so only the spawner's current query is taken.
 static TMap<const UObject*, FWeakObjectPtr> CurrentQueries;
+
+// The caller holds one Pending of its own until its roll is through (LogTallyWhenDone).
+static void ResetTally()
+{
+    // TMap can't be copied or moved, so the tally is reset field by field.
+    Tally.Spawners = Tally.Actors = Tally.Unplaced = Tally.OnSpawner = 0;
+    Tally.ByClass.Empty();
+    Tally.Pending = 0;
+}
 
 static void LogTallyWhenDone()
 {
@@ -146,14 +158,27 @@ void ABGAConsumableSpawner::SpawnWorldConsumables(UWorld* World)
         return;
     }
 
-    // A roll again: what the earlier one spawned goes first.
+    // A roll again: what the earlier one spawned goes first, and the actors those own. A rift's consumable
+    // (BGA_RiftPortal_Athena_Spawner_C) only spawns the rift in its ReceiveBeginPlay, with itself as the owner, and the rift
+    // outlives it: 14.10's first roll would leave its 29 or 30 rifts beside the second's.
     int32_t Removed = 0;
+    int32_t RemovedOwned = 0;
     if (Spawned.World.Get() == World)
     {
         for (const FWeakObjectPtr& Actor : Spawned.Actors)
         {
             if (AActor* Consumable = static_cast<AActor*>(Actor.Get()))
             {
+                // A copy: the array changes as the actors go.
+                const TArray<AActor*> Owned = Consumable->Children;
+                for (AActor* OwnedActor : Owned)
+                {
+                    if (OwnedActor && !OwnedActor->IsPendingKill())
+                    {
+                        OwnedActor->K2_DestroyActor();
+                        ++RemovedOwned;
+                    }
+                }
                 Consumable->K2_DestroyActor();
                 ++Removed;
             }
@@ -161,14 +186,55 @@ void ABGAConsumableSpawner::SpawnWorldConsumables(UWorld* World)
     }
     Spawned.World = World;
     Spawned.Actors.Empty();
+    Spawned.Rolled.Empty();
     CurrentQueries.Empty();
-    // TMap can't be copied or moved, so the tally is reset field by field.
-    Tally.Spawners = Tally.Actors = Tally.Unplaced = Tally.OnSpawner = 0;
-    Tally.ByClass.Empty();
-    Tally.Pending = 1;
+    ResetTally();
+    ++Tally.Pending;
+    int32_t Hidden = 0;
+    RollWorldSpawners(World, Hidden);
+    if (Removed > 0)
+    {
+        UE_LOG(LogFortBuilding, Log, TEXT("Battle Royale: the BGA consumables are rolled again, %d earlier ones taken out, with %d actors they had spawned (rifts)"), Removed, RemovedOwned);
+    }
+    if (Hidden > 0)
+    {
+        UE_LOG(LogFortBuilding, Log, TEXT("Battle Royale: %d BGA consumable spawners' levels aren't shown yet, they roll at the bus"), Hidden);
+    }
+    LogTallyWhenDone();
+#endif
+}
 
-    AFortGameState* GameState = Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState()));
-    const int32_t WorldLevel = GameState && GameState->WorldManager ? static_cast<int32_t>(GameState->WorldLevel) : -1;
+void ABGAConsumableSpawner::SpawnLateWorldConsumables(UWorld* World)
+{
+#if WITH_SERVER_CODE
+    if (!World || Spawned.World.Get() != World)
+    {
+        return;
+    }
+    // The earlier roll's queries may still run: this roll then joins its tally.
+    if (Tally.Pending <= 0)
+    {
+        ResetTally();
+    }
+    ++Tally.Pending;
+    int32_t Hidden = 0;
+    const int32_t Rolled = RollWorldSpawners(World, Hidden);
+    if (Rolled == 0)
+    {
+        --Tally.Pending;
+        return;
+    }
+    UE_LOG(LogFortBuilding, Log, TEXT("Battle Royale: %d BGA consumable spawners came after the others rolled and roll now"), Rolled);
+    LogTallyWhenDone();
+#endif
+}
+
+// Rolls the spawners that haven't yet and gives their number, but for those whose level isn't shown (OutHidden): they can
+// still be at the world's origin, where the placement query finds nothing. The caller starts and ends the tally.
+int32_t ABGAConsumableSpawner::RollWorldSpawners(UWorld* World, int32_t& OutHidden)
+{
+    int32_t Rolled = 0;
+#if WITH_SERVER_CODE
     for (TObjectIterator<ABGAConsumableSpawner> It; It; ++It)
     {
         ABGAConsumableSpawner* Spawner = *It;
@@ -177,20 +243,32 @@ void ABGAConsumableSpawner::SpawnWorldConsumables(UWorld* World)
         {
             continue;
         }
+        const FWeakObjectPtr WeakSpawner(Spawner);
+        if (Spawned.Rolled.Contains(WeakSpawner))
+        {
+            continue;
+        }
+        ULevel* const Level = ULevel::HasIsVisible() ? Spawner->GetLevel() : nullptr;
+        if (Level && Level != World->PersistentLevel && !Level->bIsVisible)
+        {
+            ++OutHidden;
+            continue;
+        }
+        Spawned.Rolled.Add(WeakSpawner);
+        ++Rolled;
         ++Tally.Spawners;
-        Spawner->SpawnConsumables(WorldLevel);
+        Spawner->AthenaPostApplyPlaylistDataTables();
     }
-    if (Removed > 0)
-    {
-        UE_LOG(LogFortBuilding, Log, TEXT("Battle Royale: the BGA consumables are rolled again, %d earlier ones taken out"), Removed);
-    }
-    LogTallyWhenDone();
 #endif
+    return Rolled;
 }
 
-void ABGAConsumableSpawner::SpawnConsumables(int32_t WorldLevel)
+void ABGAConsumableSpawner::AthenaPostApplyPlaylistDataTables()
 {
 #if WITH_SERVER_CODE
+    UWorld* World = GetWorld();
+    AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    const int32_t WorldLevel = GameState && GameState->WorldManager ? static_cast<int32_t>(GameState->WorldLevel) : -1;
     // The roll: the tier group (through the game mode's Athena redirects, as the containers' groups go) gives wrapper items
     // whose Count is how many of its class to place. The Athena redirect (5.10 0xBD4DA0) keeps only the containers', drops'
     // and vending groups, Loot_ForagedItem_GravityRocks and Loot_AthenaMeteorDrop, and turns every other group into None:
@@ -280,7 +358,13 @@ void ABGAConsumableSpawner::OnQueryFinished(UEnvQueryInstanceBlueprintWrapper* Q
         {
             continue;
         }
-        for (int32_t Count = 0; Count < static_cast<int32_t>(Entry.Count); ++Count)
+        // The spawner's call of GetNumberOfConsumablesToSpawn is compiled out of 21.40 too: one number for each item the
+        // roll gave, in place of its Count (1 in all of 13.x's Loot_ForagedItem rows), is the best guess. Where the item has
+        // no number (its maximum reads below 1), the Count stays.
+        const bool bHasNumber = UBGAConsumableWrapperItemDefinition::HasNumberConsumablesToSpawn()
+            && static_cast<FScalableFloat&>(Wrapper->MaxNumberConsumablesToSpawn).GetValueAtLevel(0.0f) >= 1.0f;
+        const int32_t NumberToSpawn = bHasNumber ? Wrapper->GetNumberOfConsumablesToSpawn() : static_cast<int32_t>(Entry.Count);
+        for (int32_t Count = 0; Count < NumberToSpawn; ++Count)
         {
             if (NextLocation >= Locations.Num() && Locations.Num() > 0)
             {

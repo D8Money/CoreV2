@@ -4,12 +4,14 @@
 #include "Abilities/GameplayAbility.h"
 #include "AbilitySystemComponent.h"
 #include "Athena/AI/AthenaNavSystem.h"
+#include "Athena/FortGameStateAthena.h"
 #include "Building/BuildingSMActor.h"
 #include "Building/BuildingStructuralSupportSystem.h"
 #include "Engine/World.h"
 #include "Finder.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
+#include "FortGameMode.h"
 #include "FortGameState.h"
 #include "FortKismetLibrary.h"
 #include "FortRuntimeOptions.h"
@@ -19,12 +21,12 @@
 #include "Items/FortItemDefinition.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
-#include "Missions/FortMissionStormSafeZone.h"
+#include "Missions/FortStormShieldComponent.h"
 #include "Natives.h"
 #include "ObjectLayout.h"
 #include "Pawns/FortPawn.h"
 #include "Pawns/FortPlayerPawn.h"
-#include "Perception/AISense_Hearing.h"
+#include "AI/FortAIFunctionLibrary.h"
 #include "Player/FortCheatManager.h"
 #include "Player/FortPlayerState.h"
 #include "ReflectionParams.h"
@@ -49,7 +51,7 @@ CORE_LOG_WITHOUT_EVENT_TAG(LogFortPlayerController)
 DEFINE_LOG_CATEGORY_STATIC(LogFortBuilding, Log, All);
 
 // 1.8 reports the builder's noise to the AI's hearing at the piece: loudness 1, range 1000 (0x30B8B0).
-static constexpr float BuildingNoiseLoudness = 1.0f;
+// 14.00's own step for a placed piece (AFortPlayerController slot 0x33B, 0x29E6500) makes it with the tag Building.
 static constexpr float BuildingNoiseRange = 1000.0f;
 
 static UObject* AuthGameModeOf(const AActor* Actor)
@@ -108,8 +110,8 @@ static void LogEditDiagnostic(const wchar_t* Rpc, AFortPlayerController* Editor,
 
 // A player's piece is player built (IsPlayerBuilt: an OwnerPersistentID or bPlayerPlaced). InitializeBuildingActor
 // (6.21 0xD29550) sets bPlayerPlaced itself for a placer with a WorldPlayerId, which Save the World's players have and
-// Battle Royale's lack where the Athena game mode's Login doesn't reach AFortGameModeZone::Login (-1, see
-// AFortGameModeAthena::ScoreBuildingConstructionHK; 6.20+ reach it, CoreV2 #443), so such a piece never was. 6.20 and 6.21 keep a setter of the bit alone with no caller left (6.21 0x144F090, 6.20 0x143B650: `or byte ptr
+// Battle Royale's lacked until AFortGameModeAthena::Login's Super::Login call reached Core's (CoreV2 #443), so such a
+// piece never was. Where the id is still -1 (Login not hooked) the flag is needed here. 6.20 and 6.21 keep a setter of the bit alone with no caller left (6.21 0x144F090, 6.20 0x143B650: `or byte ptr
 // [rcx+514h], 40h`), the stripped placement body's. What reads it: AFortPlayspace::ClearPlayspace (6.21 slot 0x136,
 // 0x12F4EC0) kills the player-built pieces in a Playground playspace when its minigame is reset or restarted, and
 // passed over every Battle Royale piece, so a building challenge's pieces stayed (CoreV2 #435); the zone's structure
@@ -123,58 +125,31 @@ static void MarkPlayerPlaced(ABuildingSMActor* Building)
     }
 }
 
-// Diagnostic for #300 (a player's piece starting at full health): what decides whether a newly placed piece builds up.
-// InitializeBuildingActor (4.1 0xAFE680) sends Gameplay.Effect.Building.Create to the placer's ability system, whose
-// GA_DefaultPlayer_BuildingCreated applies GE_DefaultPlayer_BuildTime to the piece (BuildTime divided by the placer's
-// UFortConstructionSet BuildSpeed). The piece builds up only when its BuildTime is then above 0: it starts at
-// MaxHealth * the initial health percent, with bIsInitiallyBuilding set, and Tick heals it to full.
-static void LogPlacedPieceBuildUp(ABuildingSMActor* Building, AFortPlayerState* Placer)
-{
-    float BaseBuildTime = -1.0f;
-    float BuildTime = -1.0f;
-    if (ABuildingActor::HasBuildingAttributeSet() && UFortBuildingActorSet::HasBuildTime())
-    {
-        if (UFortBuildingActorSet* Set = Building->BuildingAttributeSet)
-        {
-            const FFortGameplayAttributeData& Attribute = Set->BuildTime;
-            BaseBuildTime = Attribute.GetBaseValue();
-            BuildTime = Attribute.GetCurrentValue();
-        }
-    }
-
-    UAbilitySystemComponent* AbilitySystem = Placer ? static_cast<UAbilitySystemComponent*>(Placer->AbilitySystemComponent) : nullptr;
-    float BuildSpeed = -1.0f;
-    int32_t BuildingCreatedSpecs = 0;
-    if (AbilitySystem)
-    {
-        if (UFortConstructionSet::HasBuildSpeed())
-        {
-            if (const UFortConstructionSet* ConstructionSet = AbilitySystem->GetSet<UFortConstructionSet>())
-            {
-                BuildSpeed = static_cast<const FFortGameplayAttributeData&>(ConstructionSet->BuildSpeed).GetCurrentValue();
-            }
-        }
-        TStructArray<FGameplayAbilitySpec>& Specs = AbilitySystem->ActivatableAbilities.Items;
-        for (int32_t Index = 0; Index < Specs.Num(); ++Index)
-        {
-            UGameplayAbility* Ability = Specs[Index].Ability;
-            if (Ability && Ability->GetClass()->GetName().Equals(L"GA_DefaultPlayer_BuildingCreated_C"))
-            {
-                ++BuildingCreatedSpecs;
-            }
-        }
-    }
-
-    const wchar_t* InitiallyBuilding = ABuildingSMActor::HasIsInitiallyBuilding() ? (Building->bIsInitiallyBuilding ? L"yes" : L"no") : L"unknown";
-    UE_LOG(LogFortBuilding, Log, TEXT("%s placed %s: BuildTime %.2f (base %.2f), health %.0f/%.0f, bIsInitiallyBuilding %s; placer BuildSpeed %.3f, %d GA_DefaultPlayer_BuildingCreated"),
-        Placer ? *Placer->GetName() : TEXT("nobody"), *Building->GetName(), BuildTime, BaseBuildTime, Building->GetHealth(), Building->GetMaxHealth(), InitiallyBuilding,
-        BuildSpeed, BuildingCreatedSpecs);
-}
-
 void AFortPlayerController::HookBuildingVTables()
 {
     UObject* PlayerControllerDefault = StaticClass()->GetDefaultObject(false);
     void** PlayerControllerVTable = PlayerControllerDefault ? *reinterpret_cast<void***>(PlayerControllerDefault) : nullptr;
+
+    // ServerOnMaterialSelection_Implementation (10.40 has the RPC, 7.40 doesn't) is stripped the same way: 12.50
+    // (CL-13137020) has the shared empty function 0x6879A0 in slot 0x226 of the controller vtables 0x5DA2848, 0x60A7A38
+    // and 0x60BEA88 (its exec 0x2A05820 calls _Validate at +0x1128, then it at +0x1130). It needs none of the building
+    // helpers found below, so it is restored before they are looked for.
+    UFunction* MaterialSelection = HasBuildResourceSelection() ? FindStaticFunction_ServerOnMaterialSelection() : nullptr;
+    const int32_t MaterialSelectionIndex = MaterialSelection ? Finder::ImplementationIndex(MaterialSelection) : -1;
+    if (PlayerControllerVTable && MaterialSelectionIndex >= 0 && PlayerControllerVTable[MaterialSelectionIndex] == Natives::SharedEmptyFunction)
+    {
+        for (TObjectIterator<UClass> It; It; ++It)
+        {
+            UClass* Class = *It;
+            UObject* ClassDefault = Class->IsChildOf(StaticClass()) ? Class->GetDefaultObject(false) : nullptr;
+            void** VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
+            if (VTable && VTable[MaterialSelectionIndex] == Natives::SharedEmptyFunction)
+            {
+                Hooks::SwapVTable(L"AFortPlayerController::ServerOnMaterialSelection_Implementation", VTable, MaterialSelectionIndex, reinterpret_cast<void*>(&ServerOnMaterialSelection_ImplementationHK));
+            }
+        }
+    }
+
     const TTuple<UFunction*, void*, const wchar_t*> Restorations[] = {
         MakeTuple(StaticFunction_ServerCreateBuildingActor(), FCreateBuildingActorData::StaticStruct()
             ? reinterpret_cast<void*>(static_cast<void (*)(AFortPlayerController*, const FCreateBuildingActorData&)>(&ServerCreateBuildingActor_ImplementationHK))
@@ -314,6 +289,12 @@ void AFortPlayerController::ServerCreateBuildingActor_Implementation(const FCrea
     FBuildingClassData BuildingClassData;
     BuildingClassData.BuildingClass = BuildableClasses[Handle];
     BuildingClassData.UpgradeLevel = CreateBuildingData.BuildingClassData.GetGameUpgradeLevel();
+    // Where a piece was destroyed a moment ago the request waits with the other players' (from 10.40).
+    AFortGameMode* GameMode = Cast<AFortGameMode>(AuthGameModeOf(this));
+    if (GameMode && GameMode->AddContestedBuildingRequest(this, BuildingClassData, CreateBuildingData.BuildLoc, CreateBuildingData.BuildRot, CreateBuildingData.bMirrored))
+    {
+        return;
+    }
     CreateBuildingActor(BuildingClassData, CreateBuildingData.BuildLoc, CreateBuildingData.BuildRot, CreateBuildingData.bMirrored);
 #endif
 }
@@ -347,6 +328,16 @@ ABuildingSMActor* AFortPlayerController::CreateBuildingActor(const FBuildingClas
     {
         return nullptr;
     }
+    // Creative's hub, and an island whose game doesn't allow building: the volume's CreativeMutator_Minigame_BlockBuilding. The
+    // stripped body's own call (best guess of its place): no code in the client asks the game state on the server.
+    UWorld* const BuildWorld = GetWorld();
+    AFortGameStateAthena* const AthenaGameState = BuildWorld ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(BuildWorld->GetGameState())) : nullptr;
+    AFortPawn* const BuildPawn = MyFortPawn;
+    if (!bIgnoreInteractBuildCheck && AthenaGameState && BuildPawn && AthenaGameState->ShouldBlockBuilding(reinterpret_cast<const AActor*>(BuildPawn)))
+    {
+        UE_LOG(LogFortBuilding, Log, TEXT("%s can't build here: its volume's mutators block building"), *GetName());
+        return nullptr;
+    }
     FBuildingClassData AffordClassData = BuildingClassData;
     const bool bCanAfford = bIgnoreCost || CallVirtual<bool>(this, Natives::AFortPlayerController_CanAffordToPlaceBuildableClassIndex, &AffordClassData);
     // 1.8's check (0x82FD70, gone from 1.8.1): HasRequiredBuildingLevel with the class's resource type.
@@ -375,12 +366,16 @@ ABuildingSMActor* AFortPlayerController::CreateBuildingActor(const FBuildingClas
     // The piece at Location: what the grid says is in the way goes, and the piece is spawned as the player's.
     const auto Place = [&](const FVector& Location, const FRotator& Rotation, TArray<ABuildingActor*>& InTheWay) -> ABuildingSMActor*
     {
+        FTransform SpawnTransform;
+        SpawnTransform.Rotation = Rotation.Quaternion();
+        SpawnTransform.SetLocation(Location);
+
         // Props and trees in the way die as if they lost their support.
         const FGameplayTag StructuralDeath{ FName(L"Gameplay.Effect.InstantDeath.StructuralSupport") };
         for (int32_t Index = 0; Index < InTheWay.Num(); ++Index)
         {
             ABuildingActor* Existing = InTheWay[Index];
-            if (Existing && Existing->bDestroyOnPlayerBuildingPlacement)
+            if (Existing && Existing->IsDestroyedByPlacementOf(BuildingDefault, SpawnTransform))
             {
                 Existing->Die(StructuralDeath, nullptr, nullptr);
             }
@@ -388,9 +383,6 @@ ABuildingSMActor* AFortPlayerController::CreateBuildingActor(const FBuildingClas
 
         FActorSpawnParameters SpawnParameters;
         SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-        FTransform SpawnTransform;
-        SpawnTransform.Rotation = Rotation.Quaternion();
-        SpawnTransform.SetLocation(Location);
         ABuildingSMActor* Placed = Cast<ABuildingSMActor>(World->SpawnActor(BuildingClass, &SpawnTransform, SpawnParameters));
         if (!Placed)
         {
@@ -406,9 +398,14 @@ ABuildingSMActor* AFortPlayerController::CreateBuildingActor(const FBuildingClas
         MarkPlayerPlaced(Placed);
         CallVirtual<void>(Placed, Natives::ABuildingActor_InitializeBuildingActorIndex, EFortBuildingInitializationReason::Spawned, WorldPlayerId, static_cast<void*>(nullptr), static_cast<void*>(nullptr), false);
         CallVirtual<void>(Placed, Natives::ABuildingActor_PostInitializeSpawnedBuildingActorIndex, EFortBuildingInitializationReason::Spawned);
-        LogPlacedPieceBuildUp(Placed, FortPlayerState);
         UAthenaNavSystem::AddDirtyArea(Placed);
-        AFortMissionStormSafeZone::NotifyPlayerPlacedBuildingActor(Placed, Cast<AFortPlayerPawn>(static_cast<AFortPawn*>(MyFortPawn)));
+        // Epic's server building step (stripped with ServerCreateBuildingActor_Implementation) tells the builder's storm
+        // shield component, which fires a storm safe zone's OnPlayerPlacedBuildingActorInRadius (best guess of the call site).
+        AFortPawn* BuilderPawn = static_cast<AFortPawn*>(MyFortPawn);
+        if (BuilderPawn && AFortPawn::HasStormShieldComponent() && BuilderPawn->StormShieldComponent)
+        {
+            BuilderPawn->StormShieldComponent->CheckIfPlayerPlacedBuildingInSafeArea(Placed);
+        }
         return Placed;
     };
     // The game mode scores a piece with its builder; Battle Royale's gives it the builder's team there (#120).
@@ -433,7 +430,7 @@ ABuildingSMActor* AFortPlayerController::CreateBuildingActor(const FBuildingClas
     Score(Building);
     if (AFortPawn* Pawn = MyFortPawn)
     {
-        UAISense_Hearing::ReportNoiseEvent(Pawn, PieceLocation(Building), BuildingNoiseLoudness, Pawn, BuildingNoiseRange, FName());
+        UFortAIFunctionLibrary::MakeNoiseEventAtLocation(Pawn, BuildingNoiseRange, PieceLocation(Building), FName(L"Building"));
     }
 
     // 7.20: "To help with situations where walls are built mostly underground, we've added functionality where an extra
@@ -641,7 +638,7 @@ void AFortPlayerController::ServerRepairBuildingActor_Implementation(ABuildingSM
     }
     if (AFortPawn* Pawn = MyFortPawn)
     {
-        UAISense_Hearing::ReportNoiseEvent(Pawn, Location, BuildingNoiseLoudness, Pawn, BuildingNoiseRange, FName());
+        UFortAIFunctionLibrary::MakeNoiseEventAtLocation(Pawn, BuildingNoiseRange, Location, FName(L"Building"));
     }
 
     // Every player in the world hears the repair start there (0x5FE470). 5.21 (CL-4288479) moves StartRepairSound to
@@ -653,11 +650,12 @@ void AFortPlayerController::ServerRepairBuildingActor_Implementation(ABuildingSM
     const TAssetPtr<UObject>& RepairSound = StartRepairSound;
     if (UObject* Sound = RepairSound.LoadSynchronous())
     {
-        for (TObjectIterator<AFortPlayerController> It; It; ++It)
+        for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
         {
-            if (It->GetWorld() == World && !It->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+            AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+            if (PlayerController)
             {
-                It->FortClientPlaySoundAtLocation(Sound, Location, 1.0f, 1.0f);
+                PlayerController->FortClientPlaySoundAtLocation(Sound, Location, 1.0f, 1.0f);
             }
         }
     }
@@ -674,6 +672,24 @@ void AFortPlayerController::ServerUpgradeBuildingActor_Implementation(ABuildingA
 #endif
 }
 
+void AFortPlayerController::ServerOnMaterialSelection_Implementation(EFortResourceType NewResourceType, uint8_t NewResourceLevel)
+{
+#if WITH_SERVER_CODE
+    // The client's LocalOnMaterialSelection (21.40 0x14AB68EA0, 12.50 0x2351340) sets these two on its own controller and
+    // sends them here whenever the player changes material. The server reads them where it picks a piece itself: for a
+    // trap with nothing under it, FindAvailableBuildingClassForBuildingTypeAndEditModePattern (12.50 0x2338780, 10.40
+    // 0x199BDD0) takes the affordable class of CurrentResourceType, and with this left at wood the piece was wood whatever
+    // the player had selected (#1187). Best guess: no build keeps the body (21.40's 0x14AB92580 is stripped too).
+    CurrentResourceType = NewResourceType;
+    CurrentResourceLevel = NewResourceLevel;
+#endif
+}
+
+void AFortPlayerController::ServerOnMaterialSelection_ImplementationHK(AFortPlayerController* This, uint8_t NewResourceType, uint8_t NewResourceLevel)
+{
+    This->ServerOnMaterialSelection_Implementation(EFortResourceType{ NewResourceType }, NewResourceLevel);
+}
+
 void AFortPlayerController::ServerCreateBuildingActor_ImplementationHK(AFortPlayerController* This, const FBuildingClassData& BuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored)
 {
     This->ServerCreateBuildingActor_Implementation(BuildingClassData, BuildLoc, BuildRot, bMirrored);
@@ -682,6 +698,14 @@ void AFortPlayerController::ServerCreateBuildingActor_ImplementationHK(AFortPlay
 void AFortPlayerController::ServerCreateBuildingActor_ImplementationHK(AFortPlayerController* This, const FCreateBuildingActorData& CreateBuildingData)
 {
     This->ServerCreateBuildingActor_Implementation(CreateBuildingData);
+}
+
+ABuildingSMActor* AFortPlayerController::ServerCreateBuildingActorInternalHK(AFortPlayerController* This, const FBuildingClassData& BuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored,
+    float SyncKey, bool bIgnoreInteractBuildCheck, bool bIgnoreCost, bool bIgnoreBuildingValidity)
+{
+    // The queued request's class data is the one ServerCreateBuildingActor_Implementation made. The contested call passes
+    // true as its last flag; which check that skips on a class the server took from its own list makes no difference here.
+    return This ? This->CreateBuildingActor(BuildingClassData, BuildLoc, BuildRot, bMirrored, bIgnoreInteractBuildCheck, bIgnoreCost, bIgnoreBuildingValidity) : nullptr;
 }
 
 ABuildingSMActor* AFortPlayerController::CreateBuildingActorHK(AFortPlayerController* This, const FBuildingClassData& InBuildingClassData, const FVector& BuildLoc, const FRotator& BuildRot, bool bMirrored,

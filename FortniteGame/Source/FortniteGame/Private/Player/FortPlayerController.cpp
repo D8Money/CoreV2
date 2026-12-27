@@ -4,6 +4,7 @@
 #include "Abilities/FortAbilityKit.h"
 #include "Abilities/FortGameplayAbility_RangedWeapon.h"
 #include "Athena/FortGameModeAthena.h"
+#include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/FortPlayerControllerAthenaXPComponent.h"
 #include "Athena/FortPlayerPawnAthena.h"
@@ -20,6 +21,9 @@
 #include "Configuration.h"
 #include "Containers/Map.h"
 #include "Containers/StringConv.h"
+#include "Creative/FortActorOptionsComponent.h"
+#include "Creative/FortLevelSaveComponent.h"
+#include "Creative/FortVolume.h"
 #include "Engine/World.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
@@ -43,18 +47,24 @@
 #include "Items/FortPickup.h"
 #include "Items/FortPickupInstigatorRegistryComponent.h"
 #include "Items/FortQuickBars.h"
+#include "Items/InventoryManagementLibrary.h"
+#include "Kismet/GameplayStatics.h"
 #include "Finder.h"
 #include "GameFramework/Character.h"
 #include "Log.h"
 #include "Misc/Char.h"
 #include "Misc/CString.h"
 #include "Logging/LogMacros.h"
+#include "Missions/FortItemDroppedParams.h"
 #include "Natives.h"
 #include "Online/FortMcpProfileCampaign.h"
 #include "Online/NotForLicensees/FortMcpConfig.h"
 #include "Pawns/FortPawn.h"
 #include "Pawns/FortPlayerPawn.h"
 #include "Player/FortCheatManager.h"
+#include "Player/FortControllerComponent_Collections.h"
+#include "Player/FortControllerComponent_RechargeWeapons.h"
+#include "Player/FortPlayerControllerOutpost.h"
 #include "Player/FortPlayerControllerPvE.h"
 #include "Player/FortPlayerControllerZone.h"
 #include "Player/FortPlayerState.h"
@@ -67,10 +77,12 @@
 #include "UObject/UObjectIterator.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/UnrealType.h"
+#include "UObject/WeakObjectPtr.h"
 #include "Vehicles/FortCharacterVehicle.h"
 #include "Vehicles/FortVehicleSeatWeaponComponent.h"
 #include "Weapons/FortWeapon.h"
 
+#include <cfloat>
 #include <vector>
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortPlayerController, Log, All);
@@ -112,20 +124,23 @@ static void LogHomebaseStats(AFortPlayerController* PlayerController)
 
     // What the stats effect's stat step reads (AFortGameState::ApplyPersonalHomebaseData, 7.00 0xEC3E60, through
     // 0xF34270; 6.31 0xF97D60): the account profile's quantity of each Stat: item, asked with the profile's own
-    // virtual that step calls (`call [rax+248h]` on 6.31 and 7.00, its slot read from the call after the
-    // "Stat:fortitude" reference). Against the stats above it tells whether the profile or the effect loses them.
+    // virtual that step calls, its slot read from the first `call [rax+disp32]` after the "Stat:fortitude" reference:
+    // 0x248 on 6.31, 7.00 and 9.41 (within 0x40 bytes; 9.41 +0x29); 0x270 on 12.00 (CL-11556442, the step at image
+    // +0x227D9F0, ref +0x227DBD2 -> call +0x2A) and 12.60 (CL-13315662, ApplyPersonalHomebaseData +0x1E8F630 -> the
+    // step at image +0x2504100, ref +0x25042B6 -> call +0x97, after the string's FString is built inline). Against the
+    // stats above it tells whether the profile or the effect loses them.
     static const int32_t QuantitySlot = []
     {
         for (const uintptr_t Ref : Finder::StringRefs("Stat:fortitude"))
         {
             const uint8_t* Code = reinterpret_cast<const uint8_t*>(Ref);
-            for (int32_t Offset = 0; Offset < 0x40; ++Offset)
+            for (int32_t Offset = 0; Offset < 0xA0; ++Offset)
             {
                 if (Code[Offset] == 0xFF && Code[Offset + 1] == 0x90)
                 {
                     const int32_t Displacement = *reinterpret_cast<const int32_t*>(Code + Offset + 2);
-                    // Only the slot checked on 6.31 and 7.00: another build's call there is unchecked.
-                    return Displacement == 0x248 ? Displacement / 8 : -1;
+                    // Only the slots checked on those builds: another build's call there is unchecked.
+                    return (Displacement == 0x248 && Offset < 0x40) || Displacement == 0x270 ? Displacement / 8 : -1;
                 }
             }
         }
@@ -135,7 +150,7 @@ static void LogHomebaseStats(AFortPlayerController* PlayerController)
     UFortMcpProfileCampaign* AccountProfile = PlayerInfo ? static_cast<UFortMcpProfileCampaign*>(PlayerInfo->AccountProfile) : nullptr;
     if (QuantitySlot < 0 || !AccountProfile)
     {
-        UE_LOG(LogFort, Log, TEXT("Possess: %s's profile Stat items: %s"), *PlayerController->GetName(), QuantitySlot < 0 ? TEXT("the quantity getter wasn't found (checked on 6.31 and 7.00 only)") : TEXT("no account profile"));
+        UE_LOG(LogFort, Log, TEXT("Possess: %s's profile Stat items: %s"), *PlayerController->GetName(), QuantitySlot < 0 ? TEXT("the quantity getter wasn't found (checked on 6.31, 7.00, 9.41, 12.00 and 12.60 only)") : TEXT("no account profile"));
         return;
     }
     FString Items;
@@ -346,23 +361,6 @@ static TMap<FString, FCheatPermission> CheatPermissions;
 // again.
 static bool bCheatPermissionsUnsupported = false;
 
-// An MCP account id is 32 hex digits (an invalid id's ToString is "INVALID").
-static bool IsCheatAccountId(const FString& Id)
-{
-    if (Id.IsEmpty() || Id.Len() > 64)
-    {
-        return false;
-    }
-    for (int32_t Index = 0; Index < Id.Len(); ++Index)
-    {
-        if (!FChar::IsHexDigit(Id[Index]))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Text for a URL's query: UTF-8, with everything but letters, digits and -_.~ %-escaped.
 static FString QueryEscape(const FString& Text)
 {
@@ -470,8 +468,64 @@ static void AskCheatPermission(const FString& Key, const FString& AccountId, con
     });
 }
 
+// The pawn of a player whose profiles came late. AFortPlayerController::CanRestartPlayer (12.00 slot 0x19C, 14.20 0x2ABD1B0)
+// refuses one while they are fetched ("IsFinalizingMcpLogin() returned true"), and the game mode asks it twice at most: as
+// the match starts and in OnReadyToStartMatch (14.20 0x2B321D0: PlayerCanRestart, then RestartPlayer), which this repeats
+// once. Epic's own second request, if its server had one, isn't in the builds: Login's completion is unbound.
+static void RestartPlayerAfterMcpLogin(AFortPlayerController* PlayerController)
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = PlayerController->GetWorld();
+    AFortGameMode* const GameMode = World ? Cast<AFortGameMode>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr;
+    AFortPlayerState* const FortPlayerState = Cast<AFortPlayerState>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerController->PlayerState)));
+    // Only the first pawn: a player who had one (bHasStartedPlaying) is dead or respawns the mode's own way. A player who
+    // isn't ready yet is asked for by their report, and PlayerCanRestart refuses a spectator.
+    if (!GameMode || !FortPlayerState || FortPlayerState->bHasStartedPlaying || PlayerController->Pawn || !PlayerController->bReadyToStartMatch)
+    {
+        return;
+    }
+    // Not once a bus has flown: it takes the players along without a pawn, and they get theirs as they jump.
+    AFortGameStateAthena* const GameState = Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState()));
+    const bool bBusHasFlown = GameState && GameState->GamePhase > EAthenaGamePhase::GetWarmup() && AFortGameStateAthena::HasAircraftStartTime() && GameState->AircraftStartTime > 0.0f;
+    const bool bCanRestart = !bBusHasFlown && GameMode->PlayerCanRestart(PlayerController);
+    if (bCanRestart)
+    {
+        GameMode->RestartPlayer(PlayerController);
+    }
+    UE_LOG(LogFort, Log, TEXT("Late profiles: %s was ready before they came in, %s"), *GetNameSafe(PlayerController),
+        PlayerController->Pawn ? TEXT("has a pawn now") : bBusHasFlown ? TEXT("the bus gives the pawn") : bCanRestart ? TEXT("but got no pawn") : TEXT("the game mode gives none now"));
+#endif
+}
+
+// Epic's InitializeMcpProfile (21.40 0x14AB5AC30, 12.61 0xFFFF80099B3AB4A0, 1.7.2 0x7FF74EEC0CF0) is intact in every
+// build and called by Epic's own AFortGameMode::Login (21.40 0x149E2A103, 12.61 0xFFFF80099AE8D560, 1.7.2 0x7FF74EC2ED50),
+// ReceivedPlayer and SeamlessTravelFrom. It only sets up the profiles: ReinitializeAllMcpProfiles (21.40 0x14AB87840,
+// 12.61 slot 899) spawns the WorldInventory and OutpostInventory actors, then PostCreateMcpProfile and the profile
+// delegates; it gives no item. Epic's grant is compiled out of every exe with nothing left to restore or bind: 21.40's
+// AFortGameModeAthena::GetStartingItems (0x148FC33A0, StartingItems plus the mutators' overrides) has no caller,
+// AFortPlayerController has no InitializeInventory override (only IFortInventoryOwnerInterface's stub 0x14500BB30),
+// SpawnQuickBars is client-only from 7.40 (21.40 Athena's spawns ClientQuickBars), and no profile delegate fires for it.
+// So Core's setup runs right after Epic's call returns, the first moment the world inventory exists.
 bool AFortPlayerController::InitializeMcpProfile(const void* OnComplete)
 {
+#if WITH_SERVER_CODE
+    // Login passes an unbound OnComplete, and a player whose profiles come after both their ready report and the match's
+    // start is never asked for again (RestartPlayerAfterMcpLogin): Core's own completion goes in its place.
+    TBaseDelegate<void, const FMcpQueryResult&> OnProfilesSynchronized;
+    if (bMcpLoginBlocksRestart && Role == ROLE_Authority && OnComplete && !static_cast<const FDelegateBase*>(OnComplete)->IsBound())
+    {
+        OnProfilesSynchronized.CopyFrom(TBaseDelegate<void, const FMcpQueryResult&>::CreateWeakLambda(this, [this](const FMcpQueryResult&)
+        {
+            // UFortRegisteredPlayerInfo::UpdateSynchronizeRequest (14.20 0x26AC960) runs this before it takes the request
+            // off the list that CanRestartPlayer asks, so the player is still refused here.
+            if (UWorld* const World = GetWorld())
+            {
+                World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]() { RestartPlayerAfterMcpLogin(this); }));
+            }
+        }));
+        OnComplete = &OnProfilesSynchronized;
+    }
+#endif
     const bool bInitialized = InitializeMcpProfileOG(this, OnComplete);
 
 #if WITH_SERVER_CODE
@@ -493,7 +547,8 @@ bool AFortPlayerController::InitializeMcpProfile(const void* OnComplete)
         AFortGameModeAthena* AthenaGameMode = World ? Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr;
         if (AthenaGameMode)
         {
-            if (AFortPlayerControllerAthena* AthenaController = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(this)))
+            AFortPlayerControllerAthena* const AthenaController = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(this));
+            if (AthenaController)
             {
                 AthenaController->SetupBackpackSize();
                 // Creative's bIsAllowedToPublish, asked while the profiles are set up so it reaches the client before its
@@ -501,7 +556,14 @@ bool AFortPlayerController::InitializeMcpProfile(const void* OnComplete)
                 AthenaController->QueryPublishingPermission();
                 AthenaController->GiveTutorialPickaxe();
             }
-            GiveStartingItems(AthenaGameMode->StartingItems);
+            // Without a pickaxe the building pieces stay out too (#1207), Core's: the client equips the first wall it slots
+            // (13.00 AddItemInternal 0x24B9D60), and with an empty primary bar neither the build key nor
+            // Gameplay.Action.Player.BlockBuildMode, which Party Royale's modifier gives, takes it out of build mode again
+            // (0x27E6A80 -> 0x24E2B80, no focus for an empty slot).
+            if (!AthenaController || AthenaController->PlaylistRequiresPickaxe())
+            {
+                GiveStartingItems(AthenaGameMode->StartingItems);
+            }
         }
         else if (UGameDataSTW* GameDataSTW = UFortAssetManager::Get().GetGameDataSTW())
         {
@@ -544,6 +606,7 @@ void AFortPlayerController::ServerSetPartyOwner(const FUniqueNetIdRepl& PartyOwn
 
 static void AddHeroAbilityKitGadgetsToQuickBars(AFortPlayerController* PlayerController);
 static void ApplyHomebaseGadgets(AFortPlayerController* PlayerController);
+static void RemoveSurplusBuildingTools(AFortPlayerController* PlayerController);
 static bool ApplyHeroLoadoutGadgetsAndItems(AFortPlayerController* PlayerController);
 static void EndWeaponAbilities(AFortPlayerController* PlayerController, AFortWeapon* Weapon);
 
@@ -653,6 +716,11 @@ void AFortPlayerController::Possess(APawn* InPawn)
     {
         AFortPawn::RestoreCheatMoveSpeedsOfDeadPawns();
         UFortCheatManager::ReapplyBoosts(this);
+        // An outpost's owner hears of their account inventory's changes (a storm shield upgrade's new level).
+        if (AFortPlayerControllerOutpost* OutpostController = Cast<AFortPlayerControllerOutpost>(reinterpret_cast<UObject*>(this)))
+        {
+            OutpostController->BindToAccountInventoryChanged();
+        }
         // 7.40 on: the quest manager the native senders ask (the damage flush's GetQuestManager(Invalid)) lists which
         // quests listen to each stat event (#738, #740).
         if (UFortQuestManager* QuestManager = GetQuestManager(ESubGame::GetInvalid()))
@@ -734,10 +802,15 @@ void AFortPlayerController::Possess(APawn* InPawn)
         }
     }
 
-    // 8.00 (CL-5203069) on, AFortGameState::ApplyHomebaseEffectsOnPlayerSetup applies the hero's effects and abilities in
-    // Save the World only, where Core equips the generic player ability set (UFortGlobals::ApplyHeroEffectsAndAbilities).
-    // A Battle Royale player gets the set here, on the player state's ability system the pawn has just taken.
-    if (PossessedPlayerPawn && !bDisguisePossess && Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly && AFortGameModeAthena::GetCurrent(this))
+    // 8.00 (CL-5203069) on, a player's generic ability set (jump, sprint, crouch, interact, DBNO, ...; GAS_AthenaPlayer in
+    // the Athena sub game) comes from UFortGlobals::InitializePlayerGameplayAbilities, on the player state's ability system
+    // the pawn has just taken, in every sub game. Epic's player call is server code, compiled out of every client exe
+    // (21.40 too). Where it ran: 21.40's UFortGlobals::EquipGameFeaturePlayerAbilitySetForAllInitializedPlayers
+    // (0x149E7C330) gives a feature's set to each controller whose pawn is an AFortPlayerPawn with
+    // ShouldInitializeGameplayAbilitiesForPlayer() (false for AFortRemoteControlledPawnAthena and AFortCharacterVehicle,
+    // returned above), so the grant runs when a controller possesses a player pawn. Best guess: the server half of
+    // AFortPlayerPawn::PossessedBy, which this Possess wraps. Before 8.00 the set comes from UFortGlobals::Hook's fallback.
+    if (PossessedPlayerPawn && !bDisguisePossess && Natives::UFortGlobals_ApplyHeroEffectsAndAbilitiesCampaignOnly)
     {
         static UClass* const PlayerStateInterfaceClass = FindObject<UClass>(nullptr, L"/Script/GameplayAbilities.AbilitySystemInterface");
         UObject* const PlayerStateObject = reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerState));
@@ -789,7 +862,6 @@ void AFortPlayerController::Possess(APawn* InPawn)
             UFortHeroType* HeroType = AthenaHero ? AthenaHero->GetHeroTypeBP() : nullptr;
             UE_LOG(LogFort, Log, TEXT("Possess: %s plays %s with health %.0f/%.0f, shield %.0f/%.0f"), *GetNameSafe(this), *GetNameSafe(HeroType),
                 PlayerPawn->GetHealth(), PlayerPawn->GetMaxHealth(), PlayerPawn->GetShield(), PlayerPawn->GetMaxShield());
-            AthenaController->LogLoadoutEmotes(Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(PlayerPawn)));
         }
     }
 
@@ -830,10 +902,27 @@ void AFortPlayerController::Possess(APawn* InPawn)
     // TryAddToQuickBar 0x1438C20 for each item not yet on its quickbars).
     if (Role == ROLE_Authority && (Bars || !HasQuickBars()) && MyFortPawn && !bDisguisePossess && !AFortGameModeAthena::GetCurrent(this))
     {
+        RemoveSurplusBuildingTools(this);
         AddHeroAbilityKitGadgetsToQuickBars(this);
         ApplyHarvestingTool();
         ApplyHomebaseGadgets(this);
         LogHomebaseStats(this);
+
+        // 7.40: the two flags the client's quickbar setup waits on (0x1409670) are set again here. InitializeInventory
+        // sets them during Login, and PostLogin clears them: AFortGameMode::GenericPlayerInitialization (0x100D770) calls
+        // the controller's slot 0x293 (0x1416A20) and, on the client, the ClientOnGenericPlayerInitialization RPC
+        // (0x13F30E0) that runs the same slot; it calls slot 0x297 (0x14259E0), which zeroes both (mov word [+0x170C], 0).
+        // Nothing set them after that, so they never reached the client as true and it built no quickbars: no harvesting
+        // tool or weapon slot in any 7.40 Save the World mission (#1177, #533). Epic's server set them once the
+        // inventories were made, which there came after the player's initialization (stripped; its function wasn't
+        // found). They replicate with UpdateQuickBars as their RepNotify.
+        if (!HasQuickBars() && HasInitializedInventoryFlags() && WorldInventory && (!bHasInitializedWorldInventory || !bHasInitializedHeroInventory))
+        {
+            bHasInitializedWorldInventory = true;
+            bHasInitializedHeroInventory = true;
+            ForceNetUpdate();
+            UE_LOG(LogFort, Log, TEXT("Possess: %s's world and hero inventories are ready for its quickbars again (the player's initialization cleared both flags)"), *GetNameSafe(this));
+        }
 
         // 7.40: the layout InitializeInventory cached at login (RestorePlayerQuickBars) goes to the client now. Sent from
         // Login it was lost, as the controller had no connection yet (#533: the client never built its quickbars).
@@ -1012,7 +1101,8 @@ void AFortPlayerController::InitializeInventory(const TStructArray<FItemDefiniti
     // caches it and Possess hands it over) and both of these are set (AFortPlayerController's 0x1409670, which its quickbar setup 0x1431460
     // asks; they replicate with UpdateQuickBars as their RepNotify). Nothing in the exe sets them: the server's code is
     // stripped. Core's: both here, once the world inventory has its items; later items (the hero's kit) reach the client's
-    // quickbars as any item it gains.
+    // quickbars as any item it gains. During Login this doesn't last: PostLogin's player initialization clears both, and Possess
+    // sets them again (#1177).
     if (!HasQuickBars() && HasInitializedInventoryFlags())
     {
         bHasInitializedWorldInventory = true;
@@ -1020,6 +1110,68 @@ void AFortPlayerController::InitializeInventory(const TStructArray<FItemDefiniti
         ForceNetUpdate();
         UE_LOG(LogFort, Log, TEXT("InitializeInventory: %s's world and hero inventories are ready for its quickbars (%d items)"), *GetNameSafe(this), Instances.Num());
     }
+#endif
+}
+
+// Core gives the building pieces and the edit tool in InitializeInventory, inside Login. Epic's server made the inventories
+// at the player's restart, once their profiles were in (CanRestartPlayer: "IsFinalizingMcpLogin() returned true and must be
+// false for ConstructInventories to succeed"), so it gave only what the saved backpack lacked. A backpack that was saved with
+// its own set brings it after Core's, both are saved, and every zone left five more tools in the profile. By the first
+// Possess the backpack is in: one of each stays, the one on a quickbar, or the first. Only the two exact classes: this
+// deletes what the player saved, so no other kind of item may be taken for one (21.40's UFortSmartBuildingItemDefinition
+// derives from the first).
+static void RemoveSurplusBuildingTools(AFortPlayerController* PlayerController)
+{
+#if WITH_SERVER_CODE
+    AFortInventory* Inventory = PlayerController->WorldInventory;
+    static UClass* const BuildingItemClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortBuildingItemDefinition");
+    static UClass* const EditToolClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortEditToolItemDefinition");
+    if (!Inventory || !AFortPlayerController::HasInventoryRemovalHook())
+    {
+        return;
+    }
+
+    AFortQuickBars* Bars = PlayerController->QuickBars;
+    FFortItemList& ItemList = Inventory->Inventory;
+    TArray<UFortWorldItem*>& Instances = ItemList.ItemInstances;
+    TMap<const UFortItemDefinition*, FGuid> Kept;
+    TArray<FGuid> Surplus;
+    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
+    {
+        FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
+        const UFortItemDefinition* ItemDefinition = ItemEntry ? static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition) : nullptr;
+        UClass* const ItemClass = ItemDefinition ? ItemDefinition->GetClass() : nullptr;
+        if (!ItemClass || (ItemClass != BuildingItemClass && ItemClass != EditToolClass))
+        {
+            continue;
+        }
+        const FGuid ItemGuid = ItemEntry->ItemGuid;
+        FGuid* const KeptItem = Kept.Find(ItemDefinition);
+        if (!KeptItem)
+        {
+            Kept.Add(ItemDefinition, ItemGuid);
+        }
+        else if (Bars && !Bars->ContainsItem(*KeptItem) && Bars->ContainsItem(ItemGuid))
+        {
+            Surplus.Add(*KeptItem);
+            *KeptItem = ItemGuid;
+        }
+        else
+        {
+            Surplus.Add(ItemGuid);
+        }
+    }
+    if (Surplus.Num() == 0)
+    {
+        return;
+    }
+
+    int32_t Removed = 0;
+    for (const FGuid& ItemGuid : Surplus)
+    {
+        Removed += UFortKismetLibrary::K2_RemoveItemFromPlayerByGuid(PlayerController, ItemGuid, -1, true);
+    }
+    UE_LOG(LogFort, Log, TEXT("Possess: %s's backpack had %d surplus building tools, %d removed"), *GetNameSafe(PlayerController), Surplus.Num(), Removed);
 #endif
 }
 
@@ -1161,9 +1313,18 @@ void AFortPlayerController::GiveStartingItems(const TStructArray<FItemAndCount>&
 void AFortPlayerController::TryAddToQuickBar(UFortWorldItem* Item)
 {
 #if WITH_SERVER_CODE
-    // 7.40 has no server quickbars: the client slots what its replicated inventory gains (ClientQuickBars).
+    // 7.40 has no server quickbars: the client slots what its replicated inventory gains (ClientQuickBars). Only
+    // AFortPlayerControllerAthena's (and Spectating's) HandleInventoryLocalUpdate does that by itself (0xD959F0, 0x14072F0
+    // call the client's TryAddToQuickBar 0x1438C20); Zone's, PvE's and Outpost's use AFortPlayerController's (0x1407690),
+    // which adds nothing, so there a new item reaches the quickbars only as an Add the server queued
+    // (ProcessDelayedQuickBarActions 0x141FF90: Max_None runs TryAddToQuickBar once the item has replicated). The
+    // server code that queued it is stripped; Core's queues it here, where the server's quickbars took the item (#1182).
     if (!HasQuickBars())
     {
+        if (Item && HasDelayedQuickBarActions() && !HasDelayedQuickBarActionContainer() && !Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(this)))
+        {
+            AddDelayedQuickBarAction(EFortDelayedQuickBarAction::GetAdd(), Item, EFortQuickBars::GetMax_None(), -1);
+        }
         return;
     }
     if (!QuickBars || !Item)
@@ -1201,6 +1362,16 @@ void AFortPlayerController::TryAddToQuickBar(UFortWorldItem* Item)
                 return;
             }
         }
+    }
+#endif
+}
+
+void AFortPlayerController::AddDelayedQuickBarAction(EFortDelayedQuickBarAction Action, const UFortItem* Item, EFortQuickBars QuickBar, int32_t Slot)
+{
+#if WITH_SERVER_CODE
+    if (Role == ROLE_Authority && Item && Finder::ResolveAddDelayedQuickBarActionLive(DelayedQuickBarActionsOffset()))
+    {
+        Natives::AFortPlayerController_AddDelayedQuickBarAction(this, Action, Item, QuickBar, Slot);
     }
 #endif
 }
@@ -1447,7 +1618,7 @@ void AFortPlayerController::HookQuickBarRecordVTables()
     }
 }
 
-void AFortPlayerController::TrySetHeroImplementation(const UFortHero* NewHero, bool bSendToServer, bool bUnused)
+bool AFortPlayerController::TrySetHeroImplementation(const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn)
 {
 #if WITH_SERVER_CODE
     // Battle Royale plays one of the controller's DefaultHeroes (HID_Commando_Athena_*), which its GetOrInitializeHero
@@ -1465,21 +1636,19 @@ void AFortPlayerController::TrySetHeroImplementation(const UFortHero* NewHero, b
     if (AthenaController && AthenaController->PlaysBattleRoyaleHeroes() && !AthenaController->IsDefaultHero(NewHero))
     {
         UE_LOG(LogFort, Log, TEXT("TrySetHeroImplementation: %s plays a Battle Royale hero, not %s"), *GetName(), *NewHero->GetName());
-        if (AthenaController->HasDefaultHeroes())
-        {
-            AthenaController->GetOrInitializeHero();
-        }
-        return;
+        // Whether the controller now has a hero, as the original answers whether it set one.
+        return AthenaController->HasDefaultHeroes() && AthenaController->GetOrInitializeHero() != nullptr;
     }
 #endif
 
-    // 8.00 (CL-5203069) has no TrySetHeroImplementation to hook: Resolve.cpp leaves its native null and turns Core's
-    // hero hook off, because the game's hero loadout system sets the hero. SetupHero still reaches this when a player
+    // From 8.00 (CL-5203069) Resolve.cpp leaves the native null and Core's hero hook off, because the game's hero
+    // loadout system sets the hero (the function itself is still there, 12.61 +0x23ACE00). SetupHero still reaches this when a player
     // possesses, so without this guard the call ran a null pointer (0xC0000005 at 0x0, Core.dll+0x329343, from
     // AFortPlayerControllerAthena::SetupHero). Leave the hero to 8.00's loadout system there.
+    bool bHeroSet = false;
     if (CanTrySetHero())
     {
-        TrySetHeroImplementationOG(this, NewHero, bSendToServer, bUnused);
+        bHeroSet = TrySetHeroImplementationOG(this, NewHero, bUserRequested, bForceRespawn);
     }
 
 #if WITH_SERVER_CODE
@@ -1506,6 +1675,7 @@ void AFortPlayerController::TrySetHeroImplementation(const UFortHero* NewHero, b
         ApplyHeroAbilityKitItems(NewHero);
     }
 #endif
+    return bHeroSet;
 }
 
 void AFortPlayerController::ApplyHeroAbilityKitItems(const UFortHero* Hero)
@@ -1798,7 +1968,7 @@ static void ApplyHomebaseGadgets(AFortPlayerController* PlayerController)
     }
 
     TStructArray<FFortItemEntry> SelectableGadgets;
-    HomebaseManager->GetSelectableGadgetItems(AccountProfile, Natives::UFortRegisteredPlayerInfo_GetAbilitySystemInterface(PlayerInfo), SelectableGadgets);
+    HomebaseManager->GetSelectableGadgetItems(AccountProfile, Natives::UFortRegisteredPlayerInfo_GetAbilitySystemInterface ? Natives::UFortRegisteredPlayerInfo_GetAbilitySystemInterface(PlayerInfo) : nullptr, SelectableGadgets);
     TArray<UFortAbilityKit*> Kits;
     HomebaseManager->GetOwnedNodeAbilityKits(AccountProfile, Kits);
 
@@ -2032,9 +2202,25 @@ static void AddHeroAbilityKitGadgetsToQuickBars(AFortPlayerController* PlayerCon
 #endif
 }
 
+#if WITH_SERVER_CODE
+namespace
+{
+    // A prefab's item a player has taken in hand and whose record is still being made.
+    struct FPrefabToEquip
+    {
+        FWeakObjectPtr Player;
+        FGuid ItemGuid;
+    };
+}
+
+static TArray<FPrefabToEquip> PrefabsToEquip;
+#endif
+
 void AFortPlayerController::ServerExecuteInventoryItem_Implementation(FGuid ItemGuid)
 {
 #if WITH_SERVER_CODE
+    // Whatever the player takes in hand now, a prefab still waiting isn't it any more.
+    PrefabsToEquip.RemoveAll([this](const FPrefabToEquip& Prefab) { return !Prefab.Player.Get() || Prefab.Player.Get() == reinterpret_cast<UObject*>(this); });
     AFortInventory* Inventory = WorldInventory;
     UFortWorldItem* WorldItem = Inventory ? Inventory->FindWorldItem(ItemGuid) : nullptr;
     if (!WorldItem)
@@ -2066,7 +2252,34 @@ void AFortPlayerController::ServerExecuteInventoryItem_Implementation(FGuid Item
     FFortItemEntry& ItemEntry = WorldItem->ItemEntry;
     if (UFortWorldItemDefinition* ItemDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry.ItemDefinition)))
     {
+        // A prefab is thrown from the hand: a playset the build's cook left without a record gets one before that, so the item is
+        // equipped once the record is there.
+        UClass* const PlaysetGrenadeClass = UFortPlaysetGrenadeItemDefinition::StaticClass();
+        if (PlaysetGrenadeClass && ItemDefinition->IsA(PlaysetGrenadeClass))
+        {
+            if (UFortPlaysetItemDefinition* const Playset = reinterpret_cast<UFortPlaysetGrenadeItemDefinition*>(ItemDefinition)->GetPlaysetToSpawn())
+            {
+                const FWeakObjectPtr WeakThis(reinterpret_cast<UObject*>(this));
+                const bool bWaits = Playset->RebuildLevelSaveRecordAsync(reinterpret_cast<UObject*>(this), [WeakThis, ItemGuid]()
+                {
+                    AFortPlayerController* const This = reinterpret_cast<AFortPlayerController*>(WeakThis.Get());
+                    if (This && PrefabsToEquip.ContainsByPredicate([&](const FPrefabToEquip& Prefab) { return Prefab.Player.Get() == WeakThis.Get() && Prefab.ItemGuid == ItemGuid; }))
+                    {
+                        This->ServerExecuteInventoryItem_Implementation(ItemGuid);
+                    }
+                });
+                if (bWaits)
+                {
+                    PrefabsToEquip.Add(FPrefabToEquip{ WeakThis, ItemGuid });
+                    return;
+                }
+            }
+        }
         ItemDefinition->ServerExecute(WorldItem, this);
+        if (AFortPlayerState* const FortPlayerState = Cast<AFortPlayerState>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(PlayerState))))
+        {
+            FortPlayerState->RemoveStaleWeaponCharacterParts(Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(static_cast<AFortPawn*>(MyFortPawn))));
+        }
     }
 #endif
 }
@@ -2097,19 +2310,25 @@ bool AFortPlayerController::DropInventoryItem(const FGuid& ItemGuid, int32_t Cou
     AFortInventory* Inventory = WorldInventory;
     UFortWorldItem* WorldItem = Inventory ? Inventory->FindWorldItem(ItemGuid) : nullptr;
     AFortPawn* Pawn = MyFortPawn;
-    if (!WorldItem || !Pawn || Count <= 0)
+    if (!WorldItem || !Pawn)
     {
         return false;
     }
 
     FFortItemEntry& ItemEntry = WorldItem->ItemEntry;
     UFortWorldItemDefinition* ItemDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry.ItemDefinition));
-    if (!ItemDefinition || (!bIgnoreCanBeDropped && !ItemDefinition->bCanBeDropped))
+    if (!ItemDefinition || (Count <= 0 && (ItemEntry.Count > 0 || !ItemDefinition->CanBePickupWithCount(Count))) || (!bIgnoreCanBeDropped && !ItemDefinition->bCanBeDropped))
     {
         return false;
     }
 
     const int32_t DropCount = FMath::Min(Count, static_cast<int32_t>(ItemEntry.Count));
+    // An item the profile was sent in the middle of the mission and that hasn't worn yet (ModDurability): marked at the
+    // entry's default, 1.0, whoever picks it up would break it within its first uses.
+    if (!HasServerModDurability() && !AFortGameModeAthena::GetCurrent(this))
+    {
+        Inventory->InitializeLoadedDurability(WorldItem);
+    }
     WorldItem->SetDurability(ItemEntry.Durability);
     // A gadget's charges (11.00's Bandage Bazooka) go with the pickup, before RemoveGadgetData takes its attribute set.
     AFortPlayerControllerZone::KeepGadgetTrackedAttributes(WorldItem, Pawn);
@@ -2138,6 +2357,7 @@ bool AFortPlayerController::DropInventoryItem(const FGuid& ItemGuid, int32_t Cou
     }
     if (RemoveInventoryItem(ItemGuid, DropCount, false, true))
     {
+        UFortItemDroppedParams::SendItemDropped(this, ItemDefinition, DropCount);
         if (ItemDefinition->ShouldDestroyOnDrop(DropCount))
         {
             UE_LOG(LogFort, Log, TEXT("Drop: %s drops %d %s, destroyed (its DropBehavior)"), *GetName(), DropCount, *ItemDefinition->GetName());
@@ -2155,7 +2375,7 @@ bool AFortPlayerController::DropInventoryItem(const FGuid& ItemGuid, int32_t Cou
 #endif
 }
 
-AFortPickup* AFortPlayerController::TossDropPickup(const FFortItemEntry& DropEntry, const FFortPickupTossOverrideData* TossOverrideData)
+AActor* AFortPlayerController::TossDropPickup(const FFortItemEntry& DropEntry, const FFortPickupTossOverrideData* TossOverrideData)
 {
 #if WITH_SERVER_CODE
     AFortPawn* Pawn = MyFortPawn;
@@ -2166,6 +2386,11 @@ AFortPickup* AFortPlayerController::TossDropPickup(const FFortItemEntry& DropEnt
     }
 
     const FTransform PawnTransform = Pawn->GetTransform();
+    const FVector TossLocation = GetDropTossLocation(PawnTransform, TossOverrideData);
+    if (AActor* const DroppedActor = UFortItemEntryComponent::SpawnDroppedActor(Pawn, DropEntry, TossLocation))
+    {
+        return DroppedActor;
+    }
     const FVector Location = PawnTransform.GetLocation();
     AFortPickup* Pickup = SpawnDropPickup(DropEntry, &Location, nullptr);
     if (!Pickup)
@@ -2176,7 +2401,7 @@ AFortPickup* AFortPlayerController::TossDropPickup(const FFortItemEntry& DropEnt
     // set here. Creative's Item Spawner (Trap_Floor_Minigame_Spawner) only takes a pickup that lands in its DropBox
     // when BlueprintCanInteract(GetPawnWhoDroppedPickup()) passes.
     Pickup->PawnWhoDroppedPickup = Pawn;
-    Pickup->TossPickup(GetDropTossLocation(PawnTransform, TossOverrideData), Pawn, 0);
+    Pickup->TossPickup(TossLocation, Pawn, 0);
     // Said, so a drop the player didn't make (#344: ammo "appearing" at a player) shows in the server log.
     UE_LOG(LogFortPlayerController, Log, TEXT("Drop: %s drops %d %s as %s"), *GetName(), static_cast<int32_t>(DropEntry.Count), *ItemDefinition->GetName(), *Pickup->GetName());
     // 8.20 (CL-5625478) registers Athena.NotifyPickupSpawned as a native tag (FFortGameplayTags +0x1718, set up
@@ -2217,7 +2442,8 @@ void AFortPlayerController::DropSpecificItem(const UFortItemDefinition* DropItem
     for (int32_t Index = 0; Index < Instances.Num(); ++Index)
     {
         FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
-        if (ItemEntry && static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition) == DropItemDef && ItemEntry->Count > 0)
+        const UFortWorldItemDefinition* const ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
+        if (ItemDefinition && ItemDefinition == DropItemDef && ItemDefinition->CanBePickupWithCount(ItemEntry->Count))
         {
             const FGuid ItemGuid = ItemEntry->ItemGuid;
             ServerSpawnInventoryDrop_Implementation(ItemGuid, static_cast<int32_t>(ItemEntry->Count));
@@ -2244,7 +2470,8 @@ void AFortPlayerController::TossSpecificItem(const UFortItemDefinition* DropItem
     for (int32_t Index = 0; Index < Instances.Num(); ++Index)
     {
         FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
-        if (ItemEntry && static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition) == DropItemDef && ItemEntry->Count > 0)
+        const UFortWorldItemDefinition* const ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
+        if (ItemDefinition && ItemDefinition == DropItemDef && ItemDefinition->CanBePickupWithCount(ItemEntry->Count))
         {
             const FGuid ItemGuid = ItemEntry->ItemGuid;
             DropInventoryItem(ItemGuid, static_cast<int32_t>(ItemEntry->Count), false, &TossOverrideData);
@@ -2252,6 +2479,55 @@ void AFortPlayerController::TossSpecificItem(const UFortItemDefinition* DropItem
         }
     }
 #endif
+}
+
+namespace
+{
+    struct FItemToDrop
+    {
+        FGuid ItemGuid;
+        int32_t Count = 0;
+    };
+}
+
+static TArray<FItemToDrop> GetItemsToDrop(AFortInventory* Inventory, const UFortItemDefinition* IgnoreItemDef, const UFortItemDefinition* AdditionalIgnoreItemDef, bool bIgnoreBuildingMaterials)
+{
+    static UClass* const ResourceClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortResourceItemDefinition");
+    TArray<FItemToDrop> Drops;
+    TArray<UFortWorldItem*>& Instances = Inventory->Inventory.ItemInstances;
+    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
+    {
+        FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
+        const UFortWorldItemDefinition* ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
+        if (ItemDefinition && ItemDefinition != IgnoreItemDef && ItemDefinition != AdditionalIgnoreItemDef && ItemDefinition->bCanBeDropped && ItemDefinition->CanBePickupWithCount(ItemEntry->Count)
+            && !(bIgnoreBuildingMaterials && ResourceClass && ItemDefinition->IsA(ResourceClass)))
+        {
+            Drops.Add({ ItemEntry->ItemGuid, ItemEntry->Count });
+        }
+    }
+    return Drops;
+}
+
+// Each drop changes the inventory's list, so the drops go by guid.
+static void DropItems(AFortPlayerController* PlayerController, AFortInventory* Inventory, const TArray<FItemToDrop>& Drops, bool bSpawnPickups)
+{
+    for (const FItemToDrop& Drop : Drops)
+    {
+        UFortWorldItem* const WorldItem = Inventory->FindWorldItem(Drop.ItemGuid);
+        const int32_t Count = WorldItem ? FMath::Min<int32_t>(Drop.Count, static_cast<FFortItemEntry&>(WorldItem->ItemEntry).Count) : 0;
+        if (Count <= 0)
+        {
+            continue;
+        }
+        if (bSpawnPickups)
+        {
+            PlayerController->ServerSpawnInventoryDrop_Implementation(Drop.ItemGuid, Count);
+        }
+        else
+        {
+            PlayerController->RemoveInventoryItem(Drop.ItemGuid, Count, true);
+        }
+    }
 }
 
 // 4.1 (CL-4053532; #297). Picking up a gadget whose definition has bDropAllOnEquip (AGID_CarminePack, the Infinity
@@ -2279,56 +2555,66 @@ void AFortPlayerController::DropAllItems(const UFortItemDefinition* IgnoreItemDe
         return;
     }
 
-    static UClass* const ResourceClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortResourceItemDefinition");
-    TArray<FGuid> Drops;
-    TArray<UFortWorldItem*>& Instances = Inventory->Inventory.ItemInstances;
-    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
-    {
-        FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
-        const UFortWorldItemDefinition* ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
-        if (ItemDefinition && ItemDefinition != IgnoreItemDef && ItemDefinition != AdditionalIgnoreItemDef && ItemDefinition->bCanBeDropped && ItemEntry->Count > 0
-            && !(bIgnoreBuildingMaterials && ResourceClass && ItemDefinition->IsA(ResourceClass)))
-        {
-            Drops.Add(ItemEntry->ItemGuid);
-        }
-    }
-
-    // Each drop changes the inventory's list, so the drops go by guid.
-    for (const FGuid& ItemGuid : Drops)
-    {
-        UFortWorldItem* WorldItem = Inventory->FindWorldItem(ItemGuid);
-        if (WorldItem)
-        {
-            FFortItemEntry& ItemEntry = WorldItem->ItemEntry;
-            const int32_t Count = ItemEntry.Count;
-            if (bSpawnPickups)
-            {
-                ServerSpawnInventoryDrop_Implementation(ItemGuid, Count);
-            }
-            else
-            {
-                RemoveInventoryItem(ItemGuid, Count, true);
-            }
-        }
-    }
+    const TArray<FItemToDrop> Drops = GetItemsToDrop(Inventory, IgnoreItemDef, AdditionalIgnoreItemDef, bIgnoreBuildingMaterials);
+    DropItems(this, Inventory, Drops, bSpawnPickups);
     UE_LOG(LogFort, Log, TEXT("DropAllItems: %s %s %d items, keeping %s%s%s%s"), *GetName(), bSpawnPickups ? TEXT("dropped") : TEXT("lost"), Drops.Num(),
         IgnoreItemDef ? *IgnoreItemDef->GetName() : TEXT("nothing"), AdditionalIgnoreItemDef ? TEXT(", ") : TEXT(""), AdditionalIgnoreItemDef ? *AdditionalIgnoreItemDef->GetName() : TEXT(""),
         bIgnoreBuildingMaterials ? TEXT(" and the building materials") : TEXT(""));
 #endif
 }
 
+// Whether the player holds an item of the definition or stands at a pickup of one.
+static bool HoldsOrReachesItem(AFortPlayerController* PlayerController, const UFortItemDefinition* ItemDefinition)
+{
+    AFortInventory* Inventory = PlayerController->WorldInventory;
+    AFortPawn* Pawn = PlayerController->MyFortPawn;
+    if (!Inventory || !Pawn)
+    {
+        return false;
+    }
+    for (UFortWorldItem* Item : Inventory->Inventory.ItemInstances)
+    {
+        if (Item && static_cast<UFortItemDefinition*>(static_cast<FFortItemEntry&>(Item->ItemEntry).ItemDefinition) == ItemDefinition)
+        {
+            return true;
+        }
+    }
+    // Wider than any interact press reaches, for a player and a pickup that moved since. The build reflects no such reach.
+    constexpr float MaxDistance = 1000.0f;
+    for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(Pawn, AFortPickup::StaticClass()))
+    {
+        AFortPickup* Pickup = static_cast<AFortPickup*>(Actor);
+        if (Pickup && !Pickup->IsPendingKill() && static_cast<UFortItemDefinition*>(static_cast<FFortItemEntry&>(Pickup->PrimaryPickupItemEntry).ItemDefinition) == ItemDefinition
+            && Actor->GetDistanceTo(reinterpret_cast<AActor*>(Pawn)) <= MaxDistance)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void AFortPlayerController::ServerDropAllItems_Implementation(const UFortItemDefinition* IgnoreItemDef)
 {
 #if WITH_SERVER_CODE
-    // The client sends it only for a gadget that drops all on equip, just before it takes that gadget's pickup; the server
-    // asks the same of the item it was given, so a client can't empty its inventory onto the floor for anything else.
+    // The client sends it only for a gadget that drops all on equip, just before it takes that gadget's pickup: both of the
+    // RPC's callers are the pickup's interact (14.50 0x28134A0, 0x28135D0). A gadget given any other way drops the rest in
+    // ApplyGadgetData. The server asks the same of the item it was given, so a client can't empty its inventory onto the
+    // floor for anything else.
     const UFortGadgetItemDefinition* Gadget = Cast<UFortGadgetItemDefinition>(const_cast<UFortItemDefinition*>(IgnoreItemDef));
     if (!Gadget || !UFortGadgetItemDefinition::HasDropAllOnEquip() || !Gadget->bDropAllOnEquip)
     {
         UE_LOG(LogFort, Warning, TEXT("ServerDropAllItems: %s asked to drop all for %s, which isn't a gadget that drops all on equip"), *GetName(), IgnoreItemDef ? *IgnoreItemDef->GetName() : TEXT("nothing"));
         return;
     }
-    DropAllItems(IgnoreItemDef);
+    // The gadget has to be the player's own or one it is taking: the RPC names any definition.
+    if (!HoldsOrReachesItem(this, IgnoreItemDef))
+    {
+        UE_LOG(LogFort, Warning, TEXT("ServerDropAllItems: %s asked to drop all for %s, which it neither holds nor stands at"), *GetName(), *IgnoreItemDef->GetName());
+        return;
+    }
+    // 7.40 on, the body asks the item for this tag before the stripped call: the taker keeps the building materials.
+    static const FName KeepsMaterialsTag(L"Weapon.KeepsMaterialsOnDropAll", FNAME_Find);
+    DropAllItems(IgnoreItemDef, nullptr, !KeepsMaterialsTag.IsNone() && Gadget->GameplayTags.HasTag(FGameplayTag{ KeepsMaterialsTag }));
 #endif
 }
 
@@ -2359,6 +2645,22 @@ void AFortPlayerController::ServerCombineInventoryItems_Implementation(FGuid Tar
         UE_LOG(LogFort, Warning, TEXT("ServerCombineInventoryItems: %s asked to combine two different items"), *GetName());
         return;
     }
+    // The client compares the definitions only (14.40 0x5810C90). Save the World's traps of one definition differ in level and
+    // perks, and moving one onto the other would give it the other's: they stay apart, as a pickup keeps them (AddItemStacks).
+    // Battle Royale's and Creative's levels mean nothing on a stack (loot comes at 0, a give at 1), so those still combine.
+    UFortWorldItemDefinition* WorldItemDefinition = Cast<UFortWorldItemDefinition>(ItemDefinition);
+    if (WorldItemDefinition && !AFortGameModeAthena::GetCurrent(this))
+    {
+        if (!Natives::AFortInventory_CanStackWith)
+        {
+            Finder::ResolveBackpackLive(AFortPickup::PrimaryPickupItemEntryOffset(), UFortWorldItem::ItemEntryOffset());
+        }
+        if (!Inventory->CanStackWith(Target, SourceEntry, WorldItemDefinition->GetMaxDurability(SourceEntry.Level)))
+        {
+            UE_LOG(LogFort, Log, TEXT("ServerCombineInventoryItems: %s's two stacks of %s differ (level %d and %d), they stay apart"), *GetName(), *ItemDefinition->GetName(), static_cast<int32_t>(TargetEntry.Level), static_cast<int32_t>(SourceEntry.Level));
+            return;
+        }
+    }
 
     // Core's: as much of the source as the target's stack has room for goes onto it; what is left stays its own stack,
     // and a source moved whole is removed (with its quick bar slot).
@@ -2374,13 +2676,35 @@ void AFortPlayerController::ServerCombineInventoryItems_Implementation(FGuid Tar
 #endif
 }
 
-bool AFortPlayerController::ShouldDropItem(const UFortWorldItemDefinition* ItemDefinition, bool bShouldDrop)
+// 14.00's _Implementation (slot 0x1B9) is the shared empty function.
+void AFortPlayerController::MarkCollectionItemSeen_Implementation(const FString& CollectionType, const FString& Category, const FString& Variant)
 {
+#if WITH_SERVER_CODE
+    if (UFortControllerComponent_Collections* const Collections = UFortControllerComponent_Collections::Get(this))
+    {
+        Collections->MarkSeen(Variant);
+    }
+#endif
+}
+
+void AFortPlayerController::UpdateClientCollection(const FString& CollectionType, const FString& Category, const FFortMcpCollectedItemProperties& Properties, EFortCollectedVariantClientUpdate UpdateKind)
+{
+    Reflection::FParams Params(FindStaticFunction_UpdateClientCollection(), true);
+    Params.Set(L"CollectionType", CollectionType);
+    Params.Set(L"Category", Category);
+    Params.CopyStruct(L"Properties", &Properties);
+    // The enum's underlying type is int32.
+    Params.Set(L"UpdateKind", static_cast<int32_t>(UpdateKind));
+    Params.Call(this);
+}
+
+bool AFortPlayerController::ShouldDropItem(const UFortWorldItemDefinition* ItemDefinition, bool bShouldDrop, bool& bOutShouldDestroy)
+{
+    bOutShouldDestroy = false;
     const int32_t Index = Natives::AFortPlayerController_ShouldDropItemIndex;
     if (Index >= 0 && ItemDefinition && Natives::AFortPlayerController_ShouldDropItemHasOutParams)
     {
-        bool bShouldDestroy = false;
-        CallVirtual<void>(this, Index, ItemDefinition, &bShouldDrop, &bShouldDestroy);
+        CallVirtual<void>(this, Index, ItemDefinition, &bShouldDrop, &bOutShouldDestroy);
         return bShouldDrop;
     }
     return Index >= 0 && ItemDefinition ? CallVirtual<bool>(this, Index, ItemDefinition, bShouldDrop) : bShouldDrop;
@@ -2485,8 +2809,11 @@ void AFortPlayerController::DropItemsOnPawnDestruction(EPawnDestructionReason Re
     // items flagged leave as whole stacks, each its own pickup tossed around the pawn, as Core's other death drops.
     // Two callers reach here: the pawn-death handler (Death) and AFortPlayerController::PawnPendingDestroy (Logout: the
     // pawn of a player who is disconnecting, 12.21 0x2251F60 calls it at 0x225202C with the pawn's tags, the pawn and a
-    // local bool). The other Logout caller (12.21 0x1D9AF90, the game state's, with no tags and no pawn; 11.20 0x1C2DE7C)
-    // keeps the stub: with no pawn there is no place to drop at.
+    // local bool), and before it AFortGameStateZone::OnNetCleanupForPlayer (21.40's name; 9.41 0x1517080, 12.21 0x1D9AF90)
+    // with no tags and no pawn, as the player's connection closes (AFortPlayerController::OnNetCleanup, 9.41 0x1960750).
+    // Inferred: that one means the controller's pawn, which it still has there (21.40 0x14AB76E50 saves the inventory and
+    // destroys the controller after it). It is the only one for a Battle Royale player whose pawn stays in the match
+    // (PawnLeavingGame, 9.41 0x11BF6A0): that pawn is no longer theirs when it goes.
     if (bOutDroppedBackpack)
     {
         *bOutDroppedBackpack = false;
@@ -2504,7 +2831,8 @@ void AFortPlayerController::DropItemsOnPawnDestruction(EPawnDestructionReason Re
     {
         const UFortWorldItem* WorldItem = Instances[Index];
         const FFortItemEntry* ItemEntry = WorldItem ? &static_cast<const FFortItemEntry&>(WorldItem->ItemEntry) : nullptr;
-        if (ItemEntry && ItemEntry->Count > 0 && ShouldAlwaysDropItemOnDeathOrLogout(WorldItem, bDeath))
+        const UFortWorldItemDefinition* const ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
+        if (ItemDefinition && ItemDefinition->CanBePickupWithCount(ItemEntry->Count) && ShouldAlwaysDropItemOnDeathOrLogout(WorldItem, bDeath))
         {
             Drops.Add(ItemEntry->ItemGuid);
         }
@@ -2534,10 +2862,15 @@ void AFortPlayerController::DropItemsOnPawnDestruction(EPawnDestructionReason Re
             UFortPickupInstigatorRegistryComponent::ReleaseTrackedIndex(ItemEntry);
             if (RemoveInventoryItem(Drops[Index], Count, false, true))
             {
-                const UFortWorldItemDefinition* const DropDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(DropEntry->ItemDefinition));
+                UFortWorldItemDefinition* const DropDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(DropEntry->ItemDefinition));
+                UFortItemDroppedParams::SendItemDropped(this, DropDefinition, Count);
                 if (DropDefinition && DropDefinition->ShouldDestroyOnDrop(Count))
                 {
                     ++Destroyed;
+                }
+                else if (UFortItemEntryComponent::SpawnDroppedActor(Pawn, *DropEntry, Spots[Index], true))
+                {
+                    ++Dropped;
                 }
                 else if (AFortPickup* Pickup = SpawnDropPickup(*DropEntry, &DeathLocation, nullptr))
                 {
@@ -2582,6 +2915,15 @@ void AFortPlayerController::DropItemsOnPawnDestructionCall(AFortPlayerController
     {
         return;
     }
+    if (!Pawn && Reason == EPawnDestructionReason::Logout)
+    {
+        // Save the World's pawns always go with their player: PawnPendingDestroy's call has their drop and quest save.
+        if (!Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller)))
+        {
+            return;
+        }
+        Pawn = Controller->MyFortPawn;
+    }
     // Battle Royale's controllers drop their own way on a death, and move to their body there. A Logout (a leaving
     // player's pawn, after any death drop) drops what bDropOnLogout says in every mode.
     if (Reason == EPawnDestructionReason::Death && Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller)))
@@ -2590,6 +2932,20 @@ void AFortPlayerController::DropItemsOnPawnDestructionCall(AFortPlayerController
         return;
     }
     Controller->DropItemsOnPawnDestruction(Reason, DamageTags, Pawn, bOutDroppedBackpack);
+
+    // Save the World: quest progress is saved by a flushed event or the mission's end, which a leaver never reaches. Epic
+    // likely saves it as the player unregisters (UFortRegisteredPlayerInfo::StartUnregistration, 13.30 0x24CB520), but its
+    // UnbindFromPlayerController (0x24CD140) has emptied the quest manager by then and neither calls anything stripped on it,
+    // so it goes here, the leave's last stripped call before the game mode's Logout. On a death too: a player who leaves
+    // while waiting to respawn has no pawn to come here with.
+    if (!Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller)))
+    {
+        UFortRegisteredPlayerInfo* const PlayerInfo = Controller->MyPlayerInfo;
+        if (UFortQuestManager* const QuestManager = PlayerInfo ? PlayerInfo->GetCampaignQuestManager() : nullptr)
+        {
+            QuestManager->ProcessPendingStatEvents();
+        }
+    }
 }
 
 void AFortPlayerController::HookDropItemsOnPawnDestruction()
@@ -2603,12 +2959,32 @@ void AFortPlayerController::HookDropItemsOnPawnDestruction()
     {
         Hooks::RedirectCall(L"AFortPlayerController::PawnPendingDestroy logout inventory drop", Call, reinterpret_cast<void*>(&DropItemsOnPawnDestructionCall));
     }
+    if (uint8_t* Call = Finder::OnNetCleanupForPlayerLogoutDropCall())
+    {
+        Hooks::RedirectCall(L"AFortGameStateZone::OnNetCleanupForPlayer logout inventory drop", Call, reinterpret_cast<void*>(&DropItemsOnPawnDestructionCall));
+    }
 }
 
-bool AFortPlayerController::RemoveInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval)
+int32_t AFortPlayerController::RemoveFortItemFromPlayer(const UFortItem* Item, int32_t AmountToRemove, bool bForceRemoval)
+{
+#if WITH_SERVER_CODE
+    // No build read has the body (10.40, 12.40, 12.50, 21.40); Core's takes the item's own stack by its guid.
+    UFortWorldItem* WorldItem = Cast<UFortWorldItem>(const_cast<UFortItem*>(Item));
+    return WorldItem ? UFortKismetLibrary::K2_RemoveItemFromPlayerByGuid(this, static_cast<FFortItemEntry&>(WorldItem->ItemEntry).ItemGuid, AmountToRemove, bForceRemoval) : 0;
+#else
+    return 0;
+#endif
+}
+
+int32_t AFortPlayerController::RemoveFortItemFromPlayerHK(AFortPlayerController* This, const UFortItem* Item, int32_t AmountToRemove, bool bForceRemoval)
+{
+    return This->RemoveFortItemFromPlayer(Item, AmountToRemove, bForceRemoval);
+}
+
+bool AFortPlayerController::RemoveInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval, bool bForcePersistWhenEmpty)
 {
     void* InventoryOwner = reinterpret_cast<uint8_t*>(this) + Natives::AFortPlayerController_InventoryOwnerInterface;
-    const bool bRemoved = RemoveInventoryItemOG(InventoryOwner, ItemGuid, Count, bForceRemoveFromQuickBars, bForceRemoval);
+    const bool bRemoved = RemoveInventoryItemOG(InventoryOwner, ItemGuid, Count, bForceRemoveFromQuickBars, bForceRemoval, bForcePersistWhenEmpty);
 
 #if WITH_SERVER_CODE
     if (Role != ROLE_Authority)
@@ -2649,6 +3025,10 @@ bool AFortPlayerController::RemoveInventoryItem(const FGuid& ItemGuid, int32_t C
     {
         Inventory->UpdateWorldItemCount(WorldItem, 0);
     }
+    else if (Count >= 0 && Remaining <= 0 && !bForceRemoval && bForcePersistWhenEmpty)
+    {
+        Inventory->UpdateWorldItemCount(WorldItem, 0);
+    }
     else if (Count >= 0 && Remaining <= 0 && !bForceRemoval && WorldItemDefinition && WorldItemDefinition->ShouldPersistInInventoryWhenFinalStackEmpty() && IsFinalStack())
     {
         // 3.3's Remote Explosives (#249): the last charge thrown (GA_Athena_C4's ammo cost) leaves Athena_C4 at 0 in its
@@ -2681,6 +3061,19 @@ bool AFortPlayerController::RemoveInventoryItem(const FGuid& ItemGuid, int32_t C
 #endif
 }
 
+// The building pieces and the gadget placers (Decoy, B.A.S.E., Air Strike...) have a maximum of 1: a single wear would
+// take a tool the player can't craft again. 13.20's 40 have no durability at all, but 8.00 to 12.61's data couldn't be
+// read, so Core leaves both classes alone. Traps are placers by class (FortTrapItemDefinition derives
+// FortDecoItemDefinition) but can be crafted, and wear as the game has them.
+static bool IsPlacerOrBuildingPiece(const UFortWorldItemDefinition* ItemDefinition)
+{
+    static UClass* const BuildingClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortBuildingItemDefinition");
+    static UClass* const DecoClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortDecoItemDefinition");
+    static UClass* const TrapClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortTrapItemDefinition");
+    return (BuildingClass && ItemDefinition->IsA(BuildingClass))
+        || (DecoClass && ItemDefinition->IsA(DecoClass) && !(TrapClass && ItemDefinition->IsA(TrapClass)));
+}
+
 bool AFortPlayerController::ModDurability(const FGuid& ItemGuid, float DurabilityMod, bool bForceSet)
 {
 #if WITH_SERVER_CODE
@@ -2694,10 +3087,27 @@ bool AFortPlayerController::ModDurability(const FGuid& ItemGuid, float Durabilit
             return false;
         }
 
+        if (!bForceSet && DurabilityMod < 0.0f && !HasServerModDurability() && IsPlacerOrBuildingPiece(ItemDefinition))
+        {
+            return false;
+        }
+
+        // An item the profile was sent in the middle of the mission, after the bind that filled in the others.
+        if (!bForceSet && !HasServerModDurability())
+        {
+            Inventory->InitializeLoadedDurability(WorldItem);
+        }
+
         FFortItemEntry& ItemEntry = WorldItem->ItemEntry;
         const float MaxDurability = ItemDefinition->GetMaxDurability(WorldItem->GetLevel());
-        const float NewDurability = FMath::Clamp(bForceSet ? DurabilityMod : ItemEntry.Durability + DurabilityMod, 0.0f, FMath::Max(MaxDurability, 0.0f));
-        WorldItem->SetDurability(NewDurability);
+        float NewDurability = FMath::Clamp(bForceSet ? DurabilityMod : ItemEntry.Durability + DurabilityMod, 0.0f, FMath::Max(MaxDurability, 0.0f));
+        // A saved 1.0 reads as never tracked (AFortInventory::InitializeLoadedDurability): the save drops the entry's
+        // stateValues (10.40 0x1725D60). A launcher with one use left is kept a step below it, which its next use still ends.
+        if (!HasServerModDurability() && NewDurability == 1.0f && MaxDurability > 1.0f)
+        {
+            NewDurability = 1.0f - FLT_EPSILON;
+        }
+        Inventory->UpdateWorldItemDurability(WorldItem, NewDurability);
         if (NewDurability <= 0.0f)
         {
             HandleItemZeroDurability(ItemGuid);
@@ -2915,6 +3325,8 @@ void AFortPlayerController::SetClientPawnNewRotation(const FRotator& NewRotation
     // UFortMissionLibrary::TeleportPlayerPawn with the teleporter's yaw and pitch (GetTeleportedPawnYaw/Pitch). The
     // teleport turns the pawn on the server alone; the owning client keeps aiming its old way until it hears its new
     // control rotation, as AGameModeBase::FinishRestartPlayer tells a restarted player (roll dropped, camera reset).
+    // 13.00's other callers fit a view rotation: GA_TeleportPlayerToActor passes the look-at pitch and yaw to its target
+    // and turns the pawn no other way, GA_Athena_PapayaBooth the way out of the hiding booth.
     const FRotator Rotation(NewRotation.Pitch, NewRotation.Yaw, 0.0f);
     SetControlRotation(Rotation);
     ClientSetRotation(Rotation, true);
@@ -3120,6 +3532,29 @@ void AFortPlayerController::HookVTables()
             }
         }
 
+#if WITH_SERVER_CODE
+        // UFortCreativeCostComponent::TakeWorldResourcesFromPlayer (10.40 0x14CD0E0, 12.50 0x1D5A420, 21.40 0x149A47430) takes
+        // its cost from each of the player's resource stacks with RemoveFortItemFromPlayer(Item, Cost, true), a call of
+        // the return-0 stub (12.50 0x1D5A615 -> 0x6879D0: "mov r9b, 1; mov rdx, rsi; mov rcx, r15; call"), so what
+        // AFortPickupCreative::SetPickupTarget charges for a pickup was never taken. Only that one call, proven by its
+        // bForceRemoval; a build without the UFunction or with another shape keeps its own.
+        UFunction* const TakeWorldResourcesFromPlayer = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortCreativeCostComponent:TakeWorldResourcesFromPlayer");
+        uint8_t* const TakeCall = TakeWorldResourcesFromPlayer ? Finder::ImplementationCall(TakeWorldResourcesFromPlayer) : nullptr;
+        const uintptr_t Take = TakeCall ? Finder::RelativeTarget(reinterpret_cast<uintptr_t>(TakeCall), 1, 5) : 0;
+        uint8_t* const RemoveCall = Take && !Finder::IsStubFunction(Take) && Finder::FunctionEnd(Take) ? Finder::StrippedCallIn(Take, &Finder::IsStubFunction) : nullptr;
+        static constexpr uint8_t ForceRemoval[] = { 0x41, 0xB1, 0x01 };
+        if (RemoveCall && std::search(RemoveCall - 16, RemoveCall, std::begin(ForceRemoval), std::end(ForceRemoval)) != RemoveCall)
+        {
+            Hooks::RedirectCall(L"UFortCreativeCostComponent::TakeWorldResourcesFromPlayer -> AFortPlayerController::RemoveFortItemFromPlayer", RemoveCall, reinterpret_cast<void*>(&RemoveFortItemFromPlayerHK));
+            UE_LOG(LogFortPlayerController, Log, TEXT("Finder: UFortCreativeCostComponent::TakeWorldResourcesFromPlayer (0x%llX) charges with the stripped AFortPlayerController::RemoveFortItemFromPlayer at 0x%llX, restored"),
+                Take - Finder::ImageBase(), reinterpret_cast<uintptr_t>(RemoveCall) - Finder::ImageBase());
+        }
+        else if (TakeWorldResourcesFromPlayer)
+        {
+            UE_LOG(LogFortPlayerController, Log, TEXT("Finder: UFortCreativeCostComponent::TakeWorldResourcesFromPlayer (0x%llX) has no stripped RemoveFortItemFromPlayer call, it keeps its own"), Take ? Take - Finder::ImageBase() : 0);
+        }
+#endif
+
         if (ResolveDurability())
         {
             const int32_t ModIndex = Natives::IFortInventoryOwnerInterface_ModDurabilityIndex;
@@ -3237,7 +3672,7 @@ void AFortPlayerController::HookVTables()
     }
 
     // ServerDropAllItems (#297): only where the build has the RPC and its body is the shared empty function (4.1's slot
-    // 0x1A7 in every controller class).
+    // 0x1A7 in every controller class) or, from 7.40, only asks for the item's tag.
     if (UFunction* DropAllFunction = FindStaticFunction_ServerDropAllItems())
     {
         const int32_t DropAllIndex = Finder::ImplementationIndex(DropAllFunction);
@@ -3247,7 +3682,7 @@ void AFortPlayerController::HookVTables()
             UClass* Class = *It;
             UObject* ClassDefault = Class->IsChildOf(StaticClass()) ? Class->GetDefaultObject(false) : nullptr;
             void** VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
-            if (VTable && VTable[DropAllIndex] == Natives::SharedEmptyFunction)
+            if (VTable && (VTable[DropAllIndex] == Natives::SharedEmptyFunction || Finder::IsStrippedServerDropAllItems(reinterpret_cast<uintptr_t>(VTable[DropAllIndex]))))
             {
                 Hooks::SwapVTable(L"AFortPlayerController::ServerDropAllItems_Implementation", VTable, DropAllIndex, reinterpret_cast<void*>(&ServerDropAllItems_ImplementationHK));
                 ++Swapped;
@@ -3260,6 +3695,19 @@ void AFortPlayerController::HookVTables()
         else if (Swapped == 0)
         {
             UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerController::ServerDropAllItems_Implementation (slot 0x%X) is native in this build"), DropAllIndex);
+        }
+    }
+
+    // The gadget's own drop, for one that comes without a pickup's interact (8.50 Endgame: the villain promoted to Thanos).
+    if (UFortGadgetItemDefinition::HasDropAllOnEquip())
+    {
+        if (uint8_t* const Site = Finder::GadgetDropAllItemsCall(UFortGadgetItemDefinition::DropAllOnEquipOffset(), UFortGadgetItemDefinition::DropAllOnEquipMask()))
+        {
+            Hooks::RedirectCall(L"UFortGadgetItemDefinition::ApplyGadgetData -> AFortPlayerController::DropAllItems", Site, reinterpret_cast<void*>(&ApplyGadgetDataDropAllItemsCall));
+        }
+        else
+        {
+            UE_LOG(LogFortPlayerController, Log, TEXT("Finder: UFortGadgetItemDefinition::ApplyGadgetData has no stripped DropAllItems call"));
         }
     }
 
@@ -3292,6 +3740,26 @@ void AFortPlayerController::HookVTables()
             UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerController::ServerCombineInventoryItems_Implementation (slot 0x%X) is stripped, restored in %d controller classes"), CombineIndex, Swapped);
         }
     }
+
+#if WITH_SERVER_CODE
+    // MarkCollectionItemSeen, where the build's fish have a collection.
+    if (UFunction* const MarkSeenFunction = UFortControllerComponent_Collections::ReportsCatches() ? FindStaticFunction_MarkCollectionItemSeen() : nullptr)
+    {
+        const int32_t MarkSeenIndex = Finder::ImplementationIndex(MarkSeenFunction);
+        int32_t Swapped = 0;
+        for (TObjectIterator<UClass> It; MarkSeenIndex >= 0 && It; ++It)
+        {
+            UClass* Class = *It;
+            UObject* ClassDefault = Class->IsChildOf(StaticClass()) ? Class->GetDefaultObject(false) : nullptr;
+            void** VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
+            if (VTable && VTable[MarkSeenIndex] == Natives::SharedEmptyFunction)
+            {
+                Swapped += Hooks::SwapVTable(L"AFortPlayerController::MarkCollectionItemSeen_Implementation", VTable, MarkSeenIndex, reinterpret_cast<void*>(&MarkCollectionItemSeen_ImplementationHK)) ? 1 : 0;
+            }
+        }
+        UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerController::MarkCollectionItemSeen_Implementation (slot 0x%X) restored in %d controller classes"), MarkSeenIndex, Swapped);
+    }
+#endif
 
     // Leave Match and Return To Lobby send ServerReturnToMainMenu, and the client waits for the ClientReturnToMainMenu it
     // answers with. 1.8's Battle Royale controller overrides it with the empty stub (1.8 0x4070898 slot 0x230, where 1.7.2's
@@ -3328,23 +3796,7 @@ void AFortPlayerController::HookVTables()
 int32_t AFortPlayerController::GetItemQuantity(const UFortItemDefinition* ItemDefinition)
 {
     AFortInventory* Inventory = WorldInventory;
-    if (!Inventory || !ItemDefinition)
-    {
-        return 0;
-    }
-
-    int32_t Quantity = 0;
-    FFortItemList& ItemList = Inventory->Inventory;
-    TArray<UFortWorldItem*>& Instances = ItemList.ItemInstances;
-    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
-    {
-        FFortItemEntry& Entry = Instances[Index]->ItemEntry;
-        if (static_cast<UFortItemDefinition*>(Entry.ItemDefinition) == ItemDefinition)
-        {
-            Quantity += Entry.Count;
-        }
-    }
-    return Quantity;
+    return Inventory && ItemDefinition ? Inventory->GetItemQuantity(ItemDefinition) : 0;
 }
 
 ptrdiff_t AFortPlayerController::CriticalMatchBonusOffset()
@@ -3358,16 +3810,17 @@ ptrdiff_t AFortPlayerController::QuickBarsOffset()
     return Member_QuickBars.IsAvailable() ? Member_QuickBars.GetOffsetChecked() : -1;
 }
 
+bool AFortPlayerController::HasServerModDurability()
+{
+    static const bool bHasServerModDurability = FindStaticFunction_ServerModDurability() != nullptr;
+    return bHasServerModDurability;
+}
+
 bool AFortPlayerController::ResolveDurability()
 {
-    // 8.00 drops the ServerModDurability RPC (its item entries carry the durability themselves): nothing to resolve.
-    UFunction* Function = FindStaticFunction_ServerModDurability();
-    if (!Function)
-    {
-        return false;
-    }
-    return Finder::ResolveDurabilityLive(Function, StaticClass()->GetDefaultObject(false), FFortItemEntry::DurabilityOffset(),
-        AFortWeapon::PendingDestroyDueToDurabilityOffset(), AFortWeapon::PendingDestroyDueToDurabilityMask());
+    // Null from 8.00 on, which drops the RPC; the weapon's wear still goes through the interface.
+    return Finder::ResolveDurabilityLive(FindStaticFunction_ServerModDurability(), StaticClass()->GetDefaultObject(false), FFortItemEntry::DurabilityOffset(),
+        AFortWeapon::PendingDestroyDueToDurabilityOffset(), AFortWeapon::PendingDestroyDueToDurabilityMask(), AFortWeapon::ItemEntryGuidOffset());
 }
 
 // The game's own: its exec (6.00 0x1524540) calls the virtual (vtable +0x1948) that the native stat event senders call
@@ -3678,7 +4131,7 @@ void AFortPlayerController::ServerCheat_Implementation(const FString& Msg)
     }
     APlayerState* const State = PlayerState;
     FString AccountId = State ? State->UniqueId.ToString() : FString();
-    if (!IsCheatAccountId(AccountId))
+    if (!BackendRequest::IsAccountId(AccountId))
     {
         AccountId = FString();
     }
@@ -3743,7 +4196,8 @@ void AFortPlayerController::RunServerCheat(const FString& Msg)
 
     // Core's own commands, which no exec function of these builds has, run on the player they run on:
     // "spawnactor <class or path> [scale | x y z]" (#132; or "spawn", #863) spawns an actor in front of them at a scale,
-    // "spawnbot [count]" (or "bot") spawns the match's Phoebe bots around them (11.00+), "skin <HID or CID>"
+    // "spawnbot [count]" (or "bot") spawns the match's Phoebe bots around them (11.00+), "spawnai <name>"
+    // (#1238) spawns a henchman, boss or other AI where they look (12.00+), "skin <HID or CID>"
     // (or "hero"; #134, #136) gives them a hero's look, "disguise <class> [scale]" and "undisguise" (#134, #136) turn them
     // into a prop or a pawn, "tpactor <class, name or path> [n]" (#146) puts them on top of the nearest actor that matches,
     // "nocooldown [on | off]" (#148; also for the game's ToggleNoCoolDown, which sets a flag nothing reads) ends their
@@ -3770,6 +4224,7 @@ void AFortPlayerController::RunServerCheat(const FString& Msg)
         { L"spawn", &UFortCheatManager::SpawnActor },
         { L"spawnbot", &UFortCheatManager::SpawnBot },
         { L"bot", &UFortCheatManager::SpawnBot },
+        { L"spawnai", &UFortCheatManager::SpawnAI },
         { L"fiendsenses", &UFortCheatManager::FiendSenses },
         { L"tpactor", &UFortCheatManager::TpActor },
         { L"nocooldown", &UFortCheatManager::NoCooldown },
@@ -3915,7 +4370,9 @@ void AFortPlayerController::RunServerCheat(const FString& Msg)
     {
         UFortCheatManager::ReplyTo = this;
     }
-    // 12.21's Save the World cheats (givebluglo, #1091) are on child cheat managers the build never creates.
+    // Save the World's cheats (givebluglo, #1091) are on child cheat managers, which the build's stripped
+    // UFortCheatManager::InitCheatManager never makes. Core's restored one makes Epic's; this makes the rest (the
+    // coupled and survey ones) and, where it isn't restored, all of them.
     if (UFortCheatManager* RunnerCheatManager = Cast<UFortCheatManager>(static_cast<UObject*>(Runner->CheatManager)))
     {
         RunnerCheatManager->CreateChildCheatManagers();
@@ -3934,6 +4391,16 @@ void AFortPlayerController::RunServerCheat(const FString& Msg)
         else
         {
             ClientMessage(FString(L"giveathenaxp needs the player's Battle Royale quest manager"));
+        }
+        UFortCheatManager::ReplyTo = PreviousReplyTo;
+        return;
+    }
+    // Builds before the game's own TeleportToMapMarker (4.1 has none, 5.41 does): Core's body, typed the same.
+    if (Name.Equals(TEXT("teleporttomapmarker"), ESearchCase::IgnoreCase) && !UFortCheatManager::HasTeleportToMapMarker())
+    {
+        if (UFortCheatManager* const RunnerCheats = Cast<UFortCheatManager>(static_cast<UObject*>(Runner->CheatManager)))
+        {
+            RunnerCheats->TeleportToMapMarker();
         }
         UFortCheatManager::ReplyTo = PreviousReplyTo;
         return;
@@ -4000,12 +4467,16 @@ static AFortPlayerController* FromInventoryOwner(IFortInventoryOwnerInterface* I
     return reinterpret_cast<AFortPlayerController*>(reinterpret_cast<uint8_t*>(InventoryOwner) - Natives::AFortPlayerController_InventoryOwnerInterface);
 }
 
-bool AFortPlayerController::RemoveInventoryItemHK(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval)
+bool AFortPlayerController::RemoveInventoryItemHK(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval, bool bForcePersistWhenEmpty)
 {
     // 3.2 added bForceRemoval (ServerRemoveInventoryItem's fourth parameter, which its _Implementation passes on);
     // before it the callers leave the register unset.
     static const bool bHasForceRemoval = StaticFunction_ServerRemoveInventoryItem()->FindPropertyByName(FName(L"bForceRemoval", FNAME_Find)) != nullptr;
     bForceRemoval = bHasForceRemoval && bForceRemoval;
+    // 12.00 added bForcePersistWhenEmpty, a fifth argument on the stack. A weapon's ammo use (13.00 0x2AF75E0) passes whether
+    // the recharge component has the weapon's data, so the Bottomless Chug Jug's last use leaves it at 0 (#1202).
+    static const bool bHasForcePersistWhenEmpty = StaticFunction_ServerRemoveInventoryItem()->FindPropertyByName(FName(L"bForcePersistWhenEmpty", FNAME_Find)) != nullptr;
+    bForcePersistWhenEmpty = bHasForcePersistWhenEmpty && bForcePersistWhenEmpty;
     AFortPlayerController* PlayerController = FromInventoryOwner(static_cast<IFortInventoryOwnerInterface*>(InventoryOwner));
 #if WITH_SERVER_CODE
     // "cheat infiniteconsumables" (#155): the game spends a consumable it uses through here (a self-ammo weapon's ammo
@@ -4019,12 +4490,29 @@ bool AFortPlayerController::RemoveInventoryItemHK(void* InventoryOwner, const FG
         return true;
     }
 #endif
-    return PlayerController->RemoveInventoryItem(ItemGuid, Count, bForceRemoveFromQuickBars, bForceRemoval);
+    const bool bRemoved = PlayerController->RemoveInventoryItem(ItemGuid, Count, bForceRemoveFromQuickBars, bForceRemoval, bForcePersistWhenEmpty);
+#if WITH_SERVER_CODE
+    // Best guess: the weapon's ammo use told the component itself. No call of its OnWeaponConsumedAmmo is left in the build.
+    if (bRemoved && Count > 0 && bForcePersistWhenEmpty && !bForceRemoval && PlayerController->Role == ROLE_Authority)
+    {
+        if (UFortControllerComponent_RechargeWeapons* const RechargeWeapons = UFortControllerComponent_RechargeWeapons::Get(PlayerController))
+        {
+            RechargeWeapons->OnWeaponConsumedAmmo(ItemGuid);
+        }
+    }
+#endif
+    return bRemoved;
 }
 
 bool AFortPlayerController::ModDurabilityHK(void* InventoryOwner, const FGuid& ItemGuid, float DurabilityMod, bool bForceSet)
 {
     AFortPlayerController* PlayerController = FromInventoryOwner(static_cast<IFortInventoryOwnerInterface*>(InventoryOwner));
+    // 8.00 on it is restored for Save the World only: Battle Royale and Creative keep what those builds do now (nothing
+    // wears). Their items' durability data wasn't checked against limited uses that are counted another way.
+    if (!HasServerModDurability() && AFortGameModeAthena::GetCurrent(PlayerController))
+    {
+        return ModDurabilityOG(InventoryOwner, ItemGuid, DurabilityMod, bForceSet);
+    }
     return PlayerController->ModDurability(ItemGuid, DurabilityMod, bForceSet);
 }
 
@@ -4043,9 +4531,9 @@ void AFortPlayerController::PossessHK(AFortPlayerController* This, APawn* InPawn
     This->Possess(InPawn);
 }
 
-void AFortPlayerController::TrySetHeroImplementationHK(AFortPlayerController* This, const UFortHero* NewHero, bool bSendToServer, bool bUnused)
+bool AFortPlayerController::TrySetHeroImplementationHK(AFortPlayerController* This, const UFortHero* NewHero, bool bUserRequested, bool bForceRespawn)
 {
-    This->TrySetHeroImplementation(NewHero, bSendToServer, bUnused);
+    return This->TrySetHeroImplementation(NewHero, bUserRequested, bForceRespawn);
 }
 
 void AFortPlayerController::ServerExecuteInventoryItem_ImplementationHK(AFortPlayerController* This, FGuid ItemGuid)
@@ -4063,9 +4551,50 @@ void AFortPlayerController::ServerDropAllItems_ImplementationHK(AFortPlayerContr
     This->ServerDropAllItems_Implementation(IgnoreItemDef);
 }
 
+void AFortPlayerController::ApplyGadgetDataDropAllItemsCall(AFortPlayerController* This, UFortItemDefinition* IgnoreItemDef)
+{
+#if WITH_SERVER_CODE
+    AFortInventory* const Inventory = This ? static_cast<AFortInventory*>(This->WorldInventory) : nullptr;
+    if (!Inventory || !IgnoreItemDef || !static_cast<AFortPawn*>(This->MyFortPawn) || !This->GetWorld())
+    {
+        return;
+    }
+    // Only as the gadget comes into the inventory. ApplyGadgetData also runs for a gadget its holder already had: with
+    // the inventory of a player who comes back (ReconnectWorldInventory), and from ApplyInventoryGadgetData after a respawn.
+    UFortWorldItem* const Item = AFortInventory::GetItemBeingAdded();
+    if (!Item || static_cast<UFortItemDefinition*>(static_cast<FFortItemEntry&>(Item->ItemEntry).ItemDefinition) != IgnoreItemDef || Inventory->FindWorldItem(static_cast<FFortItemEntry&>(Item->ItemEntry).ItemGuid) != Item)
+    {
+        return;
+    }
+    // What the player has now goes on the next tick, out of the inventory's update that adds the gadget; what they are
+    // given after the gadget stays. The build passes false for bIgnoreBuildingMaterials (8.51 xor r8d, r8d; 14.10 xor r9d,
+    // r9d), whatever the gadget's tags: only ServerDropAllItems asks for Weapon.KeepsMaterialsOnDropAll.
+    const TArray<FItemToDrop> Drops = GetItemsToDrop(Inventory, IgnoreItemDef, nullptr, false);
+    if (Drops.Num() == 0)
+    {
+        return;
+    }
+    const TWeakObjectPtr<AFortPlayerController> WeakThis(This);
+    const TWeakObjectPtr<AFortInventory> WeakInventory(Inventory);
+    UE_LOG(LogFort, Log, TEXT("ApplyGadgetData: %s drops %d items for %s"), *This->GetName(), Drops.Num(), *IgnoreItemDef->GetName());
+    This->GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis, WeakInventory, Drops]()
+    {
+        if (WeakThis.Get() && WeakInventory.Get() && static_cast<AFortInventory*>(WeakThis.Get()->WorldInventory) == WeakInventory.Get())
+        {
+            DropItems(WeakThis.Get(), WeakInventory.Get(), Drops, true);
+        }
+    }));
+#endif
+}
+
 void AFortPlayerController::ServerCombineInventoryItems_ImplementationHK(AFortPlayerController* This, FGuid TargetItemGuid, FGuid SourceItemGuid)
 {
     This->ServerCombineInventoryItems_Implementation(TargetItemGuid, SourceItemGuid);
+}
+
+void AFortPlayerController::MarkCollectionItemSeen_ImplementationHK(AFortPlayerController* This, const FString& CollectionType, const FString& Category, const FString& Variant)
+{
+    This->MarkCollectionItemSeen_Implementation(CollectionType, Category, Variant);
 }
 
 void AFortPlayerController::ServerCheat_ImplementationHK(AFortPlayerController* This, const FString& Msg)
@@ -4104,8 +4633,23 @@ void AFortPlayerController::HookClientNatives()
 
 void AFortPlayerController::Hook()
 {
+    bMcpLoginBlocksRestart = Natives::IDelegateInstance_GetHandleIndexResolved && HasReadyToStartMatch() && AGameModeBase::FindStaticFunction_PlayerCanRestart() && AGameModeBase::FindStaticFunction_RestartPlayer()
+        && !Finder::StringRefs(L"AFortPlayerController::CanRestartPlayer() failed because IsFinalizingMcpLogin() returned true and must be false for ConstructInventories to succeed.").empty();
+    // A post-call detour on intact code, kept because Epic's inventory and quickbar grant has no surviving call site,
+    // stub or delegate (AFortPlayerController::InitializeMcpProfile's comment).
     Hooks::Detour(L"AFortPlayerController::InitializeMcpProfile", reinterpret_cast<void*>(Natives::AFortPlayerController_InitializeMcpProfile), &InitializeMcpProfileHK, &InitializeMcpProfileOG);
-    // 8.00 has no TrySetHeroImplementation (its hero loadout system sets heroes): CanTrySetHero stays false there.
+    // A detour on intact code (1.x-7.40; 7.40 +0x1439170 has 21.40's 0x14ABB9AF0 flow: the player state's SetHero,
+    // MyHero, the registered player info (21.40: lobby beacon), the client's ServerSetHero, one more virtual).
+    // It stays because none of its three additions has a trigger of Epic's to move to:
+    // - refusing a Save the World hero in Battle Royale has to stop the call itself (the MCP profile and ServerSetHero
+    //   set the account's hero through it);
+    // - Epic's server call of the player state's ApplyCustomizationToCharacter virtual after SetHero is compiled out on
+    //   every build checked, with no stub or delegate (AFortPlayerState::Hook's comment);
+    // - the hero kit items' grant to the world inventory has no surviving caller: 21.40's TrySetHeroImplementation ends
+    //   in ApplyHeroAccountItems (0x14AB19360, Zone override 0x14ABD1A00), which only adds the kits' schematics to the
+    //   account items, the PvE override's gadget refresh (0x14AF575F0) is client-only, and 8.00 replaced hero kits
+    //   with the hero loadout.
+    // From 8.00 the native is null (Resolve.cpp): CanTrySetHero stays false there.
     if (Natives::AFortPlayerController_TrySetHeroImplementation)
     {
         Hooks::Detour(L"AFortPlayerController::TrySetHeroImplementation", reinterpret_cast<void*>(Natives::AFortPlayerController_TrySetHeroImplementation), &TrySetHeroImplementationHK, &TrySetHeroImplementationOG);
@@ -4127,8 +4671,9 @@ bool AFortPlayerController::InitializeMcpProfileHK(AFortPlayerController* This, 
 // UnEquipVehicleWeapon runs before the seat lets the pawn go; the owning client then never heard of a new weapon and kept
 // the seat's in hand (#698).
 // Core's body of ForceEquipValidWeapon, for the pawn of the controller's own inventory.
-static bool EquipLastOrDefaultWeapon(AFortPlayerPawn* PlayerPawn, AFortInventory* Inventory)
+static bool EquipLastOrDefaultWeapon(AFortPlayerController* Controller, AFortPlayerPawn* PlayerPawn)
 {
+    AFortInventory* const Inventory = Controller->WorldInventory;
     const FGuid LastGuid = *reinterpret_cast<const FGuid*>(reinterpret_cast<const uint8_t*>(PlayerPawn) + AFortPlayerPawn::LastEquippedWeaponGUIDOffset());
     UFortWorldItem* const LastItem = Inventory && LastGuid.IsValid() ? Inventory->FindWorldItem(LastGuid) : nullptr;
     FFortItemEntry* const LastEntry = LastItem ? &LastItem->ItemEntry : nullptr;
@@ -4138,6 +4683,14 @@ static bool EquipLastOrDefaultWeapon(AFortPlayerPawn* PlayerPawn, AFortInventory
     Held = static_cast<AFortWeapon*>(PlayerPawn->CurrentWeapon);
     UE_LOG(LogFortPlayerController, Log, TEXT("ForceEquipValidWeapon: %s now holds %s%s"), *PlayerPawn->GetName(), Held ? *Held->GetName() : L"nothing",
         LastDefinition ? L"" : L" (no last weapon to go back to)");
+    // Nothing to equip in a playlist without a pickaxe (#1207): only an equip is sent to the owning client, which would
+    // keep the seat's weapon in hand. 13.00's client empties the hands for no weapon (0x276BE00). Not while the pawn is in
+    // its seat: ForceEquipValidWeapon asks again then.
+    const AFortPlayerControllerAthena* const AthenaController = Held ? nullptr : Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Controller));
+    if (AthenaController && !AthenaController->PlaylistRequiresPickaxe() && !(AFortPlayerPawn::HasVehicleStateLocal() && PlayerPawn->VehicleStateLocal.Vehicle) && AFortPawn::FindStaticFunction_ClientInternalEquipWeapon())
+    {
+        PlayerPawn->ClientInternalEquipWeapon(nullptr);
+    }
     return bEquipped;
 }
 
@@ -4145,7 +4698,6 @@ bool AFortPlayerController::ForceEquipValidWeapon()
 {
 #if WITH_SERVER_CODE
     AFortPlayerPawn* const PlayerPawn = Cast<AFortPlayerPawn>(static_cast<AFortPawn*>(MyFortPawn));
-    AFortInventory* const Inventory = WorldInventory;
     // A B.R.U.T.E. driver who moved from the gunner seat: UnEquipVehicleWeapon (10.00 CL-7658179 0x129CB90) asks this
     // controller, which possesses the vehicle, while the player's own pawn sits in the driver seat. Core's: the vehicle
     // holds none of the player's items.
@@ -4153,7 +4705,7 @@ bool AFortPlayerController::ForceEquipValidWeapon()
     {
         return false;
     }
-    const bool bEquipped = EquipLastOrDefaultWeapon(PlayerPawn, Inventory);
+    const bool bEquipped = EquipLastOrDefaultWeapon(this, PlayerPawn);
 
     // 11.00 (CL-9603448, #838): AFortPlayerPawnAthena's equip (vtable slot 0x17E, 0x1395260) refuses a weapon while the
     // pawn's VehicleStateLocal names a vehicle whose seat (IFortVehicleInterface slot 165) holds the pawn to the seat's
@@ -4173,7 +4725,7 @@ bool AFortPlayerController::ForceEquipValidWeapon()
                 AFortPlayerPawn* const Pawn = WeakPawn.Get();
                 if (Controller && Pawn && static_cast<AFortPawn*>(Controller->MyFortPawn) == Pawn && !static_cast<AFortWeapon*>(Pawn->CurrentWeapon))
                 {
-                    EquipLastOrDefaultWeapon(Pawn, Controller->WorldInventory);
+                    EquipLastOrDefaultWeapon(Controller, Pawn);
                 }
             }));
     }
@@ -4216,5 +4768,145 @@ void AFortPlayerController::HookForceEquipValidWeaponVTables()
         }
     }
     UE_LOG(LogFortPlayerController, Log, TEXT("Finder: AFortPlayerController::ForceEquipValidWeapon (slot 0x%X) is stripped, restored in %d controller classes"), Index, Swapped);
+#endif
+}
+
+#if WITH_SERVER_CODE
+// Intact code is wrapped here by the owner's exception (2026-12-25), for these two requests only. Epic's own bodies check
+// nothing about the sender (ServerUpdateActorOptions_Implementation 13.40 0x29864F0, 14.10 0x2A96E60, 14.20 0x2AFE560,
+// 21.40 0x14AB975E0; ServerUpdateMessageComponents_Implementation 13.40 0x29872C0, 14.10 0x2A97C30, 14.20 0x2AFF330, 21.40 0x14AB9AE60):
+// only the client's menu, which doesn't open without edit rights, kept a guest from changing somebody's devices.
+static FNativeFuncPtr ServerUpdateActorOptionsNative = nullptr;
+static FNativeFuncPtr ServerUpdateMessageComponentsNative = nullptr;
+
+// UFortMinigameItemContainerComponent::CanEditItemContainer's tests (14.20 0x27E10E0), which the item list's request asks
+// of its sender: the edit rights, an island that isn't read-only or never saved, and the device on that island. Else the
+// options menu's own CanEditOptionsComponent, so that no menu that opens is refused.
+static bool CanEditDevice(AFortPlayerControllerAthena* PlayerController, AActor* Device)
+{
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(PlayerController);
+    APlayerState* const PlayerState = static_cast<APlayerState*>(PlayerController->PlayerState);
+    if (!VolumeManager || !PlayerState)
+    {
+        return true;
+    }
+    if (!PlayerController->CanPlayerCreateInCurrentVolume())
+    {
+        return false;
+    }
+    AFortVolume* const Volume = VolumeManager->GetVolumeForPlayerState(PlayerState);
+    AFortVolume* const DeviceVolume = VolumeManager->GetVolumeForActor(Device);
+    // Battle Lab's volume may be one that never saves; its players may all create there.
+    UWorld* const World = static_cast<const UObject*>(PlayerController)->GetWorld();
+    const AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    const bool bBattleLab = GameState && GameState->IsBattleLabModePlaylist();
+    const bool bLocked = Volume && !bBattleLab && (static_cast<uint8_t>(Volume->VolumeState) == 1 || (AFortVolume::HasNeverAllowSaving() && Volume->bNeverAllowSaving));
+    if (!bLocked && (!DeviceVolume || DeviceVolume == Volume))
+    {
+        return true;
+    }
+    AFortPawn* const Pawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(PlayerController->GetPawn()));
+    if (Pawn && UFortActorOptionsComponent::FindStaticFunction_CanEditOptionsComponent())
+    {
+        for (UActorComponent* const Component : Device->GetComponentsByClass(UFortActorOptionsComponent::StaticClass()))
+        {
+            if (static_cast<UFortActorOptionsComponent*>(Component)->CanEditOptionsComponent(Pawn))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void LogRefusedDeviceChange(const AFortPlayerControllerAthena* PlayerController, const AActor* Device)
+{
+    static TArray<FWeakObjectPtr> Logged;
+    Logged.RemoveAll([](const FWeakObjectPtr& Player) { return !Player.Get(); });
+    const FWeakObjectPtr Player(reinterpret_cast<const UObject*>(PlayerController));
+    if (!Logged.Contains(Player))
+    {
+        Logged.Add(Player);
+        UE_LOG(LogFortPlayerController, Log, TEXT("Creative: %s may not change %s's settings, refused (logged once per player)"), *GetNameSafe(reinterpret_cast<const UObject*>(PlayerController)),
+            *GetNameSafe(reinterpret_cast<const UObject*>(Device)));
+    }
+}
+
+// A parameter of a request that came through ProcessEvent (no bytecode), read without stepping it.
+template <typename ParameterType>
+static const ParameterType* PeekParameter(FFrame& Stack, const UFunction* Function, const wchar_t* Name)
+{
+    const UProperty* const Property = !Stack.Code && Stack.Locals ? Function->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+    return Property && Property->ElementSize == sizeof(ParameterType) ? Property->ContainerPtrToValuePtr<ParameterType>(static_cast<const uint8_t*>(Stack.Locals)) : nullptr;
+}
+
+DEFINE_FUNCTION(AFortPlayerController::execServerUpdateActorOptions)
+{
+    AActor* const* const Target = PeekParameter<AActor*>(P_STACK, FindStaticFunction_ServerUpdateActorOptions(), L"OptionsTarget");
+    AFortPlayerControllerAthena* const PlayerController = Cast<AFortPlayerControllerAthena>(Context);
+    if (!PlayerController || !Target || !*Target || CanEditDevice(PlayerController, *Target))
+    {
+        // It steps the parameters itself.
+        ServerUpdateActorOptionsNative(Context, TheStack, Z_Param__Result);
+        return;
+    }
+    P_GET_OBJECT(AActor, Z_Param_OptionsTarget);
+    P_GET_STRUCT(TArray<FString>, Z_Param_OptionsKeys);
+    P_GET_STRUCT(TArray<FString>, Z_Param_OptionsValues);
+    P_FINISH;
+    // Nothing goes back: the client's menu changes nothing itself (14.20 0x58275B0 only sends this), so it shows the
+    // replicated values when it opens again.
+    LogRefusedDeviceChange(PlayerController, Z_Param_OptionsTarget);
+}
+
+DEFINE_FUNCTION(AFortPlayerController::execServerUpdateMessageComponents)
+{
+    const TArray<UActorComponent*>* const Components = PeekParameter<TArray<UActorComponent*>>(P_STACK, FindStaticFunction_ServerUpdateMessageComponents(), L"ModifiedComponents");
+    AFortPlayerControllerAthena* const PlayerController = Cast<AFortPlayerControllerAthena>(Context);
+    AActor* Refused = nullptr;
+    for (int32_t Index = 0; PlayerController && Components && !Refused && Index < Components->Num(); ++Index)
+    {
+        const UActorComponent* const Component = (*Components)[Index];
+        AActor* const Device = Component ? Component->GetOwner() : nullptr;
+        Refused = Device && !CanEditDevice(PlayerController, Device) ? Device : nullptr;
+    }
+    if (!Refused)
+    {
+        ServerUpdateMessageComponentsNative(Context, TheStack, Z_Param__Result);
+        return;
+    }
+    P_GET_STRUCT(TArray<UActorComponent*>, Z_Param_ModifiedComponents);
+    P_GET_STRUCT(TArray<FGameplayTagContainer>, Z_Param_NewChannelIds);
+    P_FINISH;
+    LogRefusedDeviceChange(PlayerController, Refused);
+}
+#endif
+
+void AFortPlayerController::HookActorOptionsNatives()
+{
+#if WITH_SERVER_CODE
+    UFunction* const Options = StaticClass() ? FindStaticFunction_ServerUpdateActorOptions() : nullptr;
+    UFunction* const Channels = StaticClass() ? FindStaticFunction_ServerUpdateMessageComponents() : nullptr;
+    if ((!Options && !Channels) || ServerUpdateActorOptionsNative || ServerUpdateMessageComponentsNative)
+    {
+        return;
+    }
+    const bool bCanCheck = AFortPlayerControllerAthena::StaticClass() && AFortPlayerControllerAthena::FindStaticFunction_CanPlayerCreateInCurrentVolume()
+        && UFortActorOptionsComponent::StaticClass() && AFortVolumeManager::FindStaticFunction_GetVolumeForPlayerState() && AFortVolumeManager::FindStaticFunction_GetVolumeForActor()
+        && AFortVolume::VolumeStateOffset() >= 0 && ((Natives::FFrame_Locals >= 0 && Natives::FFrame_StepExplicitProperty) || Finder::ResolveScriptFrame());
+    const bool bOptions = bCanCheck && Options && Options->GetNativeFunc() && Options->NumParms == 3;
+    const bool bChannels = bCanCheck && Channels && Channels->GetNativeFunc() && Channels->NumParms == 2;
+    if (bOptions)
+    {
+        ServerUpdateActorOptionsNative = Options->GetNativeFunc();
+        Options->SetNativeFunc(&execServerUpdateActorOptions);
+    }
+    if (bChannels)
+    {
+        ServerUpdateMessageComponentsNative = Channels->GetNativeFunc();
+        Channels->SetNativeFunc(&execServerUpdateMessageComponents);
+    }
+    UE_LOG(LogFortPlayerController, Log, TEXT("Hook AFortPlayerController: edit rights asked by ServerUpdateActorOptions %s, by ServerUpdateMessageComponents %s"),
+        bOptions ? TEXT("true") : TEXT("false (as the build has it)"), bChannels ? TEXT("true") : TEXT("false (as the build has it)"));
 #endif
 }

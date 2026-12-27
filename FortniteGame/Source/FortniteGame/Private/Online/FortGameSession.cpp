@@ -1,12 +1,16 @@
 #include "pch.h"
 #include "Online/FortGameSession.h"
+#include "Online/FortGameSessionDedicated.h"
 #include "Online/FortPartyBeaconHost.h"
+#include "Engine/World.h"
 #include "Finder.h"
+#include "HAL/IConsoleManager.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "MeshNetworkSubsystem.h"
 #include "Natives.h"
 #include "Templates/SharedPointer.h"
+#include "TimerManager.h"
 #include "UObject/Class.h"
 #include "UObject/UObjectIterator.h"
 #include "Templates/UnrealTemplate.h"
@@ -31,8 +35,41 @@ namespace
 static FVerifyAuthOriginal VerifyAuthOriginals[8];
 static int32_t VerifyAuthOriginalCount = 0;
 
+void AFortGameSessionDedicated::ResolveReservationAbandonment()
+{
+#if WITH_SERVER_CODE
+    UObject* const SessionDefault = StaticClass() && Member_ReservationAbandonmentTime.IsAvailable() ? StaticClass()->GetDefaultObject(false) : nullptr;
+    if (SessionDefault)
+    {
+        Finder::ResolveReservationAbandonmentLive(*reinterpret_cast<void***>(SessionDefault), Member_ReservationAbandonmentTime.GetOffsetChecked());
+    }
+#endif
+}
+
+// 13.40's BeginPlay (0x2735830) starts a timer of ReservationAbandonmentTime in an AFortGameModePvE's world, on Restart
+// (0x275E3F0), which doesn't ask for players; 13.30's session has no BeginPlay. In the build only Restart and the shutdown
+// (0x2761B00) clear it, so every zone would end 10 minutes after its map began, with its players. Where Epic clears it as a
+// player comes wasn't found (13.40 and 21.40 are clients); best guess: the login. A server nobody comes to still restarts.
+void AFortGameSessionDedicated::ClearReservationAbandonedTimer()
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = GetWorld();
+    if (!World || Natives::AFortGameSessionDedicated_ReservationAbandonedTimerHandleOffset < 0)
+    {
+        return;
+    }
+    FTimerHandle& TimerHandle = *reinterpret_cast<FTimerHandle*>(reinterpret_cast<uint8_t*>(this) + Natives::AFortGameSessionDedicated_ReservationAbandonedTimerHandleOffset);
+    if (TimerHandle.IsValid())
+    {
+        World->GetTimerManager().ClearTimer(TimerHandle);
+        UE_LOG(LogOnlineGame, Log, TEXT("%s: a player came, the reservation's abandonment timer (%.0f s) is off"), *GetName(), static_cast<float>(ReservationAbandonmentTime));
+    }
+#endif
+}
+
 void AFortGameSession::HookVTables()
 {
+    AFortGameSessionDedicated::ResolveReservationAbandonment();
     UObject* SessionDefault = StaticClass()->GetDefaultObject(false);
     void** SessionVTable = SessionDefault ? *reinterpret_cast<void***>(SessionDefault) : nullptr;
     if (!SessionVTable || !Finder::ResolveGameSessionVerifyAuthLive(SessionVTable) || Natives::AFortGameSession_bOnVerifyAuthCompleteTestsSuccess)
@@ -86,15 +123,21 @@ void AFortGameSession::OnVerifyAuthCompleteHK(AFortGameSession* This, bool bWasS
     }
 }
 
-void AFortGameSession::AllowFriendsToJoin()
+bool AFortGameSession::ClientsWaitForContentBeacon()
+{
+    if (!AContentBeaconHostObject::StaticClass())
+    {
+        return false;
+    }
+    static const IConsoleVariable* const EnableContentBeacon = IConsoleManager::Get().FindConsoleVariable(L"FortMatchmakingV2.EnableContentBeacon");
+    return EnableContentBeacon && EnableContentBeacon->GetInt() > 0;
+}
+
+void AFortGameSession::PauseBeaconRequests(bool bPause)
 {
 #if WITH_SERVER_CODE
-    // The beacon host first: registering with the matchmaking service paused it (RegisterWithMMS, 9.10 CL-6573057
-    // 0x1649FE0, and 11.20 alike, right after "Dedicated Server Ready!") and nothing in the build unpauses it, so a friend's
-    // ConnectToReservationBeaconForJoinPartyToGame timed out on the beacon port (Core-Backend #490). Epic's Creative
-    // servers were likely mesh nodes (OnServerMatchAssignment keeps invites only on one), which never register (the MMS step runs only without a mesh node type, 9.10 0x164FA30), and
-    // pause it only when the world's owner leaves (11.20 0x17BFE90). The session's beacon host is the live
-    // AFortOnlineBeaconHost its unreflected BeaconHost member holds, just before ReservationBeaconHost.
+    // The session's beacon host is the live AFortOnlineBeaconHost its unreflected BeaconHost member holds, just before
+    // ReservationBeaconHost.
     if (HasReservationBeacon() && AFortOnlineBeaconHost::StaticClass() && Finder::ResolveBeaconPauseLive())
     {
         TArray<AOnlineBeaconHost*> Hosts;
@@ -113,14 +156,25 @@ void AFortGameSession::AllowFriendsToJoin()
         }
         if (BeaconHost)
         {
-            BeaconHost->PauseBeaconRequests(false);
-            UE_LOG(LogOnlineGame, Log, TEXT("Creative: the game session's beacon host %s takes reservation requests again"), *BeaconHost->GetName());
+            BeaconHost->PauseBeaconRequests(bPause);
+            UE_LOG(LogOnlineGame, Log, TEXT("The game session's beacon host %s %s"), *BeaconHost->GetName(), bPause ? TEXT("is paused") : TEXT("takes requests again"));
         }
         else
         {
-            UE_LOG(LogOnlineGame, Warning, TEXT("Creative: the game session's beacon host wasn't found (%d beacon hosts), so friends can't join through the reservation beacon"), Hosts.Num());
+            UE_LOG(LogOnlineGame, Warning, TEXT("The game session's beacon host wasn't found (%d beacon hosts), so it stays as it is and clients may not reach it"), Hosts.Num());
         }
     }
+#endif
+}
+
+void AFortGameSession::AllowFriendsToJoin()
+{
+#if WITH_SERVER_CODE
+    // The beacon host first: registering with the matchmaking service paused it, so a friend's
+    // ConnectToReservationBeaconForJoinPartyToGame timed out on the beacon port (Core-Backend #490). Epic's Creative
+    // servers were likely mesh nodes (OnServerMatchAssignment keeps invites only on one), which never register (the MMS step runs only without a mesh node type, 9.10 0x164FA30), and
+    // pause it only when the world's owner leaves (11.20 0x17BFE90).
+    PauseBeaconRequests(false);
 
     // NAME_GameSession, the session the dedicated server made (AFortGameSessionDedicated::CreateDedicatedSession).
     const FName SessionName(L"GameSession");

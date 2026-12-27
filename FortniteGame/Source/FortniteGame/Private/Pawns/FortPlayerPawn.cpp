@@ -39,6 +39,7 @@
 #include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtr.h"
 #include "Templates/Tuple.h"
+#include "TimerManager.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortPlayerPawn, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFortPlayerPawn)
@@ -174,7 +175,38 @@ void AFortPlayerPawn::ResetGameplayAttributes(const bool bIgnoreStatClamp)
 
 AActor* AFortPlayerPawn::GetVehicleActor() const
 {
+    // Before 9.10 the pawn's vehicle comes from GetVehicle (7.40 0x17D0910).
     UFunction* Function = FindStaticFunction_GetVehicleActor();
+    if (!Function)
+    {
+        Function = FindStaticFunction_GetVehicle();
+        const UProperty* const Result = Function ? Function->FindPropertyByName(FName(L"ReturnValue", FNAME_Find)) : nullptr;
+        if (!Result || !Result->GetClass()->HasAnyCastFlag(CASTCLASS_UObjectProperty))
+        {
+            return nullptr;
+        }
+    }
+    if (!Function)
+    {
+        return nullptr;
+    }
+    Reflection::FParams Params(Function);
+    return Params.Call(const_cast<AFortPlayerPawn*>(this)) ? Params.Take<AActor*>(L"ReturnValue") : nullptr;
+}
+
+void AFortPlayerPawn::ServerOnExitVehicle()
+{
+    Reflection::FParams Params(FindStaticFunction_ServerOnExitVehicle(), true);
+    if (Params.Has(L"ExitForceBehavior"))
+    {
+        Params.Set(L"ExitForceBehavior", static_cast<uint8_t>(ETryExitVehicleBehavior::GetForceAlways()));
+    }
+    Params.Call(this);
+}
+
+AActor* AFortPlayerPawn::GetTetherPawn() const
+{
+    UFunction* Function = FindStaticFunction_GetTetherPawn();
     if (!Function)
     {
         return nullptr;
@@ -459,6 +491,12 @@ void AFortPlayerPawn::ReviveFromDBNO(AController* EventInstigator, UClass* Reviv
     {
         CallVirtual<void>(this, Natives::AFortPawn_SetIsDBNOIndex, false);
     }
+    else if (Natives::AFortPawn_SetIsDBNO)
+    {
+        // Tells OnDBNOStateChanged, which a store to the bit doesn't: from 8.51 AFortAthenaAIBotController::OnAgentDBNO
+        // (10.40 0xFAA8F0) puts it in the brain's AIEvaluator_Global_DBNO, else a revived bot goes on as a downed one.
+        Natives::AFortPawn_SetIsDBNO(this, false);
+    }
     else
     {
         bIsDBNO = false;
@@ -742,6 +780,108 @@ void AFortPlayerPawn::ServerReviveFromDBNO_ImplementationHK(AFortPlayerPawn* Thi
     This->ServerReviveFromDBNO_Implementation(EventInstigator);
 }
 
+#if WITH_SERVER_CODE
+// The zipline the pawn's zipline ability last took on the server, in OutZipline, and whether that ability sends the ride's
+// quest event itself; false when no ability of the pawn has a Zipline.
+static bool FindZiplineOfAbility(AFortPlayerPawn* Pawn, AActor*& OutZipline, bool& bOutSendsEvent)
+{
+    UAbilitySystemComponent* const AbilitySystem = Pawn->AbilitySystemComponent;
+    if (!AbilitySystem)
+    {
+        return false;
+    }
+    TStructArray<FGameplayAbilitySpec>& Specs = AbilitySystem->ActivatableAbilities.Items;
+    for (int32_t SpecIndex = 0; SpecIndex < Specs.Num(); ++SpecIndex)
+    {
+        FGameplayAbilitySpec& Spec = Specs[SpecIndex];
+        TArray<UGameplayAbility*>& Replicated = Spec.ReplicatedInstances;
+        TArray<UGameplayAbility*>& NonReplicated = Spec.NonReplicatedInstances;
+        for (TArray<UGameplayAbility*>* Instances : { &Replicated, &NonReplicated })
+        {
+            for (UGameplayAbility* Instance : *Instances)
+            {
+                UObject* const Ability = reinterpret_cast<UObject*>(Instance);
+                UProperty* const Property = Ability ? Ability->GetClass()->FindPropertyByName(FName(L"Zipline", FNAME_Find)) : nullptr;
+                if (Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UObjectProperty))
+                {
+                    OutZipline = *Property->ContainerPtrToValuePtr<AActor*>(Ability);
+                    bOutSendsEvent = Ability->GetClass()->FindFunctionByName(FName(L"CheckForQuestProgress", FNAME_Find)) != nullptr;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// "Use a Zipline" (ComplexCustom, source tag Gameplay.Action.Player.Ziplining) and 13.00's ride-each-zipline quest (the
+// zipline's own tags as the target's). Epic sends the event from GA_Athena_ZipLine_Smash's CheckForQuestProgress, on the
+// server's run of the client's predicted ability (LocalPredicted: the client's ServerTryActivateAbilityWithEventData). In a
+// live 13.00 match that event never came for a ride, and why isn't known, so the ride sends it when the ability doesn't.
+static void SendRideStatEvent(AFortPlayerPawn* Pawn, UFortQuestManager* QuestManager, AActor* RideZipline)
+{
+    UE_LOG(LogFortPlayerPawn, Log, TEXT("Zipline: %s rides %s, the ability didn't run here, so the ride sends the quest event"), *Pawn->GetName(),
+        RideZipline ? *RideZipline->GetName() : L"an unknown zipline");
+    FGameplayTagContainer AdditionalSourceTags;
+    AdditionalSourceTags.AddTag(FGameplayTag{ FName(L"Gameplay.Action.Player.Ziplining") });
+    FGameplayTagContainer TargetTags;
+    UFortQuestManager::AppendOwnedGameplayTags(reinterpret_cast<UObject*>(RideZipline), TargetTags);
+    bool QuestActive = false;
+    bool QuestCompleted = false;
+    QuestManager->SendComplexCustomStatEvent(nullptr, AdditionalSourceTags, TargetTags, QuestActive, QuestCompleted, 1);
+}
+
+static void SendZipliningStatEvent(AFortPlayerPawn* Pawn, AActor* RideZipline)
+{
+    AActor* AbilityZipline = nullptr;
+    bool bAbilitySendsEvent = false;
+    const FName ZipliningTag(L"Gameplay.Action.Player.Ziplining", FNAME_Find);
+    AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(static_cast<AController*>(Pawn->Controller)));
+    UFortRegisteredPlayerInfo* const PlayerInfo = PlayerController ? static_cast<UFortRegisteredPlayerInfo*>(PlayerController->MyPlayerInfo) : nullptr;
+    UFortQuestManager* const QuestManager = PlayerInfo && Configuration::Get().IsBattleRoyale() ? PlayerInfo->GetAthenaQuestManager() : nullptr;
+    if (!QuestManager || ZipliningTag.IsNone() || !UFortQuestManager::StaticFunction_SendComplexCustomStatEvent() || !FindZiplineOfAbility(Pawn, AbilityZipline, bAbilitySendsEvent))
+    {
+        return;
+    }
+    if (!bAbilitySendsEvent)
+    {
+        // An ability without CheckForQuestProgress: only the zipline it noted tells that it ran.
+        if (!AbilityZipline || (RideZipline && AbilityZipline != RideZipline))
+        {
+            SendRideStatEvent(Pawn, QuestManager, RideZipline);
+        }
+        return;
+    }
+    // The ability keeps its Zipline after the ride (13.00 and 13.20 never clear it), so that can't tell a second ride on
+    // the same line from the first: its event does. The client asks for the ability before it sends the ride's state, but
+    // the two calls are different actors', so the ability's may still come after this one.
+    if (QuestManager->TakeZipliningStatEvent())
+    {
+        UE_LOG(LogFortPlayerPawn, Log, TEXT("Zipline: %s rides %s, the ability ran here and sent the quest event"), *Pawn->GetName(), RideZipline ? *RideZipline->GetName() : L"an unknown zipline");
+        return;
+    }
+    UWorld* const World = Pawn->GetWorld();
+    if (!World)
+    {
+        return;
+    }
+    constexpr float AbilityEventWait = 1.0f;
+    const FWeakObjectPtr WeakPawn(reinterpret_cast<UObject*>(Pawn));
+    const FWeakObjectPtr WeakManager(QuestManager);
+    const FWeakObjectPtr WeakZipline(reinterpret_cast<UObject*>(RideZipline));
+    FTimerHandle Handle;
+    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakPawn, WeakManager, WeakZipline]()
+    {
+        AFortPlayerPawn* const RidingPawn = Cast<AFortPlayerPawn>(WeakPawn.Get());
+        UFortQuestManager* const RiderQuests = Cast<UFortQuestManager>(WeakManager.Get());
+        if (RidingPawn && RiderQuests && !RiderQuests->TakeZipliningStatEvent())
+        {
+            SendRideStatEvent(RidingPawn, RiderQuests, reinterpret_cast<AActor*>(WeakZipline.Get()));
+        }
+    }), AbilityEventWait, false);
+}
+#endif
+
 void AFortPlayerPawn::ServerSendZiplineState_Implementation(const FZiplinePawnState& InZiplineState)
 {
 #if WITH_SERVER_CODE
@@ -765,6 +905,10 @@ void AFortPlayerPawn::ServerSendZiplineState_Implementation(const FZiplinePawnSt
         {
             State.TimeZipliningBegan = State.bIsZiplining && !bWasZiplining ? Now : Began;
             State.TimeZipliningEndedFromJump = bWasZiplining && !State.bIsZiplining ? (State.bJumped ? Now : -1.0f) : EndedFromJump;
+        }
+        if (State.bIsZiplining && !bWasZiplining)
+        {
+            SendZipliningStatEvent(this, FZiplinePawnState::HasZipline() ? static_cast<AActor*>(State.Zipline) : nullptr);
         }
         if (!State.bIsZiplining && State.bJumped && HasZiplineJump())
         {
@@ -1025,6 +1169,51 @@ DEFINE_FUNCTION(AFortPlayerPawn::execPopFootstepBankOverride)
     P_NATIVE_END;
 }
 
+// Stripped (12.60 to 21.40; 13.00 exec 0x919C90 -> 0x902840, 13.20 0x91DC70 -> 0x906980, 21.40 0x14AA2DA10 empty
+// too). Best guess from its name and its one Blueprint caller: the Decoy Grenade (B_Athena_DangerGrape) calls it on the copy
+// it has just spawned, with the thrower, so a progressive outfit looks the same on both.
+void AFortPlayerPawn::SetClientObservedStatsFromAnotherPawn(AFortPlayerPawn* OtherPawn)
+{
+#if WITH_SERVER_CODE
+    if (!OtherPawn || OtherPawn == this)
+    {
+        return;
+    }
+    // Value by value: an item also holds its own replication IDs and its handle on the other pawn's StatManager.
+    const TStructArray<FFortClientObservedStat>& OtherStats = OtherPawn->ClientObservedStats.ObservedStats;
+    TStructArray<FFortClientObservedStat>& Stats = ClientObservedStats.ObservedStats;
+    for (int32_t OtherIndex = 0; OtherIndex < OtherStats.Num(); ++OtherIndex)
+    {
+        const FFortClientObservedStat& OtherStat = OtherStats[OtherIndex];
+        FFortClientObservedStat* Stat = nullptr;
+        for (int32_t Index = 0; Index < Stats.Num() && !Stat; ++Index)
+        {
+            if (Stats[Index].StatName == OtherStat.StatName)
+            {
+                Stat = &Stats[Index];
+            }
+        }
+        if (!Stat)
+        {
+            Stat = &Stats.AddDefaulted();
+            Stat->StatName = OtherStat.StatName;
+        }
+        Stat->StatValue = OtherStat.StatValue;
+        ClientObservedStats.MarkItemDirty(*Stat);
+        UE_LOG(LogFortPlayerPawn, Log, TEXT("SetClientObservedStatsFromAnotherPawn: %s = %d"), *OtherStat.StatName.ToString(), static_cast<int32_t>(OtherStat.StatValue));
+    }
+#endif
+}
+
+DEFINE_FUNCTION(AFortPlayerPawn::execSetClientObservedStatsFromAnotherPawn)
+{
+    P_GET_OBJECT(AFortPlayerPawn, Z_Param_OtherPawn);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortPlayerPawn*>(Context)->SetClientObservedStatsFromAnotherPawn(Z_Param_OtherPawn);
+    P_NATIVE_END;
+}
+
 void AFortPlayerPawn::PushAnimBPOverrideHK(AFortPlayerPawn* This, int32_t Priority, UClass* InAnimBPOverride)
 {
     This->PushAnimBPOverride(Priority, InAnimBPOverride);
@@ -1144,13 +1333,99 @@ void AFortPlayerPawn::HookManualReviveNative()
         bManualReviveTakesEffect ? L", with its revive effect override" : L"");
 }
 
+// The build's exec of ServerThrowCarriedPlayer (12.40 0x...253300: P_FINISH, then the pawn's slot 0x1D4).
+static FNativeFuncPtr ServerThrowCarriedPlayerNative = nullptr;
+
+#if WITH_SERVER_CODE
+// The handles of the ability system's specs with no active instance.
+static TArray<int32_t> InactiveAbilityHandles(UAbilitySystemComponent* AbilitySystem)
+{
+    TArray<int32_t> Handles;
+    TStructArray<FGameplayAbilitySpec>& Specs = AbilitySystem->ActivatableAbilities.Items;
+    for (int32_t Index = 0; Index < Specs.Num(); ++Index)
+    {
+        FGameplayAbilitySpec& Spec = Specs[Index];
+        const uint8_t ActiveCount = Spec.ActiveCount;
+        if (ActiveCount == 0)
+        {
+            const FGameplayAbilitySpecHandle Handle = Spec.Handle;
+            Handles.Add(Handle.Handle);
+        }
+    }
+    return Handles;
+}
+#endif
+
+DEFINE_FUNCTION(AFortPlayerPawn::execServerThrowCarriedPlayer)
+{
+    AFortPlayerPawn* const Hoister = static_cast<AFortPlayerPawn*>(Context);
+#if WITH_SERVER_CODE
+    UAbilitySystemComponent* const AbilitySystem = Hoister->DBNOHoistee ? static_cast<UAbilitySystemComponent*>(Hoister->AbilitySystemComponent) : nullptr;
+    const TArray<int32_t> InactiveBefore = AbilitySystem ? InactiveAbilityHandles(AbilitySystem) : TArray<int32_t>();
+#endif
+    // The build's own: ServerThrowCarriedPlayer_Implementation, which only starts the throw ability
+    // (TryActivateAbilitiesByTag with UFortGlobals' ThrowingPlayer tag; the exec has no parameter to step).
+    ServerThrowCarriedPlayerNative(Context, TheStack, Z_Param__Result);
+#if WITH_SERVER_CODE
+    if (!AbilitySystem || !Hoister->DBNOHoistee)
+    {
+        return;
+    }
+    // Only when the build's implementation started the throw ability: one it refused (a blocking tag) throws nobody.
+    bool bThrowStarted = false;
+    TStructArray<FGameplayAbilitySpec>& Specs = AbilitySystem->ActivatableAbilities.Items;
+    for (int32_t Index = 0; Index < Specs.Num() && !bThrowStarted; ++Index)
+    {
+        FGameplayAbilitySpec& Spec = Specs[Index];
+        const uint8_t ActiveCount = Spec.ActiveCount;
+        const FGameplayAbilitySpecHandle Handle = Spec.Handle;
+        bThrowStarted = ActiveCount > 0 && InactiveBefore.Contains(Handle.Handle);
+    }
+    if (!bThrowStarted)
+    {
+        return;
+    }
+    // Core's: the throw itself, which Epic's server got from the thrower's client. GAB_ThrowPlayer (ServerInitiated) plays
+    // FiremansCarry_Throw_CMM_M through UFortAbilityTask_PlayMontageWaitTarget, and calls LocalThrowCarriedPlayer from the
+    // task's Triggered. The montage's UFortAnimNotify_TriggerGameplayAbility is a branching point at its very start, and
+    // AFortPawn::TriggerAbilityFromAnimation only acts for a locally controlled pawn (21.40 0x14A998DA0), so the server's
+    // task waits for the client's ServerSetReplicatedTargetData. On Core that never arrives for this ability (#1157's log:
+    // no target data in the 10 s after the request; why isn't found), and the ability throws only as its montage ends,
+    // about a second late, after the client had shown the throw. So the throw is made here, when Epic's server made it
+    // but for the client's round trip. The ability's later LocalThrowCarriedPlayer finds no carried player and does
+    // nothing (12.40 0x...B64FF0), as would a trigger that does arrive.
+    Reflection::FParams Params(StaticFunction_LocalThrowCarriedPlayer());
+    Params.Call(Hoister);
+    static bool bLogged = false;
+    if (!bLogged)
+    {
+        bLogged = true;
+        UE_LOG(LogFortPlayerPawn, Log, TEXT("Carry: %s throws its carried player as its throw ability starts (ServerThrowCarriedPlayer)"), *Hoister->GetName());
+    }
+#endif
+}
+
+void AFortPlayerPawn::HookServerThrowCarriedPlayerNative()
+{
+    // 12.00 on (carrying a downed player). Nothing on builds without it. The UFunction gets its own native: the build's
+    // exec is folded with another class's (12.40: with ClientUpdatePlayerList's, both jump to their slot 0x1D4).
+    UFunction* const Function = FindStaticFunction_ServerThrowCarriedPlayer();
+    if (!Function || !FindStaticFunction_LocalThrowCarriedPlayer() || !Member_DBNOHoistee.IsAvailable() || !Function->GetNativeFunc() || Function->NumParms != 0)
+    {
+        return;
+    }
+    ServerThrowCarriedPlayerNative = Function->GetNativeFunc();
+    Function->SetNativeFunc(&execServerThrowCarriedPlayer);
+    UE_LOG(LogFortPlayerPawn, Log, TEXT("Hook AFortPlayerPawn::ServerThrowCarriedPlayer: native, the carried player is thrown as the throw ability starts"));
+}
+
 void AFortPlayerPawn::UpdateGameStateModifiedGravity(float GravityMultiplier)
 {
 #if WITH_SERVER_CODE
     // 🟡 The body is inferred from its name and its caller: the gravity the game state gives a pawn (9.00 CL-6337466
     // 0x1013770 asks the game state's mutators, 0x1048C80, then calls SetGravityJumpMultipliers), 1.0 without a gravity
-    // mutator, times GravityMultiplier, set as the leap's SetGravityMultiplier sets it. Core's game state answer reads
-    // the playlist's gravity mutator only, not AFortAthenaMutator_TeamSettings' per-team GravityData.
+    // mutator, times GravityMultiplier, set as the leap's SetGravityMultiplier sets it. Asked by pawn, so an island's
+    // own gravity comes back; a build without that answer reads the playlist's gravity mutator only.
     if (Role != ROLE_Authority)
     {
         return;
@@ -1159,7 +1434,7 @@ void AFortPlayerPawn::UpdateGameStateModifiedGravity(float GravityMultiplier)
     UWorld* const World = static_cast<const UObject*>(this)->GetWorld();
     const AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     FGravityMovementData Gravity;
-    if (GameState && GameState->GetMutatorGravityData(Gravity))
+    if (GameState && GameState->GetMutatorGravityData(Gravity, static_cast<const APawn*>(this)))
     {
         GravityZScale = Gravity.GravityZScale;
     }
@@ -1195,6 +1470,8 @@ void AFortPlayerPawn::HookGameStateModifiedGravityNative()
         return;
     }
     Function->SetNativeFunc(&execUpdateGameStateModifiedGravity);
+    // A scan of the whole code: here, as the server starts, not at a player's first leap in the middle of a match.
+    Finder::ResolveGravityDataForPawnLive();
     UE_LOG(LogFortPlayerPawn, Log, TEXT("Hook AFortPlayerPawn::UpdateGameStateModifiedGravity: native (the build's exec calls the stub +0x%llX)"), Native - Finder::ImageBase());
 }
 
@@ -1313,6 +1590,13 @@ void AFortPlayerPawn::HookGroupEmoteNative()
 
 void AFortPlayerPawn::HookNatives()
 {
+    // Its exec is shared with other stubs, so the UFunction gets its own native.
+    if (UFunction* const SetObservedStats = FindStaticFunction_SetClientObservedStatsFromAnotherPawn(); SetObservedStats && Finder::ExecRunsStub(SetObservedStats)
+        && Member_ClientObservedStats.IsAvailable() && FFortClientObservedStatArray::IsWritable() && (Natives::FFrame_Step || Finder::ResolveScriptFrame()))
+    {
+        SetObservedStats->SetNativeFunc(&execSetClientObservedStatsFromAnotherPawn);
+        UE_LOG(LogFortPlayerPawn, Log, TEXT("Finder: AFortPlayerPawn::SetClientObservedStatsFromAnotherPawn is stripped, restored (native)"));
+    }
     // The four overrides (6.00 on): each UFunction whose exec calls a stub gets Core's, and the gadget data's direct
     // calls (Finder::GadgetOverrideCalls) go to Core's bodies when they reach that same stub. Builds without them, or
     // that keep them, are left alone.

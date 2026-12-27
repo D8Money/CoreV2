@@ -3,6 +3,7 @@
 #include "Containers/Map.h"
 #include "Containers/ScriptMap.h"
 #include "FortGameMode.h"
+#include "GameplayEffect.h"
 #include "UObject/ScriptDelegates.h"
 #include "UObject/Stack.h"
 
@@ -13,6 +14,7 @@ struct FUniqueNetIdRepl;
 class AFortAIGoalManager;
 class AFortPlayerControllerZone;
 class AFortVisibilityManager;
+class UFortTaggedActorsManager;
 class UEnvQueryInstanceBlueprintWrapper;
 struct FFortPlayerSpawnPadPlacementData;
 class UFortItemDefinition;
@@ -42,6 +44,8 @@ public:
     bool AllowsEnemyAIItemCacheLootDrops() const { return !Member_bAllowEnemyAIItemCacheLootDrops.IsAvailable() || bAllowEnemyAIItemCacheLootDrops; }
     DefineUProperty(AFortAIDirector*, AIDirector)
     DefineUProperty(AFortAIGoalManager*, AIGoalManager)
+    DefineUProperty(UFortTaggedActorsManager*, TaggedActorsManager)
+    static bool HasTaggedActorsManager() { return StaticClass() && Member_TaggedActorsManager.IsAvailable(); }
     DefineUProperty(AActor*, ActiveSpawnPad)
     DefineUProperty(int32_t, EndOfZoneRemainTime)
     DefineUProperty(int32_t, OverrideAIDirectorIndex)
@@ -62,6 +66,35 @@ public:
     static bool HasGetStartingItems() { return Natives::AFortGameModeZone_GetStartingItemsIndex >= 0; }
     void GetStartingItems(TStructArray<FItemAndCount>& OutItems, bool bInitialSpawn, AController* Controller);
 
+    // From 8.x (8.51 has it; 7.40 and earlier don't): whether a dead player spectates (21.40: a BlueprintNativeEvent,
+    // IsSpectatingAllowedAfterDeathInternal: bAllowSpectateAfterDeath, Athena's asking its mutators first). The zone's
+    // own OnPawnDied asks it and starts the spectate timer itself (Core's StartsSpectateAfterDeathTimer).
+    DefineUFunction(IsSpectatingAllowedAfterDeath)
+    // The spectate timer's first delay and rate (StartSpectateAfterDeathTimer's GetSpectateAfterDeath_DelayFirst and
+    // _DelayRepeating).
+    DefineUProperty(float, SpectateAfterDeath_DelayFirst)
+    DefineUProperty(float, SpectateAfterDeath_DelayRepeating)
+private:
+    // 13.30 (CL-13884634) on, the first delay is an FScalableFloat.
+    static inline Reflection::FMemberInfo Member_SpectateAfterDeath_DelayFirstScalable{ &StaticReflectionOwner, TEXT("SpectateAfterDeath_DelayFirst"), 0, Reflection::EMemberKind::Struct, &FScalableFloat::StaticReflectionOwner };
+public:
+    static bool HasSpectateAfterDeathDelays()
+    {
+        return (Member_SpectateAfterDeath_DelayFirst.IsAvailable() || Member_SpectateAfterDeath_DelayFirstScalable.IsAvailable()) && Member_SpectateAfterDeath_DelayRepeating.IsAvailable();
+    }
+    float GetSpectateAfterDeath_DelayFirst() const
+    {
+        return Member_SpectateAfterDeath_DelayFirstScalable.IsAvailable()
+            ? Reflection::AccessMember<FScalableFloat>(this, Member_SpectateAfterDeath_DelayFirstScalable).GetValueAtLevel(0.0f) : SpectateAfterDeath_DelayFirst;
+    }
+    // Whether the build's zone OnPawnDied starts the controller's spectate-after-death timer on its own handle. 21.40
+    // calls it AFortPlayerControllerZone::StartSpectateAfterDeathTimer (0x14AC1DCB0, handle SpectateOnDeathHandle, not
+    // reflected); 8.51 has it inline in the zone's OnPawnDied (handle +0x20B8), 9.41, 11.21 and 12.50 (0x23B0DE0, handle
+    // +0x26D8) as its own function, called from that handler and the pawn's death handler (12.50 0x22E7580). Each asks
+    // IsSpectatingAllowedAfterDeath, so a build with the event has the start; none before it was checked to (4.1, 6.00
+    // and 7.40 have neither the event nor the start in the zone's handler).
+    static bool StartsSpectateAfterDeathTimer() { return StaticClass() && FindStaticFunction_IsSpectatingAllowedAfterDeath() != nullptr; }
+
     // 9.00+, a Blueprint event (BP_GameModeOutpost): the effect a teammate's revive uses instead of the pawn's, or null.
     UClass* GetTeammateReviveGameplayEffectOverride();
 
@@ -81,6 +114,13 @@ public:
     void CreateAIDirector();
     void PostInitializeComponents();
     APlayerController* Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal, const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage);
+    // 21.40's AddKnownPlayer (0x149E0AEA0; NetId by value there, Core copies an id only through its script struct): a
+    // player has loaded in. A player the zone doesn't know yet sends NewPlayerHasBegunPlay and is counted in by the
+    // PlayerStartupController; one it knows (a rejoin) sends PlayerReconnected. Stripped whole from the client builds
+    // (12.00, 12.61 keep only RemoveKnownPlayer and CheckForAllPlayersIn), and its caller is compiled out even of 21.40's
+    // exe. The ids go in the build's own unreflected KnownPlayerUniqueNetIds, which the intact RemoveKnownPlayer clears on
+    // an abandon.
+    void AddKnownPlayer(const FUniqueNetIdRepl& NetId, APlayerController* NewPlayer);
     void FinishWorldInitialization(AFortWorldManager* WorldManager);
     FFortPlayerSpawnPadPlacementData* GetPlayerSpawnPadPlacementData();
     void PlacePlayerSpawnPad(AFortWorldManager* WorldManager);
@@ -104,6 +144,9 @@ public:
     // AFortGameModeZone::PostInitializeComponents makes the director, so Battle Royale also calls it from
     // UWorld::OnBeforeBeginPlay. False where the slot wasn't found.
     static bool HookCreateAIDirector();
+    // Whether GameMode's Login runs Core's (its slot is LoginHK, or its own Login's Super::Login call was redirected to
+    // it). False where Core's Login isn't hooked, or where a subclass's own Login doesn't call the zone's.
+    static bool LoginReachesCore(const AFortGameModeZone* GameMode);
 
 private:
     DECLARE_FUNCTION(execOnPlayerSpawnPadQueryFinished);

@@ -14,8 +14,10 @@
 #include "Logging/LogMacros.h"
 #include "Math/Transform.h"
 #include "Math/UnrealMathUtility.h"
-#include "ReflectionParams.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "UObject/Class.h"
+#include "UObject/UnrealType.h"
 #include "UObject/WeakObjectPtr.h"
 
 #include <cstring>
@@ -31,7 +33,7 @@ namespace
     struct FVehiclePlacementInfo
     {
         TWeakObjectPtr<AActor> PlacementActor;
-        uint64_t AppliedGameplayEffectHandle = 0;
+        TOptional<FActiveGameplayEffectHandle> AppliedGameplayEffectHandle;
     };
 
     // What 21.40 keeps on the mission (CurrentVehicleCountMap, MaxVehicleCountMap), by set, and its spawn query.
@@ -59,48 +61,21 @@ namespace
 
 static TMap<const AActor*, FPlacedVehicle> PlacedVehicles;
 
-static UFunction* AbilitySystemFunction(const wchar_t* Name)
-{
-    UClass* const Class = UAbilitySystemComponent::StaticClass();
-    return Class ? Class->FindFunctionByName(FName(Name, FNAME_Find)) : nullptr;
-}
-
-// The spot's occupied effect (UAbilitySystemComponent::BP_ApplyGameplayEffectToSelf); 0 where the spot has no ability
+// The spot's occupied effect (UAbilitySystemComponent::BP_ApplyGameplayEffectToSelf); unset where the spot has no ability
 // system (the query's 1536 spacing from the vehicles already placed still keeps the next vehicle off it).
-static uint64_t ApplyOccupiedEffect(AActor* PlacementActor, UClass* EffectClass, int32_t Level)
+static TOptional<FActiveGameplayEffectHandle> ApplyOccupiedEffect(AActor* PlacementActor, UClass* EffectClass, int32_t Level)
 {
     UAbilitySystemComponent* AbilitySystem = PlacementActor && EffectClass ? UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(PlacementActor) : nullptr;
-    if (!AbilitySystem)
-    {
-        return 0;
-    }
-    Reflection::FParams Context(AbilitySystemFunction(L"MakeEffectContext"), true);
-    if (!Context.Call(AbilitySystem))
-    {
-        return 0;
-    }
-    Reflection::FParams Apply(AbilitySystemFunction(L"BP_ApplyGameplayEffectToSelf"), true);
-    if (!Apply.Set(L"GameplayEffectClass", EffectClass) || !Apply.Set(L"Level", static_cast<float>(Level)) || !Apply.CopyStruct(L"EffectContext", Context.GetAddress(L"ReturnValue"))
-        || !Apply.Call(AbilitySystem))
-    {
-        return 0;
-    }
-    uint64_t Handle = 0;
-    if (const void* ReturnValue = Apply.GetAddress(L"ReturnValue"))
-    {
-        FMemory::Memcpy(&Handle, ReturnValue, sizeof(Handle));
-    }
-    return Handle;
+    return AbilitySystem ? AbilitySystem->BP_ApplyGameplayEffectToSelf(EffectClass, static_cast<float>(Level)) : TOptional<FActiveGameplayEffectHandle>();
 }
 
 static void RemoveOccupiedEffect(const FVehiclePlacementInfo& Placement)
 {
     AActor* PlacementActor = Placement.PlacementActor.Get();
-    UAbilitySystemComponent* AbilitySystem = PlacementActor && Placement.AppliedGameplayEffectHandle ? UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(PlacementActor) : nullptr;
-    Reflection::FParams Remove(AbilitySystemFunction(L"RemoveActiveGameplayEffect"), true);
-    if (AbilitySystem && Remove.Set(L"Handle", Placement.AppliedGameplayEffectHandle) && Remove.Set(L"StacksToRemove", -1))
+    UAbilitySystemComponent* AbilitySystem = PlacementActor && Placement.AppliedGameplayEffectHandle.IsSet() ? UAbilitySystemBlueprintLibrary::GetAbilitySystemComponent(PlacementActor) : nullptr;
+    if (AbilitySystem)
     {
-        Remove.Call(AbilitySystem);
+        AbilitySystem->RemoveActiveGameplayEffect(Placement.AppliedGameplayEffectHandle.GetValue());
     }
 }
 
@@ -235,7 +210,7 @@ void AFortMission_VehicleSpawn::SpawnVehicleAt(int32_t SpawnSetIndex, AActor* Pl
     }
     const FVector Location = SpawnTransform.GetLocation();
     UE_LOG(LogFortMissionVehicleSpawn, Log, TEXT("%s placed %s on %s at (%.0f, %.0f, %.0f)%s, %d of %d"), *GetName(), *Vehicle->GetName(), *PlacementActor->GetName(), Location.X, Location.Y, Location.Z,
-        Placed.Placement.AppliedGameplayEffectHandle ? TEXT(", spot marked used") : TEXT(""), State->CurrentVehicleCount[SpawnSetIndex], State->MaxVehicleCount[SpawnSetIndex]);
+        Placed.Placement.AppliedGameplayEffectHandle.IsSet() ? TEXT(", spot marked used") : TEXT(""), State->CurrentVehicleCount[SpawnSetIndex], State->MaxVehicleCount[SpawnSetIndex]);
 #endif
 }
 
@@ -290,6 +265,16 @@ void AFortMission_VehicleSpawn::HookVTables()
     // Save the World only: the class (7.40+) is placed by the zones' mission generation.
     if (BeginPlayOG || !StaticClass() || !Member_SpawnSets.IsAvailable() || !Member_SpawnLocationQuery.IsAvailable() || !AActor::HasOnDestroyed())
     {
+        return;
+    }
+    // Left as the build has it (no board placed) unless the server is started with -StwDriftboards. Epic shipped the
+    // placed Driftboards with 7.40's content update (2019-02-19, "can be found in most zones") and switched them off in
+    // Save the World on 2019-02-24 (turrets not targeting, Storm Chests out of reach); nothing says they came back. The
+    // switch was Epic's server's: the client's SharedMissionLists still lists VehiclePlacement enabled (seen on 11.x
+    // and 12.60), so the data can't tell. The mission itself still loads and runs its blank objective, as it does stripped.
+    if (!FParse::Param(FCommandLine::Get(), L"StwDriftboards"))
+    {
+        UE_LOG(LogFortMission, Log, TEXT("AFortMission_VehicleSpawn::BeginPlay is not restored: Epic had Save the World's placed Driftboards switched off from 2019-02-24 (-StwDriftboards places them)"));
         return;
     }
     UFunction* Destroyed = FindStaticFunction_VehicleDestroyed();

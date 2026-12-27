@@ -139,6 +139,7 @@ public:
     bool SetPropertyOverrides(const FPropertyOverrideData& Other, bool bClobberExisting);
     bool SetPropertyOverrides(const UPlaylistUserOptions* UserOptions, bool bClobberExisting);
     bool SetPropertyOverridesForScope(const FString& PropertyScope, const FPropertyOverrideData& Other, bool bClobberExisting);
+    bool SetPropertyOverridesForUserKnobs(const UPlaylistUserOptions* UserKnobs, const FPropertyOverrideData& PropertyData, bool bClobberExisting);
     void RevertToDefaults();
     bool RemovePropertyOverride(const FString& PropertyName, const FString& PropertyScope);
     // The values put into the target (the game's 9.30 0x155DDB0: GetMutableTarget inline, then each unscoped override).
@@ -153,9 +154,6 @@ public:
     // doesn't hold, and that list's holder (nullptr for a pending island list). A client applies an object's values only
     // once it resolves every one of its ids (10.40 0x1660890), so one unlisted id leaves the whole object unapplied there.
     int32_t CountUnlistedSharedIds(const AFortPropertyOverrideReplShared*& OutHolder) const;
-    // Core's check for the server log (#830): the list's fast array state (entries, IDCounter, ArrayReplicationKey), its
-    // holder's dormancy and owner, and each shared id's entry as [ReplicationID/ReplicationKey] (0x... = not listed).
-    FString DescribeSharedValues() const;
     static bool SetPropertyOverridesCall(void* This, const void* NewOptions, bool bClobberExisting);
     static void HookCallSites(int32_t GetOptionValueFromNameOffset);
 
@@ -164,6 +162,8 @@ protected:
     FPropertyOverrideMk2* CreateOrFindPropertyOverride(const FString& PropertyName, const FString& PropertyScope);
     UObject* GetMutableTarget(bool bCreateIfNeeded);
     void ApplyPropertyOverrideToObject(FPropertyOverrideMk2& PropertyOverride, UObject* Target);
+    // Core's: the step SetPropertyOverridesForScope and SetPropertyOverridesForUserKnobs share, for one override of the other data.
+    void CopyPropertyOverride(const FPropertyOverrideMk2& OtherOverride, UObject* Target, bool bClobberExisting);
     bool ResetPropertyToObject(const FPropertyOverrideMk2& PropertyOverride, UObject* Target) const;
     FPropertyOverrideDataRepl* GetPropertyOverrideRepl() const;
     void AddOrUpdateReplicatedOverride(const FPropertyOverrideMk2& PropertyOverride);
@@ -183,12 +183,21 @@ private:
     static void RevertToDefaultsCall(FPropertyOverrideData* This);
     static bool RemovePropertyOverrideCall(FPropertyOverrideData* This, const FString& PropertyName, const FString& PropertyScope);
     static void HookReplProviders(UClass* OptionsClass, UClass* MutatorListClass);
-    static void HookPropertyOverrideProvider(UClass* ProviderClass, int32_t MemberOffset, const wchar_t* ProviderName, void* Replacement, int32_t& OutInterfaceOffset);
+    // UserOptionsReplacement: for slot 2, the UserOptions overload, where it has the same stripped body; nullptr leaves it.
+    static void HookPropertyOverrideProvider(UClass* ProviderClass, int32_t MemberOffset, const wchar_t* ProviderName, void* Replacement, int32_t& OutInterfaceOffset, void* UserOptionsReplacement);
+    // The class and team settings' ability set options (UFortPlayerSettingsComponentBase::AbilitySetOptionData). False where
+    // the build has no stripped calls for them.
+    static bool HookAbilitySetOptionCalls();
+    static bool SetPropertyOverridesForAbilitySetCall(FPropertyOverrideData* This, const UPlaylistUserOptions* UserOptions, bool bClobberExisting);
+    static bool SetAbilitySetOptionDataCall(FPropertyOverrideData* This, const FPropertyOverrideData& Other, bool bClobberExisting);
     // UFortActorOptionsComponent's and UFortMutatorListComponent's IFortPropertyOverrideProvider::GetPropertyOverrideData(
     // const FString& PropertyScope, FPropertyOverrideData* Out) (21.40 slot 3), called on the interface: each one's data is
     // at its InterfaceOffset from it.
     static bool ActorOptionsGetPropertyOverrideDataHK(uint8_t* Provider, const FString& PropertyScope, FPropertyOverrideData* OutPropertyData);
     static bool MutatorListGetPropertyOverrideDataHK(uint8_t* Provider, const FString& PropertyScope, FPropertyOverrideData* OutPropertyData);
+    // The UserOptions overload (21.40 slot 2).
+    static bool ActorOptionsGetPropertyOverrideDataForUserOptionsHK(uint8_t* Provider, const UPlaylistUserOptions* UserOptions, FPropertyOverrideData* OutPropertyData);
+    static bool MutatorListGetPropertyOverrideDataForUserOptionsHK(uint8_t* Provider, const UPlaylistUserOptions* UserOptions, FPropertyOverrideData* OutPropertyData);
     static inline int32_t ActorOptionsInterfaceOffset = 0;
     static inline int32_t MutatorListInterfaceOffset = 0;
 

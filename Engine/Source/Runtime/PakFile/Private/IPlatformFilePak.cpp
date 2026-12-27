@@ -4,12 +4,15 @@
 #include "Containers/UnrealString.h"
 #include "Finder.h"
 #include "HAL/PlatformFilemanager.h"
+#include "IO/IoDispatcher.h"
 #include "Hooks.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
+#include "Misc/CoreDelegates.h"
 #include "Natives.h"
 #include "Packed.h"
 
+#include <atomic>
 #include <cwchar>
 
 // Only MountServerAssets, which the server runs after PreInit. The signing takeover and its thunks run in CoreRedirect
@@ -27,6 +30,10 @@ static constexpr uint32_t FirstRejectingMasterSignatureChangelist = 6005771;
 
 // The name Core-Launcher installs the build's server assets pak under, in the build's Content/Paks.
 static constexpr const wchar_t* ServerAssetsPakName = L"pakchunkCoreServerAssets-WindowsClient_P.pak";
+
+// A player's own paks (skins and so on), which Core-Launcher puts in Content/Paks/CoreUserPaks while that player's client
+// runs, as pakchunkCoreUserPak-<id>_<n>_P.pak.
+static constexpr const wchar_t* UserPakPrefix = L"pakchunkcoreuserpak-";
 
 // FPakPlatformFile::GetPakOrderFromPakFilePath's order for a pak in FPaths::ProjectContentDir() that isn't
 // "Paks/<Project>-*", as PreInit gives it; Mount adds the _P.pak bonus that puts it over the game's own paks.
@@ -164,6 +171,8 @@ static bool ReadArray(const uint8_t* Base, ptrdiff_t Offset, size_t Stride, cons
 //   ctor 0x2874F90 builds it at +0x0). 12.00 (CL-11556442, UE 4.24) gave FPakFile a vtable: its ctor (0xffff8008926a5210
 //   in the 12.00 IDB) stores the vtable at +0x0 and PakFilename at +0x8, so the name is read at +0x0 first, then +0x8.
 //   Before that fallback every 12.00 game pak was read as unmounted and mounted a second time.
+//   15.00 (CL-14835335) counts references to it: its ctor (0x4A06C70) has the count at +0x8, a second vtable at +0x10 and
+//   PakFilename at +0x18.
 // - PendingEncryptedPakFiles: TArray<FPakListDeferredEntry> at +0x20; FPakListDeferredEntry { FString Filename;
 //   FString Path; uint32 ReadOrder; FGuid EncryptionKeyGuid; int32 PakchunkIndex } (stride 0x38, Mount's add after
 //   its "Deferring mount of pak" log at 0x2883F86).
@@ -179,9 +188,9 @@ static bool ReadEnginePakRecord(FPakPlatformFile* PakPlatformFile, TArray<FStrin
     for (int32_t i = 0; i < Num; ++i)
     {
         const uint8_t* const Pak = *reinterpret_cast<const uint8_t* const*>(Data + static_cast<size_t>(i) * 0x10 + 0x8);
-        if (!AddFStringBaseName(Pak, OutMounted) && Pak)
+        if (!AddFStringBaseName(Pak, OutMounted) && Pak && !AddFStringBaseName(Pak + 0x8, OutMounted))
         {
-            AddFStringBaseName(Pak + 0x8, OutMounted);
+            AddFStringBaseName(Pak + 0x18, OutMounted);
         }
     }
 
@@ -258,15 +267,251 @@ static void ClearPakPrecacherSigningKey()
     }
 }
 
-static void InitializeNewAsyncIOThunk(FPakPlatformFile* This)
+// From 12.60 (CL-13315662) the launcher's config pak is combined into the loaded inis instead of being left to the config
+// hierarchy:
+// - 12.60 and 12.61 still have the NoRedist/ expansion the pak's paths are made for, but their FPakPlatformFile::Initialize
+//   mounts only *pakChunkEarly-*.pak at start-up (12.60 wildcard at 0x7FF615ECC310), so the takeover's first OpenRead races
+//   AppInit's FConfigCacheIni::InitializeConfigSystem (0x7FF618615B20) on the engine thread.
+// - From 13.00 (CL-13649278) the hierarchy never asks for those paths, whenever the pak is mounted: {PROJECT}/Config/
+//   expands to {RESTRICTEDPROJECT_NR}/Config/ (Restricted/NoRedist), no longer to Config/NoRedist/ (14.20 table 0x8A63B90).
+// Earlier builds keep their path.
+static constexpr uint32_t FirstLateConfigPakChangelist = 13315662;
+
+// The launcher's config pak (Core-Launcher ConfigPak, mount point ../../../), in the order the config hierarchy reads
+// them ({PROJECT}{ED}Default{TYPE}.ini, then {PROJECT}{ED}{PLATFORM}/{PLATFORM}{TYPE}.ini, {ED} = NoRedist/), and the
+// loaded ini each one is a layer of.
+namespace
 {
-    OriginalInitializeNewAsyncIO(This);
-    ClearPakPrecacherSigningKey();
-    if (Natives::FPakPlatformFile_VTable && OriginalInitializeNewAsyncIO)
+    struct FConfigPakIni
+    {
+        const wchar_t* Path;
+        bool bEngineIni;
+    };
+}
+static constexpr FConfigPakIni ConfigPakInis[] = {
+    { L"../../../FortniteGame/Config/NoRedist/DefaultEngine.ini", true },
+    { L"../../../FortniteGame/Config/NoRedist/DefaultGame.ini", false },
+    { L"../../../FortniteGame/Config/NoRedist/Windows/WindowsGame.ini", false },
+};
+
+// The file's text read through the pak platform file, as FFileHelper::LoadFileToString would give it (UTF-8, BOM
+// dropped). IFileHandle's slots: 0 the deleting destructor, 1 Tell, 2 Seek, 3 SeekFromEnd, 4 Read (21.40
+// FPakFileHandle<FPakReaderPolicy<FPakNoEncryption>> vtable 0x1594741E8; the same order since UE 4.0).
+static bool ReadPakFileText(FPakPlatformFile* This, const wchar_t* Path, FString& OutText)
+{
+    uint8_t* const Handle = static_cast<uint8_t*>(OriginalOpenRead(This, Path, false));
+    if (!Handle)
+    {
+        return false;
+    }
+    void** const VTable = *reinterpret_cast<void***>(Handle);
+    using FDeletingDestructor = void (*)(void*, uint32_t);
+    using FTell = int64_t (*)(void*);
+    using FSeek = bool (*)(void*, int64_t);
+    using FRead = bool (*)(void*, uint8_t*, int64_t);
+
+    TArray<uint8_t> Bytes;
+    bool bRead = false;
+    if (reinterpret_cast<FSeek>(VTable[3])(Handle, 0))
+    {
+        const int64_t Size = reinterpret_cast<FTell>(VTable[1])(Handle);
+        if (Size >= 0 && Size <= 1024 * 1024 && reinterpret_cast<FSeek>(VTable[2])(Handle, 0))
+        {
+            Bytes.AddUninitialized(static_cast<int32_t>(Size));
+            bRead = Size == 0 || reinterpret_cast<FRead>(VTable[4])(Handle, Bytes.GetData(), Size);
+        }
+    }
+    reinterpret_cast<FDeletingDestructor>(VTable[0])(Handle, 1);
+    if (!bRead)
+    {
+        return false;
+    }
+
+    const char* Text = reinterpret_cast<const char*>(Bytes.GetData());
+    int32_t Length = Bytes.Num();
+    if (Length >= 3 && Bytes.GetData()[0] == 0xEF && Bytes.GetData()[1] == 0xBB && Bytes.GetData()[2] == 0xBF)
+    {
+        Text += 3;
+        Length -= 3;
+    }
+    const int32_t WideLength = Length ? MultiByteToWideChar(CP_UTF8, 0, Text, Length, nullptr, 0) : 0;
+    TArray<wchar_t> Wide;
+    Wide.AddUninitialized(WideLength);
+    if (WideLength)
+    {
+        MultiByteToWideChar(CP_UTF8, 0, Text, Length, Wide.GetData(), WideLength);
+    }
+    OutText = FString(std::wstring_view(Wide.GetData(), static_cast<size_t>(WideLength)));
+    return true;
+}
+
+// [EpicPurchaseFlow] Prod as GConfig has it in the game ini: what RegisterForEpicPurchasingDisplay (12.60 0x7FF617B914F0)
+// reads once, when the frontend registers, before the backend's hotfix arrives.
+static FString PurchaseFlowProd()
+{
+    FString Prod;
+    if (!Natives::FConfigCacheIni_GetString(*Natives::GConfig, L"EpicPurchaseFlow", L"Prod", Prod, *Natives::GGameIni))
+    {
+        return FString(L"(not set)");
+    }
+    return Prod;
+}
+
+// Whether InitializeConfigSystem has loaded every ini (it makes GConfig first and loads them one by one after that).
+static bool IsConfigReadyForUse()
+{
+    if (!Natives::GConfig || !*Natives::GConfig)
+    {
+        return false;
+    }
+    return Natives::FConfigCacheIni_bIsReadyForUse < 0 || *(static_cast<const bool*>(*Natives::GConfig) + Natives::FConfigCacheIni_bIsReadyForUse);
+}
+
+static std::atomic<FPakPlatformFile*> TurnedOffPakPlatformFile = nullptr;  // set by the OpenRead takeover once the config pak is mounted
+static std::atomic<bool> bConfigPakCombined = false;
+
+// 12.60+: with the config system built and nothing having read [EpicPurchaseFlow] yet, the config pak's NoRedist inis are
+// combined into the loaded Engine and Game inis, as the hierarchy would have layered them, with
+// FConfigFile::CombineFromBuffer, the merge the online hotfix makes. Combining a layer the hierarchy already has changes
+// nothing. Epic's own late config (a plugin mounted after start-up, the hotfix) is merged into the loaded file the same way;
+// Epic has no step that re-reads a pak mounted after InitializeConfigSystem, so this is the best guess.
+static void CombineConfigPakIntoLoadedConfig()
+{
+    if (Packed::Changelist() < FirstLateConfigPakChangelist)
+    {
+        return;  // 8.40-12.50 keep the hierarchy as it was built
+    }
+    if (!Finder::ResolvePurchaseFlowConfig())
+    {
+        // The registration's code may still have been ciphertext when the stub handed over (as 12.60's
+        // UnsafeEnvironment_Title lea was, e45a1563); the engine is past AppInit now.
+        Finder::RescanStringRefs();
+        if (!Finder::ResolvePurchaseFlowConfig())
+        {
+            Log::Error(L"Purchase config: GConfig's purchase flow reads not found, so the config pak's inis aren't combined into it");
+            return;
+        }
+    }
+    // 13.00 (CL-13649278) can call InitializeNewAsyncIO before AppInit has built GConfig, and before the OpenRead takeover
+    // has mounted the config pak; the takeover then does this, or has ConfigReadyForUse do it.
+    FPakPlatformFile* const This = TurnedOffPakPlatformFile;
+    if (!This || !IsConfigReadyForUse())
+    {
+        Log::Info(L"Purchase config: {}, so the config pak's inis are combined later", This ? L"the config system isn't ready yet" : L"the config pak isn't mounted yet");
+        return;
+    }
+    if (bConfigPakCombined.exchange(true))
+    {
+        return;  // the takeover, ConfigReadyForUse, the InitializeNewAsyncIO thunk and its catch-up can all get here
+    }
+
+    Log::Info(L"Purchase config: GConfig has [EpicPurchaseFlow] Prod={} after the config system started", *PurchaseFlowProd());
+
+    int32_t Combined = 0;
+    for (const FConfigPakIni& Ini : ConfigPakInis)
+    {
+        FString Text;
+        if (!ReadPakFileText(This, Ini.Path, Text))
+        {
+            continue;  // not in this launcher's pak
+        }
+        const FString& IniFilename = Ini.bEngineIni ? *Natives::GEngineIni : *Natives::GGameIni;
+        void* const File = IniFilename.Len() ? Natives::FConfigCacheIni_Find(*Natives::GConfig, IniFilename, false) : nullptr;
+        if (!File)
+        {
+            Log::Error(L"Purchase config: \"{}\" isn't loaded, so {} isn't combined into it", *IniFilename, Ini.Path);
+            continue;
+        }
+        Natives::FConfigFile_CombineFromBuffer(File, Text);
+        ++Combined;
+        Log::Info(L"Purchase config: combined {} into {}", Ini.Path, *IniFilename);
+    }
+    if (!Combined)
+    {
+        Log::Info(L"Purchase config: no NoRedist ini in a config pak, so GConfig stays as the build has it");
+        return;
+    }
+    const FString Prod = PurchaseFlowProd();
+    if (Prod.Find(L"epicgames.com", ESearchCase::IgnoreCase) >= 0)
+    {
+        Log::Error(L"Purchase config: GConfig still has Epic's [EpicPurchaseFlow] Prod={} after the config pak, so the V-Bucks purchase page won't load", *Prod);
+        return;
+    }
+    Log::Info(L"Purchase config: GConfig has [EpicPurchaseFlow] Prod={} after the config pak", *Prod);
+}
+
+// Called by the OpenRead takeover, on the engine thread, once it has mounted the config pak: the combine now if the inis are
+// loaded, or else from FCoreDelegates::ConfigReadyForUse, which InitializeConfigSystem broadcasts on this same thread when
+// they are.
+static void CombineConfigPakWhenConfigIsReady()
+{
+    if (Packed::Changelist() < FirstLateConfigPakChangelist)
+    {
+        return;
+    }
+    FSimpleMulticastDelegate* const ConfigReadyForUse = FCoreDelegates::GetConfigReadyForUse();
+    if (IsConfigReadyForUse())
+    {
+        CombineConfigPakIntoLoadedConfig();
+        return;
+    }
+    if (ConfigReadyForUse && ConfigReadyForUse->AddStatic(&CombineConfigPakIntoLoadedConfig).IsValid())
+    {
+        Log::Info(L"Purchase config: the config pak mounted before the inis were loaded; its own are combined into them at FCoreDelegates::ConfigReadyForUse");
+        return;
+    }
+    Log::Warning(L"Purchase config: the config pak mounted before the inis were loaded and FCoreDelegates::ConfigReadyForUse can't be bound, so its own are only combined if InitializeNewAsyncIO comes after them");
+}
+
+// The InitializeNewAsyncIO thunk and CatchUpMissedInitializeNewAsyncIO can run at once on 13.00 (engine thread and
+// CoreRedirect's), so each of their steps is taken once.
+static void ClearPakPrecacherSigningKeyOnce()
+{
+    static std::atomic<bool> bCleared = false;
+    if (!bCleared.exchange(true))
+    {
+        ClearPakPrecacherSigningKey();
+    }
+}
+
+static void RestoreInitializeNewAsyncIO()
+{
+    static std::atomic<bool> bRestored = false;
+    if (Natives::FPakPlatformFile_VTable && OriginalInitializeNewAsyncIO && !bRestored.exchange(true))
     {
         Hooks::SwapVTable(L"FPakPlatformFile::InitializeNewAsyncIO (restore)", Natives::FPakPlatformFile_VTable,
             InitializeNewAsyncIOSlot, reinterpret_cast<void*>(OriginalInitializeNewAsyncIO), nullptr);
     }
+}
+
+static void InitializeNewAsyncIOThunk(FPakPlatformFile* This)
+{
+    OriginalInitializeNewAsyncIO(This);
+    ClearPakPrecacherSigningKeyOnce();
+    CombineConfigPakIntoLoadedConfig();
+    RestoreInitializeNewAsyncIO();
+}
+
+// 13.00 (CL-13649278): CoreRedirect's finders run beside the engine after the stub hands over, and its test boots
+// (2026-12-21) showed the engine calling InitializeNewAsyncIO before the swap went in, with the OpenRead takeover
+// before or after the precacher finder; another ran the thunk before GConfig was built and the takeover after. So once
+// signing is off and the precacher exists, what the thunk did not do is done here: the precacher's signature checks
+// off, the config pak combined into a GConfig already built, and the slot put back. Called from the OpenRead takeover
+// and at the end of TakeOverPakSigning, whichever comes last; 8.40-12.61 have neither happened by then and keep the
+// thunk.
+static void CatchUpMissedInitializeNewAsyncIO()
+{
+    uint8_t* const* const Precacher = Natives::FPakPrecacher_PakPrecacherSingleton;
+    if (!TurnedOffPakPlatformFile || !Precacher || !*Precacher)
+    {
+        return;
+    }
+    ClearPakPrecacherSigningKeyOnce();
+    if (!Natives::GConfig || IsConfigReadyForUse())
+    {
+        CombineConfigPakIntoLoadedConfig();  // before that, ConfigReadyForUse does it
+    }
+    RestoreInitializeNewAsyncIO();
 }
 
 // Whether the launcher's config pak (Core-Launcher ConfigPak: FortniteGame/Config/NoRedist/DefaultGame.ini, mount point
@@ -306,6 +551,10 @@ static void* OpenReadThunk(FPakPlatformFile* This, const wchar_t* Filename, bool
         FPakPlatformFile::TurnOffSigningAndRemount(This);
         LogConfigPakIni(This);
 
+        TurnedOffPakPlatformFile = This;
+        CombineConfigPakWhenConfigIsReady();
+        CatchUpMissedInitializeNewAsyncIO();
+
         // Put the engine's own pointer back so the vtable is pristine for the packer's later code check and every
         // further OpenRead runs the engine's method directly.
         if (Natives::FPakPlatformFile_VTable && OriginalOpenRead)
@@ -317,11 +566,135 @@ static void* OpenReadThunk(FPakPlatformFile* This, const wchar_t* Filename, bool
     return OriginalOpenRead(This, Filename, bAllowWrite);
 }
 
+// Core.dll is in servers only; it is queued with CoreRedirect.dll before the engine starts.
+static bool IsServerProcess()
+{
+    return GetModuleHandleW(L"Core.dll") != nullptr;
+}
+
+// Whether the pak is one whose IoStore container may be unsigned: on a server Core's own, on a client the ones Core-Launcher
+// installs (Core's and the player's imported ones), which TurnOffSigningAndRemount mounts unsigned as well.
+static bool AllowsUnsignedContainer(const wchar_t* PakFilename)
+{
+    const FString BaseName = LowerBaseName(PakFilename);
+    return IsServerProcess() ? BaseName.Equals(LowerBaseName(ServerAssetsPakName)) : BaseName.StartsWith(L"pakchunkcore", ESearchCase::CaseSensitive);
+}
+
+// 14.40+: FIoStoreTocResource::Read refuses an unsigned container ("Missing signature") while the signing key delegate is
+// bound, whatever bSigned says. It counts as unbound in this scope (FDelegateBase is its allocation and DelegateSize).
+class FUnsignedContainerScope
+{
+public:
+    explicit FUnsignedContainerScope(const wchar_t* PakFilename)
+    {
+        if (AllowsUnsignedContainer(PakFilename) && FIoStoreReader::IsUnsigned(FString(PakFilename).LeftChop(4)) && Finder::ResolvePakSigningKeysDelegate())
+        {
+            DelegateSize = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(Natives::FCoreDelegates_GetPakSigningKeysDelegate()) + sizeof(void*));
+            BoundSize = *DelegateSize;
+            *DelegateSize = 0;
+            Log::Info(L"Pak signing: {}'s IoStore container is unsigned, mounted without the engine's signature check", *LowerBaseName(PakFilename));
+        }
+    }
+    ~FUnsignedContainerScope()
+    {
+        if (DelegateSize)
+        {
+            *DelegateSize = BoundSize;
+        }
+    }
+    FUnsignedContainerScope(const FUnsignedContainerScope&) = delete;
+    FUnsignedContainerScope& operator=(const FUnsignedContainerScope&) = delete;
+
+private:
+    int32_t* DelegateSize = nullptr;
+    int32_t BoundSize = 0;
+};
+
 bool FPakPlatformFile::Mount(const wchar_t* InPakFilename, uint32_t PakOrder, const wchar_t* InPath, bool bLoadIndex)
 {
+    const FUnsignedContainerScope UnsignedContainer(InPakFilename);  // Mount also mounts the IoStore container beside the pak
     // bLoadIndex must be set: 11.00 read it from whatever was on the stack, and when that was zero Core's paks mounted with
     // no index, so none of their files were found (Deimos_AIDirector, the Phoebe cosmetic libraries).
     return Natives::FPakPlatformFile_Mount(this, InPakFilename, PakOrder, InPath, bLoadIndex);
+}
+
+// The IoStore containers of the mounted paks, without their extension: none before 14.40. The engine keeps the readers it
+// mounts in FFileIoStore, which only knows packages by id.
+static TArray<FString> MountedContainers(FPakPlatformFile* PakPlatformFile)
+{
+    TArray<FString> Containers;
+    TArray<FString> Mounted;
+    TArray<FString> Pending;
+    TArray<FString> DiskPaks;
+    FindPaksRecursively(ProjectPaksDir(), DiskPaks);
+    const bool bKnowsMounted = ReadEnginePakRecord(PakPlatformFile, Mounted, Pending);
+    for (const FString& Pak : DiskPaks)
+    {
+        const FString Container = Pak.LeftChop(4);
+        if (GetFileAttributesW(*(Container + L".utoc")) != INVALID_FILE_ATTRIBUTES && (!bKnowsMounted || ContainsName(Mounted, LowerBaseName(*Pak))))
+        {
+            Containers.Add(Container);
+        }
+    }
+    return Containers;
+}
+
+bool FPakPlatformFile::ReadContainerFile(const FString& Filename, TArray<uint8_t>& OutBytes)
+{
+    for (const FString& Container : MountedContainers(this))
+    {
+        FIoStoreReader Reader;
+        if (Reader.Initialize(Container) && Reader.Read(Filename, OutBytes))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FPakPlatformFile::FindFilesRecursively(TArray<FString>& FoundFiles, const wchar_t* Directory, const wchar_t* FileExtension)
+{
+    if (!Finder::ResolvePakPlatformFileVTable())
+    {
+        return false;
+    }
+    // Natives::FPakPlatformFile_VTable is laid out from GetName (14), which this is 32 slots after on 13.00 (0x4499650),
+    // 13.20 (0x455C420), 13.30 (0x45D5800) and 21.40. The object's own table has one slot fewer before GetName on 13.x.
+    constexpr int32_t FindFilesRecursivelySlot = 46;
+    // The builds between those weren't read, and the slots around it delete and copy: it is only called where it and
+    // FindFiles before it are what they are there, one call each to the same FindFilesInternal (13.00 0x4498F20).
+    static const uintptr_t FindFilesRecursivelyFunction = []() -> uintptr_t
+    {
+        const uintptr_t Functions[] = { reinterpret_cast<uintptr_t>(Natives::FPakPlatformFile_VTable[FindFilesRecursivelySlot - 1]),
+            reinterpret_cast<uintptr_t>(Natives::FPakPlatformFile_VTable[FindFilesRecursivelySlot]) };
+        uintptr_t FindFilesInternal[2] = {};
+        for (int32_t Index = 0; Index < 2; ++Index)
+        {
+            if (Functions[Index] < Finder::TextBegin() || Functions[Index] >= Finder::TextEnd() || Finder::IsStubFunction(Functions[Index]))
+            {
+                return 0;
+            }
+            const auto Calls = Finder::DecodedDirectCalls(Functions[Index]);
+            FindFilesInternal[Index] = Calls.size() == 1 ? Calls[0].second : 0;
+        }
+        return Functions[0] != Functions[1] && FindFilesInternal[0] && FindFilesInternal[0] == FindFilesInternal[1] ? Functions[1] : 0;
+    }();
+    if (!FindFilesRecursivelyFunction)
+    {
+        UE_LOG(LogPakFile, Warning, TEXT("FPakPlatformFile::FindFilesRecursively isn't in slot %d of this build's vtable"), FindFilesRecursivelySlot);
+        return false;
+    }
+    // The engine grows FoundFiles and its strings with GMalloc, which FMemory frees them with.
+    reinterpret_cast<void (*)(FPakPlatformFile*, TArray<FString>&, const wchar_t*, const wchar_t*)>(FindFilesRecursivelyFunction)(this, FoundFiles, Directory, FileExtension);
+    for (const FString& Container : MountedContainers(this))
+    {
+        FIoStoreReader Reader;
+        if (Reader.Initialize(Container))
+        {
+            Reader.FindFilesRecursively(FoundFiles, Directory, FileExtension);
+        }
+    }
+    return true;
 }
 
 void FPakPlatformFile::TurnOffSigningAndRemount(FPakPlatformFile* This)
@@ -346,6 +719,21 @@ void FPakPlatformFile::TurnOffSigningAndRemount(FPakPlatformFile* This)
     TArray<FString> DiskPaks;
     FindPaksRecursively(ProjectPaksDir(), DiskPaks);
 
+    // 13.00 (CL-13649278) reaches its first OpenRead with only Initialize's *pakChunkEarly-*.pak mounted: the game's paks
+    // are mounted later by FortInstallBundleManager ("Mounting Paks for Request Startup"/"FortniteBR"), every pak in
+    // Content/Paks, and unsigned now that bSigned is off. Mounting them here as well put each one in PakFiles twice (and
+    // the encrypted ones in PendingEncryptedPakFiles twice), so then only Core-Launcher's own paks are mounted now, the
+    // config pak among them, for CombineConfigPakIntoLoadedConfig. 12.61 and older have their paks mounted by this point
+    // and keep remounting every rejected one.
+    bool bStartupPaksMounted = false;
+    for (const FString& Name : Mounted)
+    {
+        bStartupPaksMounted |= !Name.StartsWith(L"pakchunkearly-", ESearchCase::CaseSensitive);
+    }
+
+    // A server started from the same folder while the client is open finds the player's paks too, and needs none of them.
+    const bool bServer = IsServerProcess();
+
     int32_t Remounted = 0;
     for (const FString& PakPath : DiskPaks)
     {
@@ -353,6 +741,15 @@ void FPakPlatformFile::TurnOffSigningAndRemount(FPakPlatformFile* This)
         if (ContainsName(Mounted, BaseName) || ContainsName(Pending, BaseName))
         {
             continue;
+        }
+        if (bServer && BaseName.StartsWith(UserPakPrefix, ESearchCase::CaseSensitive))
+        {
+            Log::Info(L"Pak signing: left out {}, a player's own pak, as this is a server", *BaseName);
+            continue;
+        }
+        if (!bStartupPaksMounted && !BaseName.StartsWith(L"pakchunkcore", ESearchCase::CaseSensitive))
+        {
+            continue;  // Core-Launcher installs its paks as pakchunkCore*-WindowsClient_P.pak (ServerAssetsPakName, the config pak)
         }
         if (This->Mount(*PakPath, ProjectContentPakOrder))  // Mount adds the _P.pak bonus the engine would have given it
         {
@@ -367,6 +764,10 @@ void FPakPlatformFile::TurnOffSigningAndRemount(FPakPlatformFile* This)
     }
     Log::Info(L"Pak signing: turned off on the pak platform file; {} mounted, {} pending a key, remounted {} rejected pak(s)",
         Mounted.Num() - Remounted, Pending.Num(), Remounted);
+    if (!bStartupPaksMounted)
+    {
+        Log::Info(L"Pak signing: only the early paks were mounted yet, so the game's own paks are left to the engine's later (now unsigned) mounts");
+    }
 }
 
 bool FPakPlatformFile::TakeOverPakSigning()
@@ -399,6 +800,12 @@ bool FPakPlatformFile::TakeOverPakSigning()
         Log::Error(L"Pak signing: FPakPlatformFile vtable not found, so signing stays on (unsigned paks won't load)");
         return true;
     }
+    if (Packed::Changelist() >= FirstLateConfigPakChangelist)
+    {
+        // Before the swap, so the takeover on the engine thread finds them ready. The InitializeNewAsyncIO thunk asks again
+        // (after a rescan) if the code wasn't readable yet.
+        Finder::ResolveConfigReadyForUse();
+    }
 
     // Owner-approved exception (2026-11-24): a .rdata vtable swap so the engine treats paks as unsigned on 8.40+. Runs at
     // the redirect's stub handover, before Finder::ResolveRuntime, so the swap is in place when OpenRead is first called
@@ -415,6 +822,7 @@ bool FPakPlatformFile::TakeOverPakSigning()
     {
         Hooks::SwapVTable(L"FPakPlatformFile::InitializeNewAsyncIO", Natives::FPakPlatformFile_VTable, InitializeNewAsyncIOSlot,
             reinterpret_cast<void*>(&InitializeNewAsyncIOThunk), reinterpret_cast<void**>(&OriginalInitializeNewAsyncIO));
+        CatchUpMissedInitializeNewAsyncIO();
     }
     return true;
 }
@@ -424,6 +832,12 @@ void FPakPlatformFile::MountServerAssets()
     if (Packed::Changelist() < FirstRejectingMasterSignatureChangelist)
     {
         return;
+    }
+
+    // 12.60+: what GConfig ended up with, whichever order CoreRedirect's takeover met.
+    if (Packed::Changelist() >= FirstLateConfigPakChangelist && Finder::ResolvePurchaseFlowConfig() && *Natives::GConfig)
+    {
+        UE_LOG(LogPakFile, Log, TEXT("Purchase config: GConfig has [EpicPurchaseFlow] Prod=%s on the server"), *PurchaseFlowProd());
     }
 
     const FString PakFilename = ProjectPaksDir() + ServerAssetsPakName;
@@ -474,5 +888,78 @@ void FPakPlatformFile::MountServerAssets()
     else
     {
         UE_LOG(LogPakFile, Error, TEXT("Server assets: FPakPlatformFile::Mount refused %s"), ServerAssetsPakName);
+    }
+}
+
+// Whether the build installs Save the World as a bundle of its own: [InstallBundleDefinition FortniteCampaign] in the
+// InstallBundle ini, which FConfigCacheIni::InitializeConfigSystem loads beside the game ini (GInstallBundleIni).
+static bool HasCampaignInstallBundle()
+{
+    if (!Finder::ResolvePurchaseFlowConfig() || !*Natives::GConfig)
+    {
+        return false;
+    }
+    const FString GameIni = *Natives::GGameIni;
+    const FString InstallBundleIni = GameIni.Left(GameIni.Find(L"/", ESearchCase::IgnoreCase, ESearchDir::FromEnd) + 1) + TEXT("InstallBundle.ini");
+    FString Tags;
+    return Natives::FConfigCacheIni_GetString(*Natives::GConfig, L"InstallBundleDefinition FortniteCampaign", L"Tags", Tags, *InstallBundleIni);
+}
+
+// FEngineLoop::PreInitPostStartupScreen (13.00 0x90D490) mounts every pak ("MountPaksAfterEarlyStartupScreen") only when
+// no install bundle manager is active, as on a dedicated server. 13.00's client exe has one, so it mounts paks bundle by
+// bundle (Config/DefaultInstallBundle.ini): the start-up patcher (0x1382680) requires just FortniteBR and Lang.all, and
+// Save the World's paks (pakchunk11*, bundle FortniteCampaignTutorial) wait for the client's mode screen
+// (UFortSubgameSelectScreen::TrySetSubgame), which a server never shows, so every zone map failed ("Couldn't find file
+// for package /Game/Maps/Zones/..."). This is the mount PreInit skipped, for what no bundle asked for, before the first
+// LoadMap. IPlatformInstallBundleManager::RequestUpdateContent is no use: it finishes some engine ticks later. 12.61
+// has every pak mounted or waiting for its key by the pak-signing takeover, so nothing is left for this there.
+void FPakPlatformFile::MountUnrequestedPaks()
+{
+    if (!HasCampaignInstallBundle() || !Finder::ResolvePakPlatformFileMount())
+    {
+        return;
+    }
+    FPakPlatformFile* PakPlatformFile = reinterpret_cast<FPakPlatformFile*>(FPlatformFileManager::Get().FindPlatformFile(GetTypeName()));
+    TArray<FString> Mounted;
+    TArray<FString> Pending;
+    if (!PakPlatformFile || !ReadEnginePakRecord(PakPlatformFile, Mounted, Pending))
+    {
+        UE_LOG(LogPakFile, Error, TEXT("Unrequested paks: the engine's mounted paks can't be read, so Save the World's stay unmounted"));
+        return;
+    }
+    // PreInit waits for the start-up bundles. Were they not in, the bundle manager would mount its paks a second time.
+    bool bStartupPaksMounted = false;
+    for (const FString& Name : Mounted)
+    {
+        bStartupPaksMounted |= !Name.StartsWith(L"pakchunkearly-", ESearchCase::CaseSensitive) && !Name.StartsWith(L"pakchunkcore", ESearchCase::CaseSensitive);
+    }
+    if (!bStartupPaksMounted)
+    {
+        UE_LOG(LogPakFile, Error, TEXT("Unrequested paks: the start-up bundles aren't mounted yet, so Save the World's paks stay unmounted"));
+        return;
+    }
+
+    TArray<FString> DiskPaks;
+    FindPaksRecursively(ProjectPaksDir(), DiskPaks);
+    bool bCampaignPaksInstalled = false;
+    for (const FString& PakPath : DiskPaks)
+    {
+        const FString BaseName = LowerBaseName(*PakPath);
+        bCampaignPaksInstalled |= BaseName.StartsWith(L"pakchunk11-", ESearchCase::CaseSensitive) || BaseName.StartsWith(L"pakchunk11_", ESearchCase::CaseSensitive);
+        // Core-Launcher's own paks have their own mount (TurnOffSigningAndRemount, MountServerAssets).
+        if (ContainsName(Mounted, BaseName) || ContainsName(Pending, BaseName) || BaseName.StartsWith(L"pakchunkcore", ESearchCase::CaseSensitive))
+        {
+            continue;
+        }
+        // Mount refuses a pak whose key isn't registered and keeps it in PendingEncryptedPakFiles.
+        const bool bMounted = PakPlatformFile->Mount(*PakPath, ProjectContentPakOrder);
+        UE_LOG(LogPakFile, Log, TEXT("Unrequested paks: %s %s (%lld bytes), which no start-up bundle asked for"),
+            bMounted ? TEXT("mounted") : TEXT("left out"), *BaseName, PakFileSize(*PakPath));
+    }
+    // A Battle Royale only copy still reaches the mission select screen. The mission's map then fails to load, the server goes
+    // back to its empty map under a new session, and the client's lobby beacon is refused (SessionIdMismatch, Core-Backend #585).
+    if (!bCampaignPaksInstalled)
+    {
+        UE_LOG(LogPakFile, Error, TEXT("Save the World isn't installed in this copy of the build (no pakchunk11 in Content/Paks), so no mission can start"));
     }
 }

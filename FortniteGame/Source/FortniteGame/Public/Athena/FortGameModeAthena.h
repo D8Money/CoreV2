@@ -23,10 +23,12 @@ class AFortPlayerState;
 class AFortPlayerStateAthena;
 class APlayerController;
 class AFortTeamInfo;
+class UFortAccoladeItemDefinition;
 class AFortAthenaMutator_Bots;
 class AFortPawn;
 class APawn;
 class UObject;
+struct FDateTime;
 struct FFortPlayerDeathReport;
 class UDataTable;
 class UFortMutatorListComponent;
@@ -78,6 +80,7 @@ class AFortGameModeAthena : public AFortGameModeZone
 public:
     DefineUProperty(int32_t, SafeZonePhase)
     DefineUProperty(AFortSafeZoneIndicator*, SafeZoneIndicator)
+    static ptrdiff_t SafeZoneIndicatorOffset() { return Member_SafeZoneIndicator.IsAvailable() ? Member_SafeZoneIndicator.GetOffsetChecked() : -1; }
     // Each safe zone's center, picked when the storm starts (index: the phase).
     DefineUProperty(TArray<FVector>, SafeZoneLocations)
     // Whether they are made (the mutators are asked for them first, FortGameModeAthena_InitializeSafeZoneLocations).
@@ -116,6 +119,8 @@ public:
     // Up to 4.2; 4.4 reads its playlist's MaxTeamSize instead.
     DefineUProperty(bool, bSquadPlay)
     static bool HasSquadPlay() { return Member_bSquadPlay.IsAvailable(); }
+    // Core's: whether the match is a team game (bSquadPlay, else the playlist's MaxTeamSize).
+    bool IsSquadPlay(AFortGameStateAthena* GameState);
     // Whether a pawn's death drops nothing (Athena_GameMode_FaceOff sets it; 3.0 to 11.50, maybe earlier).
     DefineUProperty(bool, bNeverSpawnPickupsOnPawnDeath)
     static bool HasNeverSpawnPickupsOnPawnDeath() { return Member_bNeverSpawnPickupsOnPawnDeath.IsAvailable(); }
@@ -159,13 +164,35 @@ public:
     // 1.11 to 3.3; from 3.5 the playlist is a data asset, AFortGameStateAthena's CurrentPlaylistData.
     DefineUStructArrayProperty(FAthenaPlaylistDataTableSet, PlaylistDataTables)
     static bool HasPlaylistDataTables() { return Member_PlaylistDataTables.IsAvailable(); }
+    // 13.20+ (TArray<TSoftObjectPtr<UDataTable>>): the GameFeatures plugins' loot tables, which GetLootTierDataTables
+    // and GetLootPackageDataTables (14.00 0x1F05560, 0x1F052A0) add to the playlist's.
+    DefineUProperty(FScriptArray, GameFeatureLootTierData)
+    DefineUProperty(FScriptArray, GameFeatureLootPackageData)
+    static bool HasGameFeatureLootData() { return Member_GameFeatureLootTierData.IsAvailable() && Member_GameFeatureLootPackageData.IsAvailable(); }
+    // The game's own, then the part for the GameFeatures plugins the client build lacks.
+    void ApplyPlaylistDataTables();
     // The players still in the match (AddToAlivePlayers adds them, RemoveFromAlivePlayers takes them off).
     DefineUProperty(TArray<AFortPlayerControllerAthena*>, AlivePlayers)
+    static bool HasAlivePlayers() { return Member_AlivePlayers.IsAvailable(); }
+    // The same for Epic's bots (reflected from 10.40): AddToAliveBots adds them, RemoveFromAliveBots takes them off.
+    DefineUProperty(TArray<class AFortAthenaAIBotController*>, AliveBots)
+    static bool HasAliveBots() { return Member_AliveBots.IsAvailable(); }
+    // Core's: whether another of the controller's team is among them, on the ground or still in the bus.
+    bool HasTeammateInMatch(const AController* Controller);
     // The alive players on each team (3.2's int32 TeamAlivePlayers[100], index: the team less HumanPvP_Team1), as
     // AddToAlivePlayers and RemoveFromAlivePlayers count them; TeamsLeft follows its teams above 0.
-    DefineUProperty(int32_t, TeamAlivePlayers)
-    static bool HasTeamAlivePlayers() { return Member_TeamAlivePlayers.IsAvailable(); }
-    int32_t GetTeamAlivePlayers(int32_t TeamIndex) { return TeamIndex >= 0 && TeamIndex < 100 ? (&GetMember_TeamAlivePlayers())[TeamIndex] : 0; }
+    // From 14.20 (CL-14354056) a TArray<int32> with the same index (AddToAlivePlayers 0x1FE13F0), which InitializeTeams
+    // (0x1FFD020) makes as long as the playlist has teams.
+    static bool HasTeamAlivePlayers() { return Member_TeamAlivePlayers.IsAvailable() || Member_TeamAlivePlayersArray.IsAvailable(); }
+    int32_t GetNumTeamAlivePlayers() const;
+    int32_t GetTeamAlivePlayers(int32_t TeamIndex) const;
+    // False, and nothing added, for a team the build keeps no count for.
+    bool AddTeamAlivePlayers(int32_t TeamIndex, int32_t Count);
+private:
+    static inline Reflection::FMemberInfo Member_TeamAlivePlayers{ &StaticReflectionOwner, TEXT("TeamAlivePlayers"), sizeof(int32_t), Reflection::EMemberKind::Value };
+    static inline Reflection::FMemberInfo Member_TeamAlivePlayersArray{ &StaticReflectionOwner, TEXT("TeamAlivePlayers"), sizeof(TArray<int32_t>), Reflection::EMemberKind::Value };
+    int32_t* GetTeamAlivePlayersData() const;
+public:
     // 11.00+, with Epic's own bots in a large team game: the game state's TeamXPlayersLeft (the HUD's "yours : theirs") is
     // TeamAlivePlayers. AddToAlivePlayers and RemoveFromAlivePlayers (CL-9603448 0x12CFFC0, 0x12F5DD0) count a player into
     // both, but AddToAliveBots and RemoveFromAliveBots (0x12CFE90, 0x12F5BF0) count a bot only into TeamAlivePlayers,
@@ -196,6 +223,9 @@ public:
     // the match starts with no players and it is above 0; the check then ends the match ("Server detected to have been
     // orphaned").
     DefineUProperty(float, OrphanedServerCheckTime)
+    // Config (true in 13.00's DefaultGame.ini; 13.20 +0xB78): a server collects no garbage during a match.
+    // GCSettingsOverrideList turns it round per playlist when the playlist loads (13.20 0x1DC96B4), EndPlay turns it back.
+    DefineOptionalUProperty(bool, bDisableGCOnServerDuringMatch)
     DefineUProperty(UObject*, AISettings)
     static bool HasAISettings() { return Member_AISettings.IsAvailable(); }
     static ptrdiff_t AISettingsOffset() { return HasAISettings() ? Member_AISettings.GetOffsetChecked() : -1; }
@@ -204,7 +234,7 @@ public:
     // 6.20's Deimos playlists, the Fortnitemares Cube Monsters, have Athena_AI_Settings), which OnGivenMatchAssignment
     // gives the game mode with the playlist. 5.30 strips it with that part of OnGivenMatchAssignment
     // (AFortGameStateAthena::SetCurrentPlaylistId's steps, Core's restoration).
-    void SetAISettings(UObject* InAISettings);
+    void OverrideAISettings(UObject& NewAISettings);
 
     // The matchmaking service's assignment of a match to the server (the game session's delegate, on its vtable slot):
     // AFortGameMode's (the match options), then the game state's playlist, the match's player count and its warmup's
@@ -262,6 +292,32 @@ public:
     // Whether a mutator of the game mode has the place of a team that just went out wait for the match's end
     // (AFortAthenaMutator::FortGameModeAthena_ShouldDeferPlayerTeamPlacementOnPawnDied). The name is Core's.
     bool ShouldDeferPlayerTeamPlacementOnPawnDied(AController* Controller) const;
+    // The game state's phase is EndGame or later. The name is Core's.
+    bool IsInEndGamePhase() const;
+    // Core's, for the modes whose end is stripped (Payload, Knockout): the winners take place 1 and every other team still
+    // without one place 2, as the build's own modes do with StartEndGamePhaseTeam and GrantLossToAllRemainingTeams, then
+    // the end game phase starts. Nothing in a match that has ended (StartEndGamePhase has no guard and would replace the
+    // winner). No winners: nobody wins. False when the match didn't end here.
+    bool EndMatchForTeams(const TArray<uint8_t>& WinningTeams);
+    // Core's: Placement for each team with a player still here and no place yet. A team whose players all left alive gets none.
+    void PlaceRemainingTeams(int32_t Placement);
+    // RemoveFromAlivePlayers' own first question (12.50+; 21.40 0x148FD7850, 12.61 0xFFFF80099A97DA70): unless the cause
+    // is Banhammer, RemovedFromGame, LoggedOut, TeamSwitchSuicide or WonMatch, the game mode's mutators, active or not,
+    // the first 2 answer (AFortAthenaMutator::FortGameModeAthena_ShouldRemoveFromAlivePlayers); true by default and on
+    // builds without the question. The name is Core's: Epic's is inline.
+    bool ShouldRemoveFromAlivePlayers(uint8_t DeathCause) const;
+    // The game mode's call from AFortPlayerControllerAthena::PawnPendingDestroy (21.40 0x149114940 -> 0x148FAFFA0; 12.61
+    // 0xFFFF80099AA0A35A), for a player still marked alive whose pawn goes in the safe zones phase without a respawn: they
+    // leave the alive players. Stripped by 9.41 (the shared empty function); 9.00 makes the call inside it itself, so
+    // there the finder finds nothing. Its other caller, AFortPlayerControllerAthena::FixupInvalidRespawnStats (21.40
+    // 0x1490F39C0, 12.61 0xFFFF80099A9FC2BC; 9.41 to 12.61), is redirected here too (AFortPlayerControllerAthena::
+    // HookVTables): a player without a pawn whose respawn the invalidation watcher finds no longer allowed, or who still
+    // waits on one at EndGame (HandleGamePhaseChanged).
+    void CleanupLatePlayerRespawnAttempt(AFortPlayerControllerAthena* PC);
+    static void CleanupLatePlayerRespawnAttemptCall(AFortGameModeAthena* GameMode, AFortPlayerControllerAthena* PC);
+    // Core's: the player's team is out and nobody can bring them back: each member's medals, before EndGame reaches their
+    // client and it makes its end-of-match screen (UFortPlayerControllerAthenaXPComponent::SendEndOfMatchMedals).
+    void SendTeamEndOfMatchMedals(const class AFortPlayerStateAthena* PlayerState);
 
     // The player bot manager (8.20+, a UFortServerBotManagerAthena), which AFortAthenaMutator_Bots' BeginPlay has the game
     // mode make (CreateServerBotManager).
@@ -278,18 +334,25 @@ public:
     // 11.30 (CL-10708866): BeginPlay calls it with the class only and takes the manager back, its body cut to "return
     // ServerBotManager"; BeginPlay then hands itself to the manager (SetBotMutator, intact there), so InBotMutator is null.
     UObject* CreateServerBotManager(UClass* InServerBotManagerClass, AFortAthenaMutator_Bots* InBotMutator);
+    // The manager itself, into ServerBotManager, with nothing started (Core's name). Null where it can't be made.
+    UFortServerBotManagerAthena* NewServerBotManager(UClass* InServerBotManagerClass);
+    // Builds with the Marauders (13.00+), as the match's playlist is about to load: the manager exists before the
+    // playlist's modifiers spawn, and CreateServerBotManager starts it once the playlist's bots mutator is known. Waiting
+    // until then.
+    void CreateServerBotManagerForPlaylist();
+    bool IsServerBotManagerWaitingForPlaylist() const;
     // 11.00 (CL-9603448): the actor that ticks the spawning policies (Phoebe's spawning). Epic's server spawns it into
     // SpawningPolicyManager; 11.00's client build has no writer of the member but the constructor, so nothing spawns it
-    // and no bot ever spawns. Core spawns it with the server bot manager (SpawnSpawningPolicyManager, Core's name;
-    // 21.40 names none).
+    // and no bot ever spawns. Core spawns it with the server bot manager, in 21.40's CreateSpawningPolicyManager
+    // (0x148FB1540, private there and empty).
     DefineUProperty(UObject*, SpawningPolicyManager)
     UObject* GetSpawningPolicyManager() const { return Member_SpawningPolicyManager.IsAvailable() ? static_cast<UObject*>(SpawningPolicyManager) : nullptr; }
-    void SpawnSpawningPolicyManager();
+    void CreateSpawningPolicyManager();
     // AFortGameModeAthena::HandleMatchHasStarted (11.00 0x12E51C0) asks the mutators' ShouldPauseWarmupTime once and keeps
     // the answer in an unreflected bit (+0xCA0 & 2) that holds UpdateWarmupPhase; Phoebe's mutator pauses until its bots
     // are in. Nothing in 11.00 clears it: the bots mutator's OnAllBotsSpawned and UnpauseWarmupFailSafe lost that part
     // (21.40 has UAthenaAIServicePlayerBots::UnpauseWarmupFailSafe). Clears the bit (Finder::GameModePauseWarmupBit).
-    void UnpauseWarmup();
+    void UnPauseWarmup();
     static void CreateServerBotManagerCall(AFortGameModeAthena* GameMode, UClass* InServerBotManagerClass, AFortAthenaMutator_Bots* InBotMutator);
     static UObject* CreateServerBotManagerReturnCall(AFortGameModeAthena* GameMode, UClass* InServerBotManagerClass);
 
@@ -304,12 +367,14 @@ public:
     // AFortPlayerPawnAthena 0xA81B50, after its controller's) then has the controller's RespawnPlayerAfterDeath run once
     // the death penalty's respawn countdown is over, and ChoosePlayerStart (0xA0AE70) and PlayerCanRestart (0xA1E6F0)
     // let it restart in the safe zones phase. False before 3.5.
-    // From 6.01 it is the build's own virtual (6.02 0xBD08A0, slot 0x135), the one the pawn's death handler asks
-    // (6.02 AFortPlayerPawnAthena 0xC486D0): the game mode's mutators answer first (Disco Domination's while the storm
-    // is no further than its last respawn circle, AFortAthenaMutator_Disco 0xC78130; AFortAthenaMutator_Barrier's by
-    // team), then the game state's bAllowRespawning, then the playlist's RespawnType as before. The build's own storm
-    // rule is the stored death's location against the safe zone, for a death stored as the game stores one
-    // (DeathInfo.bInitialized, AFortPlayerStateAthena::SetDeathInfo); Core's reading of the death cause stays under it.
+    // From 6.00 it is the build's own virtual (6.02 0xBD08A0, 6.00 0xFFFF80091AE35CC0, slot 0x135), the one the pawn's
+    // death handler asks (6.02 AFortPlayerPawnAthena 0xC486D0): the game mode's mutators answer first (Disco
+    // Domination's while the storm is no further than its last respawn circle, AFortAthenaMutator_Disco 0xC78130;
+    // AFortAthenaMutator_Barrier's by team), then the game state's bAllowRespawning (6.00: the game mode's own flag,
+    // unreflected), then the playlist's RespawnType as before. The build's own storm rule is the stored death's location
+    // against the safe zone, for a death stored as the game stores one (DeathInfo.bInitialized,
+    // AFortPlayerStateAthena::SetDeathInfo), and a death stored so goes by it alone; Core's reading of the death cause
+    // stands in only before 6.00 and for a death not stored that way.
     bool IsRespawningAllowed(AFortPlayerState* PlayerState);
     // Whether PlayerState's pawn is knocked down before it is out, as the game mode decides it for a player's pawn
     // (21.40's GetDBNOEnabled is the mode's own answer; 6.31's, 0xC9B300, takes the player, which AFortPlayerPawnAthena's
@@ -341,11 +406,28 @@ public:
     // A tournament's match (9.20 on): asks Core-Backend for the event window the player who logs in plays for, and tells
     // their client (AFortPlayerStateAthena::ClientNotifyMatchEntered).
     void NotifyMatchEntered(AFortPlayerController* Player, const FString& AccountId);
+    // Core's late joining, from Core's AFortGameModeZone::Login before the game's: a joining late player's reservation
+    // is made again if the beacon dropped it, and the late players are looked at on the next tick, after PostLogin.
+    void UpdateLatePlayersOnLogin();
     // Tells each tournament player the placement tiers their team has reached since the last call (10.30 on).
     void ReportTournamentPlacement();
     // Core's: a player's match is over (their team has a place): their AthenaRank event (11.00's Medal_FirstMatchOfTheDay),
     // flushed; the backend counts the placement challenges from the results (IsCountedFromResults holds them back).
     void SendRankStatEvent(AFortPlayerControllerAthena* Controller);
+    // Core's: the source tags the player dies with, for a placement that is only known later (their team plays on).
+    void NoteDeathSourceTags(AFortPlayerControllerAthena* Controller, AFortPlayerStateAthena* PlayerState, AFortPawn* DeadPawn);
+    // Core's: the player's match ended while they were in it (UFortPlayerControllerAthenaXPComponent::SendEndOfMatchQuests),
+    // so its report goes out even if they leave before their team has a place. bOut false: they are back in it (rebooted).
+    // 11.00+.
+    void NotePlayerOut(AFortPlayerControllerAthena* Controller, bool bOut = true);
+    // Core's: the game session and match, as every report names them (",\"sessionId\":...", for the end of a JSON object):
+    // the backend tells by them another server's or an earlier match's reports of the same player.
+    static FString MatchSourceJson();
+    // Core's: what else a player's match gives their profiles (its catches, its challenge progress), kept as the match's
+    // results are and sent again until the backend has it. SendPlayerProgress sends it; KeepPlayerProgress takes over what
+    // the game sent at Sent and got no answer to, and is false for a backend that would count it twice.
+    static void SendPlayerProgress(const FString& What, const FString& Url, const FString& Body);
+    static bool KeepPlayerProgress(const FString& What, const FString& Url, const FString& Body, const FDateTime& Sent);
     // Core's: each minute of the match, every player still in it gets a TimeElapsed event (11.00's AccoladeId_054_Playtime,
     // "Survival Time"), from a looping world timer started as the bus leaves.
     void SendTimeElapsedStatEvents();
@@ -353,24 +435,27 @@ public:
     // (complete_athena_creative_mode, "Start or join a Creative server", CoreV2 #676, #696), sent as their pawn dies
     // leaving the game, while they are still registered.
     void SendCreativeRankStatEvent(AFortPlayerControllerAthena* Controller);
+    // Core's: an XP event a player earned in Creative goes to the backend as it is earned (the playtime medals).
+    void ReportCreativeXP(AFortPlayerControllerAthena* Controller, UFortAccoladeItemDefinition* Definition, const FString& TemplateId, int32_t Xp, int32_t RestedXp);
     // Core's: a death on the warmup island where it hurts (bAllowDamageInWarmup), kept out of the match's results (#452).
     void NoteWarmupDeath(AFortPlayerStateAthena* PlayerState);
-    // Core's: a death the playlist brings the player back from (Team Rumble, Playground). It isn't the player's
+    // Core's: a death the playlist brings the player back from (Team Rumble, Playground), or that of the pawn a player who
+    // left the match has left standing. It isn't the player's
     // elimination out of the match in the match's results. When KillerPlayerState (a player of another team) did it, it
     // is one more of their kills.
     void NoteRespawnDeath(AFortPlayerStateAthena* PlayerState, AFortPlayerStateAthena* KillerPlayerState);
+    // Core's: a player still in the match dies. An elimination the match's results have of an earlier life (they were
+    // rebooted, or the mode kept them in) stays its eliminator's, and this death's eliminator can be told.
+    void NoteEliminatedAgain(AFortPlayerStateAthena* PlayerState);
     // 21.40's AFortGameModeAthena::QueueTeamForServerRemoval (server code: no build has the body; 7.20 keeps its three
     // log lines, 0x3CDEAB0, 0x3CDED10, 0x3CDEE00). A team that is out of the match: with ForceKickAfterDeathMode KickAll
-    // (7.20's to 7.40's tournament playlists, 60 s) each of its players is kicked from spectating ForceKickAfterDeathTime
-    // seconds later. Team is an EFortTeam.
+    // (7.20's tournament playlists to 14.00's Arena ones, 60 s) each of its players is kicked from spectating
+    // ForceKickAfterDeathTime seconds later. Team is an EFortTeam.
     void QueueTeamForServerRemoval(uint8_t Team);
     // How long after an elimination the killer's next one still adds to their KillStreak (11.00; the constructor's 4.5 s,
     // CL-9562734 0x12C97EA, no curve: Athena_GameMode doesn't set it).
     DefineUStructProperty(FScalableFloat, KillStreakTime)
     static bool HasKillStreakTime() { return Member_KillStreakTime.IsAvailable(); }
-    // Core's reconstruction: one more elimination in KillerPlayerState's run (AFortPlayerStateAthena::KillStreak), which
-    // KillStreakHandle ends KillStreakTime later. Only where the build has both.
-    void AddKillStreak(AFortPlayerStateAthena* KillerPlayerState);
 
     // Removes the placed chests and ammo boxes this match doesn't keep, from the map info's spawn percents (#205): once the
     // bus is under way on builds whose playlists bring their own game data (from 1.11, #238), at once before them. From
@@ -393,6 +478,13 @@ public:
     DefineUFunction(ShouldSpawnVehicle)
     static bool HasShouldSpawnVehicle() { return FindStaticFunction_ShouldSpawnVehicle() != nullptr; }
     bool ShouldSpawnVehicle(UClass* VehicleClass);
+    // The build's own, intact (12.50 exec 0x28AA400, body 0x1923770): from the warmup it starts the aircraft phase
+    // without an aircraft, from the aircraft phase it destroys the aircrafts; then the safe zones start
+    // (StartSafeZonesPhase 0x1925240) and every controller without a pawn that PlayerCanRestart then allows is restarted. The mutators of
+    // the modes without a bus call it (AFortAthenaMutator_Infiltration::OnGamePhaseChanged 0x1AD6300, at Aircraft).
+    DefineUFunction(JumpToSafeZonePhase)
+    static bool HasJumpToSafeZonePhase() { return FindStaticFunction_JumpToSafeZonePhase() != nullptr; }
+    void JumpToSafeZonePhase();
     // The class a spawner of DefaultVehicleClass spawns in this match: the playlist's override (the vehicle swap
     // mutator's), or null for none. Intact; the spawners' Blueprint calls it.
     DefineUFunction(GetVehicleClassOverride)
@@ -403,14 +495,14 @@ public:
     DefineUProperty(bool, bMapInfoInitialized)
     static bool HasMapInfoInitialized() { return Member_OnMapInfoInitialized.IsAvailable(); }
 
-    // Has the map info roll the placed vending machines' rarities and what they sell (AFortAthenaMapInfo::
-    // SpawnVendingMachines, from 3.5, #257) with the match's playlist's tables: at once where they are already in place,
-    // else once the game state has that playlist (HandleCurrentPlaylistLoaded, #291) or the bus is under way.
-    void SpawnVendingMachines();
-
-    // Has the world's BGA consumable spawners (ABGAConsumableSpawner, from 4.0's Hop Rocks, #278) roll and place their
-    // building gameplay actors, with the world's loot tables. Builds without them do nothing.
-    void SpawnBGAConsumables();
+    // Epic's (21.40 0x148FEA890, protected there; stripped from 12.x, whose ApplyPlaylistDataTables has no caller and
+    // no loot update after it): once the playlist's tables are applied, each of the world's BGA consumable spawners
+    // (ABGAConsumableSpawner, from 4.0's Hop Rocks, #278) rolls and places its building gameplay actors
+    // (AthenaPostApplyPlaylistDataTables), then the map info rolls the placed vending machines' rarities and what they
+    // sell (AFortAthenaMapInfo::UpdateVendingMachines, from 3.5, #257). The machines want the match's playlist's tables:
+    // where the world still has the map URL's, they wait for the game state's playlist (HandleCurrentPlaylistLoaded,
+    // #291) or the bus. Builds without spawners or machines skip that part.
+    void UpdateLootForBuildingContainers();
 
     // Binds the match's events Core works from (FinishWorldInitialization, once the game state is there): the game
     // state's GamePhaseChanged (HandleGamePhaseChanged) and, from 4.4, its OnCurrentPlaylistLoaded
@@ -448,6 +540,23 @@ public:
     // AFortTeamInfo::AddSpottedActor binds it too): its team may be out, and the game may have moved its player to
     // another team. Looked at the tick after, once the death handler has given the places.
     void HandlePawnDied();
+
+    // AGameModeBase's event for a player leaving (Logout), before the game's own Logout takes one still in the match out of
+    // it: their team's place if they were its last, their result, and the win check kept from running over the bots.
+    void K2_OnLogout(AController* ExitingController);
+
+    // The Logout that K2_OnLogout prepared kills the leaver's pawn instead of just taking them out: OnPawnDied does it all.
+    void NoteKilledLeaving(AFortPlayerControllerAthena* Controller);
+    // Core's: one of the build's player bots is out of the match. With it its team, once none of its players or bots is
+    // left: its players, out before the bot, get the team's place now.
+    void OnTeamBotOut(class AFortAthenaAIBotController* Bot, AFortPlayerStateAthena* BotState);
+
+    // The builds that keep the pawn-death handler (up to 1.9), from the stripped call it makes before it takes the player
+    // out of the match: the win check over Core's bots that OnPawnDied does on the later ones.
+    void PrepareAlivePlayerRemoval(AFortPlayerControllerAthena* Player);
+
+    // That player's controller is destroyed (AActor::OnDestroyed), Logout done.
+    void HandlePlayerDestroyed(AActor* DestroyedActor);
 
     // A player's player state is going away (AActor::OnDestroyed: APlayerState::Destroyed, after the game mode's Logout
     // has taken the player out of the match): the player's place, kills and time alive as they leave.
@@ -505,6 +614,8 @@ private:
     DECLARE_FUNCTION(execHandlePawnDied);
     DECLARE_FUNCTION(execHandlePlayerStateDestroyed);
     DECLARE_FUNCTION(execHandlePawnDestroyed);
+    DECLARE_FUNCTION(execK2_OnLogout);
+    DECLARE_FUNCTION(execHandlePlayerDestroyed);
 
     static void OnGivenMatchAssignmentHK(AFortGameModeAthena* This, bool bSuccess, const void* MatchOptions);
     static APawn* SpawnDefaultPawnFor_ImplementationHK(AFortGameModeAthena* This, AController* NewPlayer, AActor* StartSpot);

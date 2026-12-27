@@ -3,6 +3,7 @@
 #include "Containers/Array.h"
 #include "Containers/UnrealString.h"
 #include "GameFramework/CheatManager.h"
+#include "Templates/Tuple.h"
 #include "UObject/Class.h"
 #include "UObject/NameTypes.h"
 #include "UObject/Stack.h"
@@ -47,6 +48,7 @@ class UFortCheatManager : public UCheatManager
     DefineUFunction(GiveCheatInventory)
     DefineUFunction(WannaGun)
     DefineUFunction(TeleportToLocation)
+    DefineUFunction(TeleportToMapMarker)
     DefineUFunction(SetSafeZoneLocationToPlayer)
     DefineUFunction(SetSafeZoneRadius)
     DefineUFunction(RespawnPlayerServer)
@@ -82,14 +84,25 @@ public:
     DefineBitfieldUProperty(bInfiniteStamina)
     static bool HasInfiniteStaminaFlag() { return Member_bInfiniteStamina.IsAvailable(); }
     // The child cheat managers (UChildCheatManager, 12.21 +0xC8) ProcessConsoleExec forwards commands to; builds before
-    // the split have none.
+    // the split (10.40 has it) have none.
     DefineUProperty(TArray<UObject*>, ChildCheatManagers)
     static bool HasChildCheatManagers() { return Member_ChildCheatManagers.IsAvailable(); }
-    // One of each UChildCheatManager class, within this cheat manager. Epic most likely creates them in
-    // UFortCheatManager::InitCheatManager, which the shipping build compiled that out of: no code in 12.21 references
-    // any child class (UFortCheatManagerSTW's StaticClass has only its registration's xrefs), so ChildCheatManagers stayed
-    // empty and Save the World's cheats (givebluglo, #1091) were "Command not recognized". Core runs it before a cheat
-    // command reaches the console (AFortPlayerController::RunServerCheat). Does nothing once they exist.
+    // UCheatManager::InitCheatManager's override, which APlayerController::AddCheats calls on the cheat manager it made.
+    // 21.40's (0x14AAB2190; its children are UCheatManagerExtensions given to AddCheatManagerExtension) runs Super, the
+    // -BuildFree toggle and broadcasts OnInitializedDelegate, then makes UFortCheatManagerSTW (unless
+    // UFortGlobals::IsBROnly), ...Athena, ...Missions, ...Curie (if Curie is on), ..._Affiliation and ..._Quests. The
+    // shipping builds compile it out whole, Super call included: UFortCheatManager's slot is the shared "retn 0" on 10.40
+    // (slot 0x79, 0xFFFF800892D42DA0), 12.00 (0x7E, 0xFFFF80088F1A5E20) and 12.61 (0x7E, 0xFFFF8009996AFDF0), and no code
+    // references a child class but its registration. So ChildCheatManagers stayed empty and Save the World's cheats
+    // (givebluglo, #1091) were "Command not recognized". Restored (HookVTables) where the build has ChildCheatManagers,
+    // with 21.40's order over the child classes the build has (12.61: STW, Athena, Missions; 12.00: STW, Missions).
+    void InitCheatManager();
+    // Core's fallback, before a cheat command reaches the console (AFortPlayerController::RunServerCheat, the only reader
+    // of the children): one of each UChildCheatManager class this cheat manager has none of yet. Where InitCheatManager is
+    // restored, that is the classes Epic doesn't make there: the UFortCheatManager_Coupled ones (21.40 makes each for its
+    // owner, UFortCheatManager_Coupled::CreateForObject 0x14920CB00, which no 12.x code calls) and
+    // UFortPlayerSurveyCheatManager (21.40: UFortPlayerSurveyCheatManager::HandleCheatManagerInitialized on
+    // OnInitializedDelegate, absent in 12.x); kept so their cheats stay reachable. Everything where it isn't restored.
     void CreateChildCheatManagers();
 
     AFortPlayerController* GetPlayerController() const;
@@ -118,6 +131,10 @@ public:
     // The WannaGun test gun (/Game/Items/Weapons/Ranged/WIP/WannaGun).
     void WannaGun();
     void TeleportToLocation(float X, float Y, float Z);
+    // Battle Royale: the player's pawn goes to their own map marker, onto what is on top there, or the water.
+    void TeleportToMapMarker();
+    // The build's own exec: this class's from 8.xx (8.51), AFortPlayerControllerAthena's before (5.41 to 7.40).
+    static bool HasTeleportToMapMarker();
     // Battle Royale: the safe zones after the current one close in on the player.
     void SetSafeZoneLocationToPlayer();
     // Battle Royale: the storm circle has this radius until the next phase.
@@ -182,6 +199,10 @@ public:
     // Core's own command, "cheat spawnbot [count]" (or "bot"): up to 50 of the match's Phoebe bots around the player,
     // spawned by its bots mutator's SpawnBot with the mutator's own spawning data (11.00+, Epic's player bots).
     void SpawnBot(const FString& Arguments);
+    // Core's own command, "cheat spawnai <name>" (#1238): one AI (henchman, boss, creature...) on the ground where the player
+    // looks, by its displayed name or its AI spawner data's (12.x: bot data's), through the match's server bot manager as the
+    // living world spawns its own. Several matches are listed instead; without a name, the build's are.
+    void SpawnAI(const FString& Arguments);
     // The actor class a name or path means (SpawnActor's lookup, loading the class when a path names one not loaded).
     static UClass* FindActorClass(const FString& Query);
     // Core's own command, "cheat tpactor <class, name or path> [n]" (#146): the player's pawn goes on top of the nearest
@@ -363,7 +384,7 @@ public:
     static bool SplitCheatTarget(const FString& Msg, FString& OutCommand, FString& OutTarget);
     // "healthpercent" for "sethealthpercent", "bloom" for "togglebloom" (#155): the command name Name means. A name that
     // is a command already (IsKnown, or an exec function of the player's controller, cheat manager or pawn) stays as it
-    // is; else "set" or "toggle" in front of it, when that makes one. Lower case.
+    // is; else "set" or "toggle" in front of it, when that makes one, or "teleport" for "tp" (#1205). Lower case.
     static FString ResolveCommandName(APlayerController* PlayerController, const FString& Name, bool (*IsKnown)(const FString&));
     // The player whose display name is Name (case-insensitive) or uniquely starts with it; else null and OutError says why.
     static AFortPlayerController* FindCheatTarget(const UObject* WorldContextObject, const FString& Name, FString& OutError);
@@ -382,8 +403,17 @@ public:
     // ACharacter::OnCheatMovement, on the server and the client: Fly and Ghost take CheatMoveSpeed, Walk the pawn's own.
     static void OnCheatMovement(ACharacter* Character, ECheatMovement Movement);
 
+    // Client: TeleportToMapMarker typed without "cheat" goes to the server.
+    static void HookClientNatives();
+    // Client, UConsole::IsServerCommand: the line is a cheat this build compiled out, typed without "cheat".
+    static bool IsCompiledOutCommand(APlayerController* PlayerController, const FString& Command);
+    // The stripped cheats Core gives a body on every build that has them, with it.
+    static TArray<TTuple<UFunction*, FNativeFuncPtr, const wchar_t*>> RestoredCheats();
     // Server: the stripped cheats run Core's bodies.
     static void HookNatives();
+    // Server, before any player has a cheat manager: InitCheatManager restored in UFortCheatManager's vtable where the
+    // build has child cheat managers and the override is a stub.
+    static void HookVTables();
 
     DECLARE_FUNCTION(execGiveWeapon);
     DECLARE_FUNCTION(execGiveAmmo);
@@ -408,6 +438,7 @@ public:
     DECLARE_FUNCTION(execGiveCheatInventory);
     DECLARE_FUNCTION(execWannaGun);
     DECLARE_FUNCTION(execTeleportToLocation);
+    DECLARE_FUNCTION(execTeleportToMapMarker);
     DECLARE_FUNCTION(execSetSafeZoneLocationToPlayer);
     DECLARE_FUNCTION(execSetSafeZoneRadius);
     DECLARE_FUNCTION(execRespawnPlayerServer);
@@ -433,6 +464,9 @@ public:
     DECLARE_FUNCTION(execMissionForcePrimarySuccess);
 
 private:
+    static void InitCheatManagerHK(UFortCheatManager* This);
+    // UCheatManager::InitCheatManager, UCheatManager's own slot (12.x: its ReceiveInitCheatManager event).
+    static inline void (*InitCheatManagerSuper)(UCheatManager* This) = nullptr;
     static void FlyHK(UFortCheatManager* This);
     static void GodHK(UFortCheatManager* This);
     static void TeleportHK(UFortCheatManager* This);

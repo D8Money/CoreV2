@@ -14,6 +14,7 @@
 
 class AController;
 class AFortAthenaMutator_Cobalt;
+class AFortAthenaMutator_SynchronizedTeleport;
 class AFortGameStateAthena;
 class AFortPlayerStateAthena;
 
@@ -40,18 +41,42 @@ struct FCobaltCombatStormShieldDataEntry : public FFastArraySerializerItem
     DefineUProperty(FGameplayTag, POITag)
     DefineUProperty(int8_t, RoundIndex)
     DefineUProperty(TArray<int32_t>, TeamScores)
+    // 12.20+: the fight has had its first elimination.
+    DefineUProperty(bool, bAwardedFirstEliminationOfRound)
     DefineUProperty(uint8_t, LeadingTeam)
     DefineUProperty(uint8_t, TieBreakerTeam)
     DefineUProperty(TArray<float>, TotalDamageDealt)
     DefineUProperty(TArray<float>, TotalDamageTaken)
     DefineUProperty(FVector2D, Team0RespawnPoint)
     DefineUProperty(FVector2D, Team1RespawnPoint)
+    DefineUProperty(float, NextSupplyDropSpawnTime) // 13.40+
+
+public:
+    static bool HasNextSupplyDropSpawnTime() { return Member_NextSupplyDropSpawnTime.IsAvailable(); }
+    static ptrdiff_t GetAwardedFirstEliminationOffset() { return Member_bAwardedFirstEliminationOfRound.IsAvailable() ? Member_bAwardedFirstEliminationOfRound.GetOffsetChecked() : -1; }
 };
 
 struct FCobaltCombatStormShieldArray : public FFastArraySerializer
 {
     DefineUnrealStruct(FCobaltCombatStormShieldArray, FortniteGame)
     DefineUStructArrayProperty(FCobaltCombatStormShieldDataEntry, Entries)
+};
+
+// 12.50+: a fight as the clients' versus screen shows it.
+struct FCobaltWidgetMatchData
+{
+    DefineUnrealStruct(FCobaltWidgetMatchData, FortniteGame)
+    DefineUProperty(TArray<uint8_t>, Teams)
+    DefineUProperty(FGameplayTag, POITag)
+};
+
+struct FCobaltWidgetRoundData
+{
+    DefineUnrealStruct(FCobaltWidgetRoundData, FortniteGame)
+    DefineUProperty(int8_t, RoundNumber)
+    DefineUProperty(int8_t, FirstRound)
+    DefineUStructArrayProperty(FCobaltWidgetMatchData, CurrentRoundMatches)
+    DefineUProperty(TArray<uint8_t>, PreviousRoundWinners)
 };
 
 // A fight's storm shield (CobaltStormShield_C). Its StormShieldShrinkTimerComplete (12.21 0x17F2070, intact) shrinks it
@@ -94,6 +119,9 @@ public:
     DefineUStructArrayProperty(FTaggedPOI, POIList)
     DefineUStructProperty(FScalableFloat, MinimumDistanceBetweenPOIs)
     DefineUStructProperty(FScalableFloat, StormShieldRadius)
+    // 13.00 (CL-13649278) replaced StormShieldRadius with these two (13.00's curve rows: 4375 per player, 0.175).
+    DefineUStructProperty(FScalableFloat, StormShieldRadiusMultiplierPerPlayer)
+    DefineUStructProperty(FScalableFloat, StormShieldMinRadiusMultiplier)
     DefineUStructProperty(FScalableFloat, DelayBeforeStormShrink)
     DefineUStructProperty(FScalableFloat, StormShieldShrinkLocationMinOffset)
     DefineUStructProperty(FScalableFloat, StormShieldShrinkLocationMaxOffset)
@@ -101,6 +129,8 @@ public:
     DefineUStructProperty(FScalableFloat, DelayBeforePushToSpectateMode)
     DefineUStructProperty(FScalableFloat, RadiusRatioForRespawn)
     DefineUStructProperty(FScalableFloat, HeightOfSpawnIntoNewStormShield)
+    DefineUProperty(float, RespawnFallbackHeight)
+    static bool HasRespawnFallbackHeight() { return Member_RespawnFallbackHeight.IsAvailable(); }
     DefineUStructProperty(FScalableFloat, DistanceBetweenPlayersOfSameTeamDuringRespawn)
     DefineUStructProperty(FScalableFloat, RoundDuration)
     DefineUStructProperty(FScalableFloat, MinimumVersusScreenDuration)
@@ -113,8 +143,38 @@ public:
     DefineUProperty(TArray<uint8_t>, TeamWinners)
     DefineUProperty(TArray<uint8_t>, TeamLosers)
     DefineUProperty(bool, bClientPlaylistTimerStarted)
+    // The XP table's target tags for a round played to its end and a round won (Athena.LTM.CobaltRespawn.*).
+    DefineUProperty(FGameplayTag, RoundCompleteAccoladeTag)
+    DefineUProperty(FGameplayTag, RoundWinAccoladeTag)
+    DefineUProperty(FGameplayTag, FirstEliminationAccoladeTag)
+    static bool HasRoundAccolades() { return Member_RoundCompleteAccoladeTag.IsAvailable() && Member_RoundWinAccoladeTag.IsAvailable(); }
+    static bool HasFirstEliminationAccolade() { return Member_FirstEliminationAccoladeTag.IsAvailable() && Member_CombatStormShieldArray.IsAvailable(); }
+
+    // What a player loses between two rounds.
+    DefineUStructProperty(FScalableFloat, ResetPlayerInventoryBetweenRounds)
+    DefineUProperty(TArray<EFortItemType>, ItemTypesToRemove)
+    static bool HasInventoryReset() { return Member_ResetPlayerInventoryBetweenRounds.IsAvailable() && Member_ItemTypesToRemove.IsAvailable(); }
+    // 13.40+: the seconds between two supply drops in a fight.
+    DefineUStructProperty(FScalableFloat, MinSupplyDropSpawnTime)
+    DefineUStructProperty(FScalableFloat, MaxSupplyDropSpawnTime)
+    static bool HasSupplyDrops() { return Member_MinSupplyDropSpawnTime.IsAvailable() && Member_MaxSupplyDropSpawnTime.IsAvailable() && FCobaltCombatStormShieldDataEntry::HasNextSupplyDropSpawnTime(); }
+
+    // 14.10+: the pairs keep to the bracket's tree.
+    DefineUStructProperty(FScalableFloat, bUseStrictBracketStructure)
+    bool UsesStrictBracketStructure() const { return Member_bUseStrictBracketStructure.IsAvailable() && bUseStrictBracketStructure.GetValueAtLevel(0.0f) != 0.0f; }
+    DefineOptionalUProperty(AFortAthenaMutator_SynchronizedTeleport*, TeleportMutator)
+    DefineUProperty(bool, bRespawnEnabled)
+    bool RespawnsPlayers() const { return Member_bRespawnEnabled.IsAvailable() && bRespawnEnabled; }
+
+    // 12.50+: the round for the clients' versus screen. Its OnRep (14.20 0x216C090) is all that shows the screen there.
+    DefineUStructProperty(FCobaltWidgetRoundData, WidgetRoundData)
+    // 12.60+: the clients' round result has been up long enough. Its OnRep hides the result, and until it is set the
+    // mutator's intact answer (14.20 slot 0x120, 0x215B210) holds back AAthenaHUDMenu::StartPostGame (0x55DB710).
+    DefineOptionalUProperty(bool, bIsFinishedDisplayingRoundEndUI)
 
     static bool IsAvailable();
+    // Core's: the match's Knockout mutator, 14.10's CobaltHighTower too; null in any other mode.
+    static AFortAthenaMutator_Cobalt* GetCurrent(const UObject* WorldContextObject);
 
     // 21.40's AFortAthenaMutator_GameModeBase::OnGamePhaseChanged(EAthenaGamePhase), which the base's BeginPlay binds to
     // the game state's GamePhaseChanged: the bracket starts as the match reaches the safe zones.
@@ -126,8 +186,31 @@ public:
     void BeginRoundTimer();
     void OnRoundTimerComplete();
     void IncrementActiveRound();
+    // Core's names: the stripped code behind ResetPlayerInventoryBetweenRounds and NextSupplyDropSpawnTime.
+    void ResetPlayerInventory(AController* Controller) const;
+    void ScheduleSupplyDrop(FCobaltCombatStormShieldDataEntry& Entry);
+    void SpawnSupplyDrop(AAthenaCobaltStormShield* Shield);
     int32_t GetFinalRoundIndex() const;
     TArray<AFortPlayerStateAthena*> GetPlayerStatesForTeam(uint8_t Team) const;
+    // Core's: the shield of the team's fight in this round, null once the round is decided.
+    AAthenaCobaltStormShield* GetStormShieldForTeam(uint8_t Team) const;
+    // Core's: Place, or as far toward it from the shield's middle as the map's invisible walls let a player go.
+    FVector KeepInsideWalls(const FVector& Middle, const FVector& Place) const;
+    // The radius of a fight's storm shield for the teams in it: StormShieldRadius up to 12.61, from the per-player
+    // multipliers on 13.00.
+    float GetStormShieldRadiusForTeams(const TArray<uint8_t>& FightTeams) const;
 
     static void HookVTables();
+
+protected:
+    // The same for a child class, whose vtable is its own (14.10's AFortAthenaMutator_CobaltHighTower).
+    static void HookVTables(UClass* Class);
+
+private:
+    // Core's names: WidgetRoundData from ActiveRound's fights as the versus screen comes up, and closed as it goes down.
+    void UpdateWidgetRoundData();
+    void CloseWidgetRoundData();
+    // Marvel Knockout's TeleportMutator, which holds the players over their fight while the versus screen is up; null in the
+    // other Knockouts, whose players drop at once.
+    AFortAthenaMutator_SynchronizedTeleport* GetHoldingTeleportMutator();
 };

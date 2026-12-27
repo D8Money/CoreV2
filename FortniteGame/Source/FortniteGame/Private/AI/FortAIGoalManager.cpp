@@ -293,6 +293,7 @@ static FString DescribeHuntingPath(AFortAIController* AI, APawn* Pawn, AActor* G
 
     FString SearchText = L"not run";
     bool bFound = false;
+    bool bFoundPartial = false;
     UObject* Path = nullptr;
     if (MainNavData && CallReflected(UNavigationSystem::StaticClass()->GetDefaultObject(), L"FindPathToLocationSynchronously", Path, [&](Reflection::FParams& Params) {
             Params.Set(Params.Has(L"WorldContextObject") ? L"WorldContextObject" : L"WorldContext", reinterpret_cast<UObject*>(Pawn));
@@ -308,13 +309,17 @@ static FString DescribeHuntingPath(AFortAIController* AI, APawn* Pawn, AActor* G
         CallReflected(Path, L"IsPartial", bPartial);
         CallReflected(Path, L"GetPathLength", Length);
         bFound = Path && bValid;
+        bFoundPartial = bFound && bPartial;
         SearchText = !Path ? FString(L"no path object") : !bValid ? FString(L"no path") : FString::Printf(L"%s %.0f", bPartial ? L"partial" : L"complete", Length);
     }
 
+    // A partial path ends short of the goal (12.60 STW: a husk at the end of one stood at speed 0 under a player's
+    // skybase, the goal's graph cell without ground links), so it is no way to the goal either.
     const wchar_t* Failure = !bStartProjected ? L"projecting the start"
         : !bGoalProjected ? L"projecting the goal"
         : !MainNavData ? L"the search (not run: the system has no main navigation data)"
         : !bFound ? L"the search"
+        : bFoundPartial ? L"the search (only a partial path, which ends short of the goal)"
         : L"nothing (a path exists)";
     return FString::Printf(L"fails at %s; %s%s, start projected %s, goal projected %s, search %s; %s", Failure, *DataText, *NavMeshText, bStartProjected ? L"yes" : L"no", bGoalProjected ? L"yes" : L"no", *SearchText, *GraphText);
 }
@@ -405,6 +410,55 @@ void AFortAIGoalManager::LogFrustratedAI(AFortAIController* AI, const wchar_t* R
 #endif
 }
 
+// Whether the encounter's own goal manager lookups were folded away (from 14.10; HookCallSites).
+static bool bEncounterSettingsFolded = false;
+
+void AFortAIGoalManager::SetEncounterAssignmentSettings(UFortAIEncounterInfo* Encounter)
+{
+#if WITH_SERVER_CODE
+    if (!UFortAIAssignment::HasAssignmentSettings() || !UFortAIAssignment::HasAssignmentIdentifier() || Natives::UFortAIAssignment_Goals < 0
+        || !Member_DefaultEncounterAssignmentSettings.IsAvailable() || !Member_DefaultEnemyAssignmentSettings.IsAvailable())
+    {
+        return;
+    }
+    TArray<UObject*>& Assignments = Encounter->EncounterAssignments;
+    for (UObject* Object : Assignments)
+    {
+        UFortAIAssignment* const Assignment = static_cast<UFortAIAssignment*>(Object);
+        if (!Assignment)
+        {
+            continue;
+        }
+        const FFortAIAssignmentIdentifier& Identifier = Assignment->AssignmentIdentifier;
+        const EAssignmentType Type = Identifier.AssignmentType;
+        if (!(Type == EAssignmentType::GetEncounter()))
+        {
+            continue;
+        }
+        if (Assignment->GetAssignmentSettings())
+        {
+            return;
+        }
+        // The assignment's first goal decides, as in 14.00 (0x1BDA810): an FFortAIGoal starts with its actor.
+        const FScriptArray& Goals = *reinterpret_cast<const FScriptArray*>(reinterpret_cast<uint8_t*>(Assignment) + Natives::UFortAIAssignment_Goals);
+        const bool bHasGoal = Goals.Num() > 0 && static_cast<const FWeakObjectPtr*>(Goals.GetData())->Get();
+        UFortAIAssignmentSettings* Settings = bHasGoal ? nullptr : static_cast<UFortAIAssignmentSettings*>(DefaultEnemyAssignmentSettings);
+        if (!Settings && UFortAIEncounterInfo::HasDefaultEncounterAssignmentSettings())
+        {
+            Settings = Encounter->DefaultEncounterAssignmentSettings;
+        }
+        if (!Settings)
+        {
+            Settings = DefaultEncounterAssignmentSettings;
+        }
+        Assignment->AssignmentSettings = reinterpret_cast<UObject*>(Settings);
+        UE_LOG(LogFortAI, Log, TEXT("AFortAIGoalManager: encounter %s primary assignment (%s) had no settings, now %s"), *Encounter->GetName(), bHasGoal ? L"with a goal" : L"no goal",
+            Settings ? *reinterpret_cast<UObject*>(Settings)->GetName() : L"none");
+        return;
+    }
+#endif
+}
+
 AFortAIGoalManager* AFortAIGoalManager::GetCurrentForEncounterAssignments(const UObject* EncounterInfo)
 {
     AFortAIGoalManager* GoalManager = GetCurrent(EncounterInfo);
@@ -412,6 +466,15 @@ AFortAIGoalManager* AFortAIGoalManager::GetCurrentForEncounterAssignments(const 
     static TMap<const UObject*, FString> LastDescriptions;
     if (UFortAIEncounterInfo* Encounter = Cast<UFortAIEncounterInfo>(const_cast<UObject*>(EncounterInfo)))
     {
+        // UFortAIEncounterInfo::InitializeEncounter and CreateEncounterAssignment (14.00 0x1BE01A0, 0x1BD2AE0) give an
+        // assignment without settings the goal manager's: the enemies' without a goal, else the encounter's own default,
+        // else the encounters'. 14.10 (0x1C8D250, 0x1C81FA0) folded the empty GetCurrent away there, so no call is left
+        // to redirect. This lookup runs before an assignment is used: InitializeEncounter's own first, then the spawn
+        // queries'. An encounter default the build did set is kept.
+        if (GoalManager && bEncounterSettingsFolded)
+        {
+            GoalManager->SetEncounterAssignmentSettings(Encounter);
+        }
         FString Description = DescribeEncounterAssignments(GoalManager, Encounter);
         FString& Last = LastDescriptions.FindOrAdd(EncounterInfo);
         if (!Last.Equals(Description))
@@ -632,6 +695,11 @@ bool AFortAIGoalManager::SetFrustrationDiscouragement(AFortAIController* AI, flo
 void AFortAIGoalManager::SetCurrentGoalDiscouragement(UObject* WorldContext, AFortAIController* AI)
 {
 #if WITH_SERVER_CODE
+    // What the build keeps of Epic's body (12.60 CL-13315662: exec 0x7FF61813D3F0 -> 0x7FF61704C190 -> 0x7FF6170A2E20) is
+    // only AI->FindComponentByClass<UAIGoalComponent>() (the goal user SetFrustrationDiscouragement takes from 10.20 on);
+    // the rest was folded away past the stripped GetCurrent (21.40's body, 0x15338E850, is empty). So: GetCurrent, then
+    // SetFrustrationDiscouragement on the AI. No build shows Epic's duration; Core's is UFortBTTask_SetFrustrationDiscouragement's
+    // native default (BT_HuskBase's own task asks 10 s).
     constexpr float DefaultDiscouragementDuration = 60.f;
     if (AFortAIGoalManager* GoalManager = GetCurrent(WorldContext))
     {
@@ -699,6 +767,25 @@ UObject* AFortAIGoalManager::FindAssignment(const FFortAIAssignmentIdentifier& I
     return nullptr;
 }
 
+UObject* AFortAIGoalManager::FindOrCreateAssignmentForAI(const FFortAIAssignmentIdentifier& Identifier, AFortAIController* AI, UFortAIAssignmentSettings* OptionalAssignmentSettings, UClass* OptionalGoalProvider)
+{
+    const EAssignmentType Type = Identifier.AssignmentType;
+    UObject* const EncounterInfo = Type == EAssignmentType::GetEncounter() ? AI->GetEncounterInfo() : nullptr;
+    if (!Natives::AFortAIGoalManager_FindOrCreateAssignment || !Member_DefaultEncounterAssignmentSettings.IsAvailable() || !Member_DefaultEnemyAssignmentSettings.IsAvailable())
+    {
+        return FindAssignment(Identifier, EncounterInfo);
+    }
+
+    UFortAIAssignmentSettings* Settings = OptionalAssignmentSettings;
+    if (!Settings)
+    {
+        Settings = Type == EAssignmentType::GetEnemy() ? DefaultEnemyAssignmentSettings : DefaultEncounterAssignmentSettings;
+    }
+    uint8_t CreationResult = 0;
+    return Natives::AFortAIGoalManager_FindOrCreateAssignment(reinterpret_cast<UObject*>(this), reinterpret_cast<UObject*>(static_cast<AController*>(AI)), &Identifier, EncounterInfo,
+        reinterpret_cast<UObject*>(Settings), &OptionalGoalProvider, &CreationResult);
+}
+
 void AFortAIGoalManager::HookCallSites()
 {
     UObject* GoalManagerDefault = StaticClass()->GetDefaultObject(false);
@@ -710,7 +797,11 @@ void AFortAIGoalManager::HookCallSites()
     // Finder's API (std::vector out parameters), kept by rule.
     std::vector<uint8_t*> DirectorCalls;
     std::vector<uint8_t*> EncounterCalls;
-    for (uint8_t* Call : Finder::GoalManagerGetCurrentCalls(GoalManagerVTable, DirectorVTable, StaticClass()->GetPropertiesSize(), AFortAIDirector::StaticClass()->GetPropertiesSize(), AActor::StaticClass()->GetPropertiesSize(), Natives::UObject_GetWorldIndex, UFortAIEncounterInfo::EncounterAssignmentsOffset(), Stub, DirectorCalls, EncounterCalls))
+    const std::vector<uint8_t*> GoalManagerCalls = Finder::GoalManagerGetCurrentCalls(GoalManagerVTable, DirectorVTable, StaticClass()->GetPropertiesSize(), AFortAIDirector::StaticClass()->GetPropertiesSize(), AActor::StaticClass()->GetPropertiesSize(), Natives::UObject_GetWorldIndex, UFortAIEncounterInfo::EncounterAssignmentsOffset(), Stub, DirectorCalls, EncounterCalls);
+    // Read before the calls are redirected: the encounter's CreateEncounterAssignment asks for the goal manager first.
+    UFunction* const CreateEncounterAssignment = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortAIEncounterInfo:CreateEncounterAssignment");
+    bEncounterSettingsFolded = Stub && CreateEncounterAssignment && !Finder::FirstCallInImplementation(CreateEncounterAssignment, Stub);
+    for (uint8_t* Call : GoalManagerCalls)
     {
         if (Hooks::RedirectCall(L"AFortAIGoalManager::GetCurrent", Call, reinterpret_cast<void*>(&AFortAIGoalManager::GetCurrent)))
         {
@@ -730,6 +821,22 @@ void AFortAIGoalManager::HookCallSites()
     for (uint8_t* Call : DirectorCalls)
     {
         Hooks::RedirectCall(L"AFortAIDirector::GetCurrent", Call, reinterpret_cast<void*>(&AFortAIDirector::GetCurrent));
+    }
+
+    // Query tests that skip every item without their manager (21.40 UFortQueryTest_GoalMarkedByPlayer::RunTest
+    // 0x153458180, UFortQueryTest_GoalWithinTetheredBounds::RunTest 0x15345A7B0, UFortQueryTest_HasNearbyEncounterGoals::
+    // RunTest 0x15345B060): Defenders ignored the target their player marked and the reach of their post, and patrols
+    // started and ended beside encounter goals.
+    for (const wchar_t* TestPath : { L"/Script/FortniteGame.FortQueryTest_GoalMarkedByPlayer", L"/Script/FortniteGame.FortQueryTest_GoalWithinTetheredBounds" })
+    {
+        if (uint8_t* Call = Finder::FortQueryTestGetCurrentCall(TestPath))
+        {
+            Hooks::RedirectCall(L"UFortQueryTest::RunTest AFortAIGoalManager::GetCurrent", Call, reinterpret_cast<void*>(&AFortAIGoalManager::GetCurrent));
+        }
+    }
+    if (uint8_t* Call = Finder::FortQueryTestGetCurrentCall(L"/Script/FortniteGame.FortQueryTest_HasNearbyEncounterGoals"))
+    {
+        Hooks::RedirectCall(L"UFortQueryTest_HasNearbyEncounterGoals::RunTest AFortAIDirector::GetCurrent", Call, reinterpret_cast<void*>(&AFortAIDirector::GetCurrent));
     }
 
     for (const wchar_t* FunctionPath : {

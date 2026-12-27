@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <format>
+#include <mutex>
 
 /// <summary>The opening of an x64 function with a frame, `mov [rsp+8], rbx`. Decrypted game code is full of
 /// them and ciphertext has them only by chance, which is what tells the two apart.</summary>
@@ -50,6 +51,11 @@ static constexpr uint32_t FirstRecheckChangelist = 4000805;
 // that copies the reference in (exe+0x6FA2FF0, after its hash compare at +0x6C7BE40) never ran in a -nullrhi server:
 // not in the ticks held before UEngine::Start, nor after it, with or without Core's patches. The other three keys
 // are set by then (one by the stub, two by checks before Start). 9.41 has four such guards and boots without this.
+//
+// 13.00 (CL-13649278, #1199) has that guard in the game's own section: exe+0x16A132C adds key +0x429CE7A xor reference
+// +0x391260A (0x129610A6, 0x5277C978) to GMalloc +0x8971CB0, 1.2 s into the held ticks; the other three are in the
+// packer's. Only the keys may be set: the packer hashes the guards' own code, and with an add changed to NOPs a
+// function it calls from the broadcast of the delegate at +0x836E638 jumps to a wrong address (exe+0x4165A240).
 static constexpr uint32_t FirstUnsetGuardKeyChangelist = 7658179;
 
 // Set from FCoreDelegates::OnFEngineLoopInitComplete's broadcast, on the game thread (WaitForCodeCheck).
@@ -222,8 +228,14 @@ namespace
     {
         void** VTable = nullptr;
         FEngineInit Original = nullptr;
+        // Whether there was no engine yet once the slot was swapped, so that the engine can't have got past it.
+        bool bInTime = false;
     };
 }
+
+// UEngine's virtuals go Init, Start, PreExit, ReleaseAudioDeviceManager, Tick (Engine.h); 3.5.1's are 0x4A to 0x4E.
+static constexpr int32_t StartAfterInit = 1;
+static constexpr int32_t TickAfterInit = 4;
 
 static constexpr int32_t MaxHeldInits = 32;
 static FHeldInit HeldInits[MaxHeldInits];
@@ -231,6 +243,7 @@ static std::atomic<int32_t> HeldInitCount = 0;
 
 static void (*GBeforeEngineInit)() = nullptr;
 static std::atomic<bool> bBeforeEngineInitRan = false;
+static std::atomic<bool> bEngineAtInit = false;
 
 // HoldEngineInit's: set once RunBeforeEngineInit has named the callback. The Init slots are swapped before it is,
 // so an engine that gets to Init first waits for it there.
@@ -265,6 +278,7 @@ static const FHeldInit* FindHeld(void** VTable)
 // load the packer checks at the end of is over, and nothing of the engine's own start-up has run yet.
 static void EngineInitHK(void* Engine, void* EngineLoop)
 {
+    bEngineAtInit = true;
     RunBeforeEngineInitOnce(L"the engine is about to initialise and the packer has checked its code; Core takes over here");
 
     const FHeldInit* Held = FindHeld(*reinterpret_cast<void***>(Engine));
@@ -326,6 +340,55 @@ static const UObjectBase* ClassOfDefaultObject(const wchar_t* Name)
     return Found ? ClassOf(Found) : nullptr;
 }
 
+static void HoldInit(void** VTable, const std::wstring& Class)
+{
+    const int32_t Count = HeldInitCount.load();
+    if (FindHeld(VTable) || Count >= MaxHeldInits)
+    {
+        return;
+    }
+    HeldInits[Count] = { VTable, reinterpret_cast<FEngineInit>(VTable[Natives::UEngine_InitIndex]) };
+    HeldInitCount.store(Count + 1);
+    Hooks::SwapVTable(L"UEngine::Init (" + Class + L")", VTable, Natives::UEngine_InitIndex, reinterpret_cast<void*>(&EngineInitHK));
+    HeldInits[Count].bInTime = !*Natives::GEngine;
+}
+
+// UGameEngine::Start logs "Starting Game."; nothing overrides it but the game's own engine class, which calls it.
+static uintptr_t FindGameEngineStart()
+{
+    for (const uintptr_t Reference : Finder::StringRefs(L"Starting Game."))
+    {
+        if (const uintptr_t Start = Finder::FunctionStart(Reference))
+        {
+            return Start;
+        }
+    }
+    return 0;
+}
+
+// Holds Init in the engine classes' vtables as the exe has them, before the engine has made any object of those classes.
+// The scan of the default objects (HoldInits) can only follow the engine: 13.40 with the disk busy made FortEngine's and
+// GEngine and entered Init within the 5.5 s one pass took, and started as a client. UGameEngine's table is the one with its
+// Start; the others share most of the 24 functions it holds once in the 40 slots after Start. The same in the images of
+// 11.21, 11.31, 12.00, 12.21, 12.50, 12.61, 13.00 to 13.40 and 14.00: UFortEngine 19 or 21, UEngine 18, any other 1.
+static void HoldInitsInImage()
+{
+    static constexpr int32_t Compared = 40;
+    static constexpr int32_t MinShared = 10;
+    for (void** const Slot : Finder::ReadOnlySlotsHolding(FindGameEngineStart()))
+    {
+        void** const GameEngine = Slot - (Natives::UEngine_InitIndex + StartAfterInit);
+        for (void** const VTable : Finder::VTablesSharing(GameEngine, Natives::UEngine_InitIndex + StartAfterInit + 1, Compared, MinShared))
+        {
+            HoldInit(VTable, VTable == GameEngine ? L"GameEngine, from the exe" : L"an engine class, from the exe");
+        }
+    }
+    if (HeldInitCount.load() < 2)
+    {
+        Log::Warning(L"Packed exe: {} engine vtables found in the exe, so the engine is held once its classes are up", HeldInitCount.load());
+    }
+}
+
 // Holds Init in the vtable of every class there is so far that is Base or derives from it.
 static void HoldInits(const UObjectBase* Base)
 {
@@ -337,18 +400,17 @@ static void HoldInits(const UObjectBase* Base)
         {
             bDerived = Class == Base;
         }
-        void** const VTable = *reinterpret_cast<void***>(Object);
-        const int32_t Count = HeldInitCount.load();
-        if (!bDerived || FindHeld(VTable) || Count >= MaxHeldInits)
+        if (bDerived)
         {
-            return;
+            HoldInit(*reinterpret_cast<void***>(Object), ClassOf(Object)->GetFName().ToStdString());
         }
-
-        HeldInits[Count] = { VTable, reinterpret_cast<FEngineInit>(VTable[Natives::UEngine_InitIndex]) };
-        HeldInitCount.store(Count + 1);
-        const std::wstring Name = L"UEngine::Init (" + ClassOf(Object)->GetFName().ToStdString() + L")";
-        Hooks::SwapVTable(Name, VTable, Natives::UEngine_InitIndex, reinterpret_cast<void*>(&EngineInitHK));
     });
+}
+
+static bool IsEngineHeldInTime()
+{
+    const FHeldInit* const Held = *Natives::GEngine ? FindHeld(*reinterpret_cast<void***>(*Natives::GEngine)) : nullptr;
+    return Held && Held->bInTime;
 }
 
 bool Packed::RunAfterStub(void (*Start)())
@@ -529,49 +591,62 @@ int32_t Packed::ArmGuardKeys()
         return 0;
     }
 
-    // The game's code is the first executable section and the packer's the second (.text and .text#2).
+    // The game's code is the first executable section and the packer's the second (.text and .text#2). The keys and
+    // references are in the game's; a guard can be in either.
     const auto [GameBegin, GameEnd] = Sections.front();
-    const auto [PackerBegin, PackerEnd] = Sections[1];
     const auto GuardByte = [](uintptr_t Address) { return *reinterpret_cast<const uint8_t*>(Address); };
     const auto RipTarget = [](uintptr_t Instruction, size_t Length) { return Instruction + Length + *reinterpret_cast<const int32_t*>(Instruction + 2); };
     int32_t Guards = 0;
     int32_t Armed = 0;
-    for (uintptr_t Site = PackerBegin; Site + 18 <= PackerEnd; ++Site)
+    for (const auto& [SectionBegin, SectionEnd] : { Sections[0], Sections[1] })
     {
-        // The packer may leave pages of its section unreadable.
-        if ((Site & 0xFFF) == 0 && !Finder::IsReadable(reinterpret_cast<const void*>(Site), 0x1000 + 18))
+        uintptr_t ReadableEnd = SectionBegin;
+        for (uintptr_t Site = SectionBegin; Site + 18 <= SectionEnd; ++Site)
         {
-            Site += 0xFFF;
-            continue;
-        }
-        // mov r32, [rip+key]; xor r32, [rip+reference]; add [rip+global], r32, one register throughout.
-        const uint8_t ModRm = GuardByte(Site + 1);
-        if (GuardByte(Site) != 0x8B || (ModRm & 0xC7) != 0x05 || GuardByte(Site + 6) != 0x33 || GuardByte(Site + 7) != ModRm || GuardByte(Site + 12) != 0x01 || GuardByte(Site + 13) != ModRm)
-        {
-            continue;
-        }
-        const uintptr_t Key = RipTarget(Site, 6);
-        const uintptr_t Reference = RipTarget(Site + 6, 6);
-        if (Key < GameBegin || Key + 4 > GameEnd || Reference < GameBegin || Reference + 4 > GameEnd)
-        {
-            continue;
-        }
-        ++Guards;
-        const uint32_t Expected = *reinterpret_cast<const uint32_t*>(Reference);
-        if (*reinterpret_cast<const uint32_t*>(Key) == Expected)
-        {
-            continue;
-        }
-        const uint32_t Unset = *reinterpret_cast<const uint32_t*>(Key);
-        DWORD Protection = 0;
-        if (VirtualProtect(reinterpret_cast<void*>(Key), sizeof(uint32_t), PAGE_EXECUTE_READWRITE, &Protection))
-        {
-            *reinterpret_cast<uint32_t*>(Key) = Expected;
-            VirtualProtect(reinterpret_cast<void*>(Key), sizeof(uint32_t), Protection, &Protection);
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(Key), sizeof(uint32_t));
-            ++Armed;
-            Log::Info(L"Packed exe: guard at +0x{:X} had its key +0x{:X} unset (0x{:08X} against +0x{:X}'s 0x{:08X}); set", Site - Finder::ImageBase(), Key - Finder::ImageBase(),
-                Unset, Reference - Finder::ImageBase(), Expected);
+            // The packer may leave pages unreadable. Asked once per region: a query walks its region to the end, so one
+            // per page took 18 s over 13.00's .text.
+            if (Site + 18 > ReadableEnd)
+            {
+                MEMORY_BASIC_INFORMATION Region = {};
+                if (!VirtualQuery(reinterpret_cast<const void*>(ReadableEnd), &Region, sizeof(Region)))
+                {
+                    break;
+                }
+                const bool bReadable = Region.State == MEM_COMMIT && !(Region.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE));
+                ReadableEnd = reinterpret_cast<uintptr_t>(Region.BaseAddress) + Region.RegionSize;
+                // Back to the same site: the next region may be needed too, or this one was skipped.
+                Site = (bReadable ? Site : ReadableEnd) - 1;
+                continue;
+            }
+            // mov r32, [rip+key]; xor r32, [rip+reference]; add [rip+global], r32, one register throughout.
+            const uint8_t ModRm = GuardByte(Site + 1);
+            if (GuardByte(Site) != 0x8B || (ModRm & 0xC7) != 0x05 || GuardByte(Site + 6) != 0x33 || GuardByte(Site + 7) != ModRm || GuardByte(Site + 12) != 0x01 || GuardByte(Site + 13) != ModRm)
+            {
+                continue;
+            }
+            const uintptr_t Key = RipTarget(Site, 6);
+            const uintptr_t Reference = RipTarget(Site + 6, 6);
+            if (Key < GameBegin || Key + 4 > GameEnd || Reference < GameBegin || Reference + 4 > GameEnd)
+            {
+                continue;
+            }
+            ++Guards;
+            const uint32_t Expected = *reinterpret_cast<const uint32_t*>(Reference);
+            if (*reinterpret_cast<const uint32_t*>(Key) == Expected)
+            {
+                continue;
+            }
+            const uint32_t Unset = *reinterpret_cast<const uint32_t*>(Key);
+            DWORD Protection = 0;
+            if (VirtualProtect(reinterpret_cast<void*>(Key), sizeof(uint32_t), PAGE_EXECUTE_READWRITE, &Protection))
+            {
+                *reinterpret_cast<uint32_t*>(Key) = Expected;
+                VirtualProtect(reinterpret_cast<void*>(Key), sizeof(uint32_t), Protection, &Protection);
+                FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(Key), sizeof(uint32_t));
+                ++Armed;
+                Log::Info(L"Packed exe: guard at +0x{:X} had its key +0x{:X} unset (0x{:08X} against +0x{:X}'s 0x{:08X}); set", Site - Finder::ImageBase(), Key - Finder::ImageBase(),
+                    Unset, Reference - Finder::ImageBase(), Expected);
+            }
         }
     }
     Log::Info(L"Packed exe: {} of the packer's {} guard keys were unset and are set now", Armed, Guards);
@@ -585,41 +660,180 @@ static HANDLE GHoldInitsThread = nullptr;
 
 // The base class's default object exists a few seconds before the engine does (11.00: GameEngine's 3 s before
 // FortEngine's), and the config's subclass may only appear just before GEngine is set, so the scan repeats until
-// then. Nothing the engine broadcasts marks that moment.
-static bool HoldInitsUntilEngine(const UObjectBase* Base, DWORD Deadline)
+// then. Nothing the engine broadcasts marks that moment. A PC with a busy disk or processor takes more than
+// EngineTimeoutMs to load: giving up then lets the engine initialise as a client, or crashes the start-up
+// (13.00: 0xC0000005 at +0x1BDD4BC, 24 s later), so the wait goes on, with a warning.
+static void HoldInitsUntilEngine(const UObjectBase* Base)
 {
+    const DWORD Started = GetTickCount();
+    bool bWarned = false;
     while (!*Natives::GEngine)
     {
-        if (GetTickCount() > Deadline)
+        if (!bWarned && GetTickCount() - Started > EngineTimeoutMs)
         {
-            Log::Error(L"Packed exe: no engine after {}s", EngineTimeoutMs / 1000);
-            return false;
+            bWarned = true;
+            Log::Warning(L"Packed exe: no engine after {}s; the load is slow, still holding UEngine::Init", EngineTimeoutMs / 1000);
         }
         HoldInits(Base);
         Sleep(PollMs);
     }
-    return true;
 }
 
 static DWORD WINAPI HoldInitsThread(void*)
 {
-    HoldInitsUntilEngine(GHeldEngineBase, GetTickCount() + EngineTimeoutMs);
+    HoldInitsUntilEngine(GHeldEngineBase);
     return 0;
 }
 
-static const UObjectBase* FindEngineBase(const wchar_t* EngineDefaultObject, DWORD Deadline)
+static const UObjectBase* FindEngineBase(const wchar_t* EngineDefaultObject)
 {
+    const DWORD Started = GetTickCount();
+    bool bWarned = false;
     const UObjectBase* Base = nullptr;
     while (!(Base = ClassOfDefaultObject(EngineDefaultObject)))
     {
-        if (*Natives::GEngine || GetTickCount() > Deadline)
+        if (*Natives::GEngine)
         {
             Log::Error(L"Packed exe: {} not found before the engine was created", EngineDefaultObject);
             return nullptr;
         }
+        if (!bWarned && GetTickCount() - Started > EngineTimeoutMs)
+        {
+            bWarned = true;
+            Log::Warning(L"Packed exe: no {} after {}s; the load is slow, still waiting for it", EngineDefaultObject, EngineTimeoutMs / 1000);
+        }
         Sleep(1);
     }
     return Base;
+}
+
+namespace
+{
+    using FEngineStart = void (*)(void* Engine);
+    using FEngineTick = void (*)(void* Engine, float DeltaSeconds, bool bIdleMode);
+}
+
+// Set before the slots are swapped, and only used on the engine's thread after.
+static FEngineStart GHeldStart = nullptr;
+static FEngineTick GHeldTick = nullptr;
+static std::atomic<void (*)()> GBeforeEngineStart = nullptr;
+// HoldMissedEngine's: the engine was past its Init when its Start was held.
+static std::atomic<bool> bInitMissed = false;
+static bool bStartHeld = false;
+static bool bStarted = false;
+static uint32_t HeldFrames = 0;
+static DWORD FirstHeldFrame = 0;
+
+// UEngine::Start, FEngineLoop::Init's last call on the engine before its main loop: UGameEngine::Start has the game
+// instance browse to the default map. Held, the engine goes into its loop with the empty world
+// UGameInstance::InitializeStandalone made, and nothing of the server's has loaded, listened or registered yet.
+static void EngineStartHK(void* Engine)
+{
+    bStartHeld = true;
+    Log::Info(L"Packed exe: holding the engine at UEngine::Start, so its first ticks run on unpatched code for the packer's check");
+}
+
+// UEngine::Tick, called by FEngineLoop::Tick every frame. While Start is held it counts the frames the engine runs
+// without a map, and once they are past the packer's check (and a settle margin, as the client has) runs Core's
+// callback and then the held Start at the top of the frame: where the engine's own travel loads a map
+// (UGameEngine::Tick's TickWorldTravel), so the frame goes on to tick the world Start loaded.
+static void EngineTickHK(void* Engine, float DeltaSeconds, bool bIdleMode)
+{
+    if (!bStartHeld && bInitMissed)
+    {
+        // FEngineLoop::Init (13.40 0x91B8B0) calls Init and Start, and only the main loop (0x91C240) Tick, so Start had run
+        // before it was held.
+        Log::Fatal(L"This server can't run: Fortnite had already started as a game client before Core could make it a server. That happens when the PC is very busy, "
+            L"usually the disk (a download, an unpacking, a virus scan). Start the server again once the PC has less to do.");
+    }
+    if (bStartHeld && !bStarted && GBeforeEngineStart.load())
+    {
+        const DWORD Now = GetTickCount();
+        if (HeldFrames++ == 0)
+        {
+            FirstHeldFrame = Now;
+            Log::Info(L"Packed exe: the engine is ticking without a map; letting it run {}ms past the packer's check before patching", TickSettleMs);
+        }
+        if (HeldFrames > 1 && Now - FirstHeldFrame >= TickSettleMs)
+        {
+            bStarted = true;
+            Log::Info(L"Packed exe: {} frames past the packer's check; Core patches the code and starts the engine", HeldFrames);
+            GBeforeEngineStart.load()();
+            // Left open, so a redirect that opens it later still finds it set.
+            if (const HANDLE EngineStarted = EngineStartedEvent())
+            {
+                SetEvent(EngineStarted);
+            }
+            GHeldStart(Engine);
+        }
+    }
+    GHeldTick(Engine, DeltaSeconds, bIdleMode);
+}
+
+// Swaps the engine's Start and Tick slots, once: a second swap would take Core's own function for the engine's. When the
+// Init was missed, Core's thread and the engine's can both come here. False when the slots aren't where they should be.
+static bool HoldEngineStart()
+{
+    static std::mutex Mutex;
+    const std::lock_guard<std::mutex> Lock(Mutex);
+    if (GHeldTick)
+    {
+        return GHeldStart != nullptr;
+    }
+
+    UObjectBase* Engine = Natives::GEngine ? reinterpret_cast<UObjectBase*>(*Natives::GEngine) : nullptr;
+    const UObjectBase* GameEngine = FindDefaultObject(L"Default__GameEngine");
+    if (!Engine || !GameEngine || Natives::UEngine_InitIndex < 0 || !Natives::UGameEngine_Tick)
+    {
+        Log::Error(L"Packed exe: the engine, GameEngine's default object, UEngine::Init's slot or UGameEngine::Tick is missing, so Core can't hold the engine at UEngine::Start");
+        return false;
+    }
+
+    // The slots, checked against UGameEngine's own vtable: its Start logs "Starting Game." and its Tick is the one the
+    // finders resolved. The engine's own class (FortEngine) overrides both and calls these.
+    void** const GameEngineVTable = *reinterpret_cast<void** const*>(GameEngine);
+    const int32_t StartIndex = Natives::UEngine_InitIndex + StartAfterInit;
+    const int32_t TickIndex = Natives::UEngine_InitIndex + TickAfterInit;
+    const uintptr_t GameEngineStart = FindGameEngineStart();
+    if (!GameEngineStart || reinterpret_cast<uintptr_t>(GameEngineVTable[StartIndex]) != GameEngineStart
+        || GameEngineVTable[TickIndex] != reinterpret_cast<void*>(Natives::UGameEngine_Tick))
+    {
+        Log::Error(L"Packed exe: UGameEngine's vtable has no Start at slot 0x{:X} or no Tick at slot 0x{:X}, so Core can't hold the engine at UEngine::Start", StartIndex, TickIndex);
+        return false;
+    }
+
+    void** const VTable = *reinterpret_cast<void** const*>(Engine);
+    const std::wstring EngineClass = ClassOf(Engine)->GetFName().ToStdString();
+    return Hooks::SwapVTable(L"UEngine::Tick (" + EngineClass + L")", VTable, TickIndex, reinterpret_cast<void*>(&EngineTickHK), reinterpret_cast<void**>(&GHeldTick))
+        && Hooks::SwapVTable(L"UEngine::Start (" + EngineClass + L")", VTable, StartIndex, reinterpret_cast<void*>(&EngineStartHK), reinterpret_cast<void**>(&GHeldStart));
+}
+
+// The engine got past its Init before Core held it. From 3.5 on its Start, which loads the menu, is held at once, while Core
+// is still resolving: a server made late (Server/Boot.cpp's fallback) then still gets its own map. An engine that ticks
+// without having come through Start is past that as well, and the server ends there with a message.
+static void HoldMissedEngine()
+{
+    if (Packed::ChecksCodeOnFirstTicks() && HoldEngineStart())
+    {
+        bInitMissed = true;
+    }
+}
+
+// Whether the caller is the one to make the engine a server: false when the engine did come through a held Init after all
+// (GEngine is set just before Init is called) and has run the callback itself.
+static bool TakeOverMissedInit()
+{
+    if (bEngineAtInit)
+    {
+        return false;
+    }
+    HoldMissedEngine();
+    if (bEngineAtInit || bBeforeEngineInitRan.exchange(true))
+    {
+        return false;
+    }
+    Log::Error(L"Packed exe: the engine was created before Core could hold its Init");
+    return true;
 }
 
 bool Packed::HoldEngineInit(const wchar_t* EngineDefaultObject)
@@ -630,17 +844,30 @@ bool Packed::HoldEngineInit(const wchar_t* EngineDefaultObject)
         return false;
     }
 
-    const UObjectBase* Base = FindEngineBase(EngineDefaultObject, GetTickCount() + EngineTimeoutMs);
+    GBeforeEngineInitNamed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!GBeforeEngineInitNamed)
+    {
+        Log::Error(L"Packed exe: no event for the engine to wait for, so Core holds its Init after resolving the rest");
+        return false;
+    }
+    HoldInitsInImage();
+
+    const UObjectBase* Base = FindEngineBase(EngineDefaultObject);
     if (!Base)
     {
+        // The engine was created during the search.
+        if (!IsEngineHeldInTime())
+        {
+            HoldMissedEngine();
+        }
         return false;
     }
 
-    GBeforeEngineInitNamed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HoldInits(Base);
-    if (*Natives::GEngine || !GBeforeEngineInitNamed)
+    if (*Natives::GEngine && !IsEngineHeldInTime())
     {
         Log::Error(L"Packed exe: the engine was created before Core could hold its Init");
+        HoldMissedEngine();
         return false;
     }
     GHeldEngineBase = Base;
@@ -679,136 +906,39 @@ bool Packed::RunBeforeEngineInit(const wchar_t* EngineDefaultObject, void (*Call
         WaitForSingleObject(GHoldInitsThread, INFINITE);
         CloseHandle(GHoldInitsThread);
         GHoldInitsThread = nullptr;
-        if (!*Natives::GEngine)
-        {
-            return true;
-        }
     }
     else
     {
-        const DWORD Deadline = GetTickCount() + EngineTimeoutMs;
-        const UObjectBase* Base = FindEngineBase(EngineDefaultObject, Deadline);
+        const UObjectBase* Base = FindEngineBase(EngineDefaultObject);
         if (!Base)
         {
-            return false;
+            return IsEngineHeldInTime() || !TakeOverMissedInit();
         }
 
         HoldInits(Base);
-        if (*Natives::GEngine)
+        if (*Natives::GEngine && !IsEngineHeldInTime())
         {
-            Log::Error(L"Packed exe: the engine was created before Core could hold its Init");
-            return false;
+            return !TakeOverMissedInit();
         }
         Log::Info(L"Packed exe: holding the engine at UEngine::Init until the packer has checked its code ({} engine classes so far)", HeldInitCount.load());
 
-        if (!HoldInitsUntilEngine(Base, Deadline))
-        {
-            return true;
-        }
+        HoldInitsUntilEngine(Base);
     }
 
-    // Should the engine be of a class that appeared between the last scan and its creation, fall back to running as
-    // soon as the engine exists, from this thread, which races the engine's Init but beats leaving the server a client.
-    const UObjectBase* Engine = reinterpret_cast<const UObjectBase*>(*Natives::GEngine);
-    const std::wstring EngineClass = ClassOf(Engine)->GetFName().ToStdString();
-    if (!FindHeld(*reinterpret_cast<void** const*>(Engine)))
+    // Should the engine be of a class that appeared between the last scan and its creation, or was held only after it, the
+    // caller makes it a server late, which races the engine's Init but beats leaving the server a client.
+    const std::wstring EngineClass = ClassOf(reinterpret_cast<const UObjectBase*>(*Natives::GEngine))->GetFName().ToStdString();
+    if (!IsEngineHeldInTime())
     {
-        Log::Error(L"Packed exe: the engine is a {}, whose Init Core didn't hold, so it initialises without waiting for Core", EngineClass);
-        RunBeforeEngineInitOnce(L"the engine is up, so the packer has checked its code; Core takes over late");
-        return true;
+        Log::Error(L"Packed exe: the engine is a {}, whose Init Core didn't hold in time", EngineClass);
+        return !TakeOverMissedInit();
     }
     Log::Info(L"Packed exe: the engine is a {}, held at its Init", EngineClass);
     return true;
 }
 
-namespace
-{
-    using FEngineStart = void (*)(void* Engine);
-    using FEngineTick = void (*)(void* Engine, float DeltaSeconds, bool bIdleMode);
-}
-
-// UEngine's virtuals go Init, Start, PreExit, ReleaseAudioDeviceManager, Tick (Engine.h); 3.5.1's are 0x4A to 0x4E.
-static constexpr int32_t StartAfterInit = 1;
-static constexpr int32_t TickAfterInit = 4;
-
-// Set before the slots are swapped, and only used on the engine's thread after.
-static FEngineStart GHeldStart = nullptr;
-static FEngineTick GHeldTick = nullptr;
-static void (*GBeforeEngineStart)() = nullptr;
-static bool bStartHeld = false;
-static bool bStarted = false;
-static uint32_t HeldFrames = 0;
-static DWORD FirstHeldFrame = 0;
-
-// UEngine::Start, FEngineLoop::Init's last call on the engine before its main loop: UGameEngine::Start has the game
-// instance browse to the default map. Held, the engine goes into its loop with the empty world
-// UGameInstance::InitializeStandalone made, and nothing of the server's has loaded, listened or registered yet.
-static void EngineStartHK(void* Engine)
-{
-    bStartHeld = true;
-    Log::Info(L"Packed exe: holding the engine at UEngine::Start, so its first ticks run on unpatched code for the packer's check");
-}
-
-// UEngine::Tick, called by FEngineLoop::Tick every frame. While Start is held it counts the frames the engine runs
-// without a map, and once they are past the packer's check (and a settle margin, as the client has) runs Core's
-// callback and then the held Start at the top of the frame: where the engine's own travel loads a map
-// (UGameEngine::Tick's TickWorldTravel), so the frame goes on to tick the world Start loaded.
-static void EngineTickHK(void* Engine, float DeltaSeconds, bool bIdleMode)
-{
-    if (bStartHeld && !bStarted)
-    {
-        const DWORD Now = GetTickCount();
-        if (HeldFrames++ == 0)
-        {
-            FirstHeldFrame = Now;
-            Log::Info(L"Packed exe: the engine is ticking without a map; letting it run {}ms past the packer's check before patching", TickSettleMs);
-        }
-        if (HeldFrames > 1 && Now - FirstHeldFrame >= TickSettleMs)
-        {
-            bStarted = true;
-            Log::Info(L"Packed exe: {} frames past the packer's check; Core patches the code and starts the engine", HeldFrames);
-            GBeforeEngineStart();
-            // Left open, so a redirect that opens it later still finds it set.
-            if (const HANDLE EngineStarted = EngineStartedEvent())
-            {
-                SetEvent(EngineStarted);
-            }
-            GHeldStart(Engine);
-        }
-    }
-    GHeldTick(Engine, DeltaSeconds, bIdleMode);
-}
-
 bool Packed::RunBeforeEngineStart(void (*Callback)())
 {
-    UObjectBase* Engine = Natives::GEngine ? reinterpret_cast<UObjectBase*>(*Natives::GEngine) : nullptr;
-    const UObjectBase* GameEngine = FindDefaultObject(L"Default__GameEngine");
-    if (!Engine || !GameEngine || Natives::UEngine_InitIndex < 0 || !Natives::UGameEngine_Tick)
-    {
-        Log::Error(L"Packed exe: the engine, GameEngine's default object, UEngine::Init's slot or UGameEngine::Tick is missing, so Core can't hold the engine at UEngine::Start");
-        return false;
-    }
-
-    // The slots, checked against UGameEngine's own vtable: its Start logs "Starting Game." and its Tick is the one the
-    // finders resolved. The engine's own class (FortEngine) overrides both and calls these.
-    void** const GameEngineVTable = *reinterpret_cast<void** const*>(GameEngine);
-    const int32_t StartIndex = Natives::UEngine_InitIndex + StartAfterInit;
-    const int32_t TickIndex = Natives::UEngine_InitIndex + TickAfterInit;
-    uintptr_t GameEngineStart = 0;
-    for (const uintptr_t Reference : Finder::StringRefs(L"Starting Game."))
-    {
-        GameEngineStart = GameEngineStart ? GameEngineStart : Finder::FunctionStart(Reference);
-    }
-    if (!GameEngineStart || reinterpret_cast<uintptr_t>(GameEngineVTable[StartIndex]) != GameEngineStart
-        || GameEngineVTable[TickIndex] != reinterpret_cast<void*>(Natives::UGameEngine_Tick))
-    {
-        Log::Error(L"Packed exe: UGameEngine's vtable has no Start at slot 0x{:X} or no Tick at slot 0x{:X}, so Core can't hold the engine at UEngine::Start", StartIndex, TickIndex);
-        return false;
-    }
-
-    void** const VTable = *reinterpret_cast<void** const*>(Engine);
     GBeforeEngineStart = Callback;
-    const std::wstring EngineClass = ClassOf(Engine)->GetFName().ToStdString();
-    return Hooks::SwapVTable(L"UEngine::Tick (" + EngineClass + L")", VTable, TickIndex, reinterpret_cast<void*>(&EngineTickHK), reinterpret_cast<void**>(&GHeldTick))
-        && Hooks::SwapVTable(L"UEngine::Start (" + EngineClass + L")", VTable, StartIndex, reinterpret_cast<void*>(&EngineStartHK), reinterpret_cast<void**>(&GHeldStart));
+    return HoldEngineStart();
 }

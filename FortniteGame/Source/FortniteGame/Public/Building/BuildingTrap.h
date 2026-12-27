@@ -19,15 +19,13 @@ public:
     // the rest are hit. A jump or launch pad's blueprint lets its team's pawns in.
     DefineUStructProperty(FFortTargetFilter, TriggerFilter)
     DefineUProperty(UFortAbilitySet*, AbilitySet)
+    // The building the trap is on.
+    DefineOptionalUProperty(ABuildingSMActor*, AttachedTo)
+    static bool HasAttachedTo() { return Member_AttachedTo.IsAvailable(); }
 
     static void HookVTables();
 
 private:
-    void TakePlacerTeam(AFortPlayerController* Placer);
-    // A trap set off by its own team (a jump pad) helps whoever steps on it in Battle Royale, enemies included. The launch
-    // pad's trigger lets everyone in already.
-    void LetEnemiesUse();
-
     static void DecoSpawnedHK(AFortPlayerController* Placer, ABuildingSMActor* Spawned, void* Arg);
     static inline void (*DecoSpawnedOG)(AFortPlayerController* Placer, ABuildingSMActor* Spawned, void* Arg) = nullptr;
 };

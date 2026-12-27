@@ -2,9 +2,11 @@
 
 #include "Containers/Array.h"
 #include "Containers/Map.h"
+#include "Containers/ScriptMap.h"
 #include "FortGameModeZone.h"
 #include "GameFramework/Info.h"
 #include "GameplayEffect.h"
+#include "Items/FortItemDefinition.h"
 #include "Math/Color.h"
 #include "Misc/Optional.h"
 #include "Reflection.h"
@@ -13,6 +15,7 @@
 #include <map>
 
 class AController;
+class AFortAthenaMutator_InventoryOverride_CobaltHighTower;
 class AFortGameStateAthena;
 class AFortPawn;
 class AFortPlayerController;
@@ -55,7 +58,7 @@ public:
     // function; AFortAthenaMutator_PerkSystemMutator's 0xFFFF80095F1430B0 grants Spy Games' perk. The slot is read from
     // that override (its log line names it); -1 on builds without it.
     static int32_t OnMutatorItemSelectedIndex();
-    void OnMutatorItemSelected(AFortPlayerControllerAthena* Controller, int32_t ItemIndex);
+    void OnMutatorItemSelected(AFortPlayerControllerAthena* Controller, int32_t ItemIndex, int32_t PayloadData);
 
     // 21.40's FortGameModeAthena_CheckWinConditionOnPlayerRemoval (8.50/8.51 slot 0xD2): the mutator's say on the win as
     // someone leaves the match, which AFortGameModeAthena::RemoveFromAlivePlayers asks (2 ends its loop and its own
@@ -64,9 +67,24 @@ public:
     uint8_t FortGameModeAthena_CheckWinConditionOnPlayerRemoval(AFortPlayerControllerAthena* Player, APlayerState* KillerPlayerState, int32_t PlayersLeft, APawn* FinisherPawn,
         const UFortWeaponItemDefinition* FinishingWeapon, uint8_t DeathCause);
 
+    // 21.40's FortGameModeAthena_ShouldRemoveFromAlivePlayers(bool&) (from 12.50, 12.61 slot 0x107): whether a player who
+    // leaves AlivePlayers is let go; RemoveFromAlivePlayers asks it first (2 ends its loop). 12.61's overrides: Uranium's
+    // (Operation: Payload) always false, Infiltration's false before the end game. Returns the slot's answer, 0 where the
+    // build has no slot.
+    uint8_t FortGameModeAthena_ShouldRemoveFromAlivePlayers(bool& bShouldRemove);
+
     // 21.40's FortGameModeAthena_ShouldDeferPlayerTeamPlacementOnPawnDied (from 11.10, CL-9901083 slot 0xE1): whether a team
     // whose last player died waits for the match's end for its place. Returns the slot's answer, 0 where the build has no slot.
     uint8_t FortGameModeAthena_ShouldDeferPlayerTeamPlacementOnPawnDied(bool& bOutShouldDefer, AController* Controller);
+
+    // 21.40's FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired: the playlist's timer ran out. Team Rumble's
+    // (13.20 0x1F992B0) gives the win to every team with the best score and the loss to the others, once. Returns the
+    // slot's answer, 0 where the build has no slot.
+    uint8_t FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired();
+
+    // 21.40's FortGameStateAthena_IsBlockingXP: whether the match gives no XP now. AFortAthenaMutator_SpecialEvent's (from
+    // 11.31) is true in a live event's playlist until the event resumes the game. False where the build has no slot.
+    bool FortGameStateAthena_IsBlockingXP();
 
     // 21.40's FortGameStateAthena_AdjustResourcesEarned: the resources Pawn's hit on a building earns (9.00 passes the
     // amount alone). Returns the slot's answer, 0 where the build has no slot.
@@ -84,10 +102,12 @@ public:
     // the fog's density and colour and, 10.00+, the post-process actor class. Clears every output first and sets those whose
     // setting isn't NoOverride. 9.30's takes no PostProcessActorClass (the extra argument is ignored). From 11.01 (CL-9728272
     // slot 0x121 0x144CF50) it takes the fog's start distance after its density, as FTimeOfDayDirectOverrides has it.
+    // By 11.21 (slot 0x125 0x1519F10; also 11.20+'s zone settings mutator, 14.20 slot 0x15E 0x21B72A0) PostProcessActorClass
+    // is a TOptional like the others: it is left alone when its bIsSet, at +8, is already on (#1229).
     // Returns 2 when it overrides any, 0 otherwise or where the build has no slot (AFortAthenaMutator_TODOverride's
     // HasShouldOverrideLighting finds it).
     uint8_t FortGameStateAthena_ShouldOverrideLighting(TOptional<float>& LightIntensity, TOptional<FLinearColor>& LightColor, TOptional<float>& SkyLightIntensity,
-        TOptional<FLinearColor>& SkyLightColor, TOptional<float>& FogDensity, TOptional<float>& FogStartDistance, TOptional<FLinearColor>& FogColor, UClass*& PostProcessActorClass);
+        TOptional<FLinearColor>& SkyLightColor, TOptional<float>& FogDensity, TOptional<float>& FogStartDistance, TOptional<FLinearColor>& FogColor, TOptional<UClass*>& PostProcessActorClass);
 
     // Core's: Count of ItemDefinition to each player still in the match (the game mode's AlivePlayers) and each of
     // Core's player bots, for the give-items mutators. Returns the players given it.
@@ -177,11 +197,31 @@ class EAthenaInventorySpawnOverride
     DefineUEnumValue(AircraftPhaseOnly)
 };
 
+// One item of a loadout from 13.40, where the container's PostLoad (0x20741B0) moves Loadout's into LoadoutList.
+struct FHotfixableInventoryOverrideItem
+{
+    DefineUnrealStruct(FHotfixableInventoryOverrideItem, FortniteGame)
+    DefineUStructProperty(FScalableFloat, Count)
+    DefineUProperty(UFortItemDefinition*, Item)
+};
+
 // One of an inventory override mutator's loadouts.
 struct FItemLoadoutContainer
 {
     DefineUnrealStruct(FItemLoadoutContainer, FortniteGame)
     DefineUStructArrayProperty(FItemAndCount, Loadout)
+    DefineUStructProperty(FScalableFloat, bEnabled) // 13.40+
+    static bool HasEnabled() { return Member_bEnabled.IsAvailable(); }
+    DefineUStructArrayProperty(FHotfixableInventoryOverrideItem, LoadoutList) // 13.40+
+    static bool HasLoadoutList() { return Member_LoadoutList.IsAvailable() && FHotfixableInventoryOverrideItem::StaticStruct(); }
+};
+
+// The order a player, or everyone, gets an inventory override mutator's loadouts in with bNoRepeat (13.40; 21.40's
+// members, the build reflects none).
+struct FInventoryOverrideLoadoutRandomization
+{
+    TArray<int32_t> LoadoutIndices;
+    int32_t Index = 0;
 };
 
 // The loadout an inventory override mutator gives one team, and when.
@@ -236,13 +276,60 @@ public:
     // Core's: whether an active inventory override mutator among the game state's GameplayMutators has a loadout to give
     // (Endgame's AshtonInventoryMutator, Slide's Mutator_InventoryOverride_Slide, Blades' and Close Encounters'), so the
     // game mode's GetStartingItems has an override to add.
-    static bool HasActiveLoadouts(const AFortGameStateAthena* GameState);
+    static bool HasActiveLoadouts(const AFortGameStateAthena* GameState) { return GetActiveLoadoutMutator(GameState) != nullptr; }
+    static AFortAthenaMutator_InventoryOverride* GetActiveLoadoutMutator(const AFortGameStateAthena* GameState);
+    // Core's: Mutator as 14.10's Marvel Knockout's, null for any other.
+    static AFortAthenaMutator_InventoryOverride_CobaltHighTower* GetHighTowerLoadouts(AFortAthenaMutator_InventoryOverride* Mutator);
+    // Core's: superpowers for a bot, which no controller of Epic's bots asks for: the round's in Marvel Knockout, else one of
+    // the loadouts drawn for each player (Marvel Standoff). Empty for a mode whose loadouts have none.
+    TArray<UFortGadgetItemDefinition*> GetPowersForBot(const AController* Bot);
+    bool GivesPowers() const;
 
     // 21.40's FortGameModeAthena_GetInventoryOverride (8.30 CL-5793395 0xFF5660, vtable slot 0x7E8; 8.50 CL-6058028
     // 0x108C490, slot 0x7D8): the loadout a player gets now, appended to OutItems, and true where the mutator answers (the
     // slot's 2, which ends the game's loop over the mutators). It takes the player's team from their controller's team
     // member interface, which a Core bot's controller isn't, so the team comes in here; the body is the slot's. Core's.
     bool GetInventoryOverrideForBot(bool bInitialSpawn, uint8_t TeamIndex, const AFortGameStateAthena* GameState, TArray<const FItemAndCount*>& OutItems) const;
+    // Its choice of loadout, -1 for none now. Core's.
+    int32_t GetLoadoutIndexForBot(bool bInitialSpawn, uint8_t TeamIndex, const AFortGameStateAthena* GameState) const;
+    // The weapons among a loadout's items, grenades included. Core's.
+    TArray<UFortWeaponItemDefinition*> GetLoadoutWeapons(int32_t LoadoutIndex) const;
+    // The ammo among them, with how much of each. Core's.
+    TArray<UFortAmmoItemDefinition*> GetLoadoutAmmo(int32_t LoadoutIndex, TArray<int32_t>& OutCounts) const;
+
+    // 13.40's Knockout: Shuffle (Playlist_Mira, _Duos): one of the enabled loadouts for everyone, another each round.
+    DefineUStructProperty(FScalableFloat, bSelectRandomLoadoutForAll)
+    DefineUStructProperty(FScalableFloat, bSelectRandomLoadoutPerPlayer)
+    DefineUStructProperty(FScalableFloat, bNoRepeat)
+    // 14.00: AI that isn't one of the match's players gets no loadout (Joy Ride's passengers).
+    DefineUStructProperty(FScalableFloat, bRunForAthenaGameParticipantsOnly)
+    bool RunsForAthenaGameParticipantsOnly() const { return Member_bRunForAthenaGameParticipantsOnly.IsAvailable() && bRunForAthenaGameParticipantsOnly.GetValueAtLevel(0.0f) != 0.0f; }
+    // A TMap<AFortPlayerControllerAthena*, FInventoryOverrideLoadoutRandomization>.
+    DefineUProperty(FScriptMap, LoadoutRandomizationPerPlayer)
+    // From 14.00, a TMap<AFortPlayerControllerAthena*, int32>: the loadout each player got under bSelectRandomLoadoutPerPlayer with
+    // bSelectRandomLoadoutOnce. GetInventoryOverride's own (0x20BA2A0).
+    DefineUProperty(FScriptMap, LoadoutIndexMap)
+    DefineUProperty(TArray<EFortItemType>, ItemTypesToRemoveOnReset)
+    static bool HasLoadoutRandomization();
+
+    static void HookNatives();
+    // Core's: another loadout for everyone, where the mutator picks one at random (bSelectRandomLoadoutForAll).
+    void SelectRandomLoadoutForAll();
+    static bool HasItemTypesToRemoveOnReset() { return Member_ItemTypesToRemoveOnReset.IsAvailable(); }
+    // 14.10: what the last round's loadout and the new one share stays with the player.
+    DefineUStructProperty(FScalableFloat, bKeepUnchangedItemsOnReset)
+    bool KeepsUnchangedItemsOnReset() const { return Member_bKeepUnchangedItemsOnReset.IsAvailable() && bKeepUnchangedItemsOnReset.GetValueAtLevel(0.0f) != 0.0f; }
+
+private:
+    // Unreflected; 21.40's names. RandomLoadoutIndexForAll is right before LoadoutRandomizationPerPlayer (13.40 +0x388,
+    // 21.40 +0x5A8). LoadoutRandomizationForAll is the class's last member, on 13.40 right after that map (+0x3E0), on
+    // 14.00 right after LoadoutIndexMap (+0x450).
+    int32_t& GetRandomLoadoutIndexForAll() const;
+    static int32_t GetLoadoutRandomizationForAllOffset();
+    FInventoryOverrideLoadoutRandomization& GetLoadoutRandomizationForAll() const;
+    // GetRandomEnabledLoadout for its two intact callers.
+    static int32_t GetRandomEnabledLoadout(AFortAthenaMutator_InventoryOverride* This, const AController* Controller);
+    static inline int32_t (*GetRandomEnabledLoadoutOG)(AFortAthenaMutator_InventoryOverride* This, const AController* Controller) = nullptr;
 };
 
 // One of the items AFortAthenaMutator_ItemDropOnDeath leaves where a player died.
@@ -290,6 +377,44 @@ struct FGravityMovementData
     float JumpHorizontalVelocityOverride = 0.0f;
 };
 static_assert(sizeof(FGravityMovementData) == 0x14);
+
+// Fortnitemares' game difficulty (GameplayMod_DeimosDifficultySolo and its siblings: 1 Solo, 2 Duo, 3 Squad, 4 50v50): how many
+// spawn points a rift's Fiends get (Deimos_AIDirectorSpawnBudgetCurves, PvP_Deimos_ActiveThreat_All_MaxSpawnPoints: 5 at the
+// default 0, then 6, 8 and 10).
+class AFortAthenaMutator_GameDifficulty : public AFortAthenaMutator
+{
+    DefineUnrealClass(AFortAthenaMutator_GameDifficulty, FortniteGame)
+
+public:
+    // 21.40's FortGameStateAthena_OnMutatorAdded (7.40 slot 0xDB, 0xE00740, intact): sets the game state's difficulty to
+    // GameDifficultyOverride. Returns the slot's answer, 0 where the build has no slot.
+    uint8_t FortGameStateAthena_OnMutatorAdded(AFortGameStateAthena& GameState);
+};
+
+// Who builds in a volume or match: the island setting "Allow Building" (from 11.20; bBlockBuilding before).
+class AFortAthenaMutator_BlockBuilding : public AFortAthenaMutator
+{
+    DefineUnrealClass(AFortAthenaMutator_BlockBuilding, FortniteGame)
+
+public:
+    // None 0, BuildingsOnly 1, TrapsOnly 2, All 3 (the constructor's).
+    DefineUProperty(uint8_t, AllowBuilding)
+    static ptrdiff_t AllowBuildingOffset() { return StaticClass() && Member_AllowBuilding.IsAvailable() ? Member_AllowBuilding.GetOffsetChecked() : -1; }
+};
+
+// How much damage the environment takes (Party Royale's EnvironmentalDamageMutator, 13.00 to 13.20: DamageMultiplier 0).
+class AFortAthenaMutator_EnvironmentalDamage : public AFortAthenaMutator
+{
+    DefineUnrealClass(AFortAthenaMutator_EnvironmentalDamage, FortniteGame)
+
+public:
+    DefineUProperty(float, DamageMultiplier)
+    // 21.40's OnGameModeMutatorRegistered (12.61 slot 0xC5, 0x1ACC690, intact), a virtual of AFortGameplayMutator, which Core
+    // doesn't declare: with DamageMultiplier 0 it sets the game state's bEnvironmentDamageBlocked (21.40's name, not
+    // reflected). Its one reader skips a vehicle breaking what it drives into (12.61 0x1A6C9E0). Nothing where the build has
+    // no slot.
+    void OnGameModeMutatorRegistered();
+};
 
 // The playlist's low gravity (6.01 on; 7.30's One Shot, Playlist_Low_Squads: ModifierDefinition_Low's Mutator_Low_C,
 // CustomGravityData { 0.377, 0.75, 896, 550, 1100 }). The game state asks it for the gravity a new pawn gets.

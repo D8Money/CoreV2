@@ -78,6 +78,10 @@ static const FUniqueNetIdRepl* UniqueIdOf(AFortPlayerControllerAthena* Controlle
 // state, not Epic's: at file scope.
 static bool bServerLoadPlotForPortalRestored = false;
 
+// Core's HandleClientExitVolume, added to the class by HookCreativeVTables (null where the build has no
+// ClientAlertLeaveIsland or no OnClientExitVolume).
+static UFunction* ClientExitVolumeHandler = nullptr;
+
 static void LoadLastUsedPlotIntoPortal(AFortPlayerControllerAthena* PlayerController);
 static int32_t RemoveDroppableInventory(AFortPlayerControllerAthena* PlayerController, bool bKeepResources);
 static bool StopCreativeFlight(AFortPlayerControllerAthena* PlayerController);
@@ -578,6 +582,24 @@ static void LoadPlotForPortal(AFortPlayerControllerAthena* PlayerController, AFo
     }
 }
 
+// The plot the player last used. LastUsedCreativeIsland holds it up to 10.40; the controller of 11.31 and later has none, so
+// there it is the creative profile's last_used_plot, which SetLastUsedCreativePlot's answer brings up to date (#1246).
+static FString GetLastUsedCreativePlot(const AFortPlayerControllerAthena* PlayerController)
+{
+    if (AFortPlayerControllerAthena::HasLastUsedCreativeIsland())
+    {
+        return PlayerController->LastUsedCreativeIsland;
+    }
+    FString LastUsed;
+    UMcpProfile* const Profile = PlayerController->GetCreativeProfile();
+    const TSharedPtr<FJsonValue, ESPMode::Fast> LastUsedStat = Profile ? Profile->GetStat(FString(L"last_used_plot")) : nullptr;
+    if (LastUsedStat.IsValid())
+    {
+        LastUsedStat->TryGetString(LastUsed);
+    }
+    return LastUsed;
+}
+
 bool AFortPlayerControllerAthena::ServerLoadPlotForPortal_Validate(AFortAthenaCreativePortal* Portal, const FString& PlotItemId)
 {
 #if WITH_SERVER_CODE
@@ -633,14 +655,17 @@ void AFortPlayerControllerAthena::ServerLoadPlotForPortal_Implementation(AFortAt
     // 0x1608550), unless it already is (FString's case-insensitive compare); the plot item's id is its GetInstanceId
     // (slot 0x83).
     const FString ItemId = PlotItem->GetItemId();
-    if (Member_LastUsedCreativeIsland.IsAvailable() && _wcsicmp(*static_cast<FString&>(LastUsedCreativeIsland), *ItemId) != 0)
+    if (!GetLastUsedCreativePlot(this).Equals(ItemId, ESearchCase::IgnoreCase))
     {
         UFortMcpProfileCreative* CreativeProfile = Cast<UFortMcpProfileCreative>(static_cast<UObject*>(Profile));
         if (!CreativeProfile || !CreativeProfile->SetLastUsedCreativePlot(ItemId))
         {
             UE_LOG(LogFortCreative, Warning, TEXT("Creative: %s's last used island isn't saved to their profile: UFortMcpProfileCreative::SetLastUsedCreativePlot wasn't found"), *PlayerNameOf(this));
         }
-        LastUsedCreativeIsland = ItemId;
+        if (Member_LastUsedCreativeIsland.IsAvailable())
+        {
+            LastUsedCreativeIsland = ItemId;
+        }
     }
     UE_LOG(LogFortCreative, Log, TEXT("Creative: %s loads their island %s into %s"), *PlayerNameOf(this), *ItemId, *Portal->GetName());
 #endif
@@ -821,21 +846,29 @@ static void LoadLastUsedPlotIntoPortal(AFortPlayerControllerAthena* PlayerContro
     AFortAthenaCreativePortal* Portal = PlayerController->GetOwnedPortal();
     AFortVolume* Volume = Portal ? static_cast<AFortVolume*>(Portal->LinkedVolume) : nullptr;
     UFortLevelSaveComponent* SaveComponent = UFortLevelSaveComponent::GetForVolume(reinterpret_cast<AActor*>(Volume));
-    if (!Portal || (SaveComponent && static_cast<UFortCreativeRealEstatePlotItem*>(SaveComponent->LoadedPlot)))
+    // A code's island has no plot, but it is what its owner picked: a change to their islands meanwhile leaves it.
+    if (!Portal || Portal->HasIslandFromMnemonic() || (SaveComponent && static_cast<UFortCreativeRealEstatePlotItem*>(SaveComponent->LoadedPlot)))
     {
         return;
     }
-    FString PlotItemId = AFortPlayerControllerAthena::HasLastUsedCreativeIsland() ? static_cast<FString>(PlayerController->LastUsedCreativeIsland) : FString();
-    if (PlotItemId.IsEmpty() && AFortPlayerControllerAthena::HasCreativeIslands())
+    const FString LastUsed = GetLastUsedCreativePlot(PlayerController);
+    FString PlotItemId = LastUsed;
+    if (AFortPlayerControllerAthena::HasCreativeIslands())
     {
+        // The last used one may have been deleted since, or be gone.
         TStructArray<FCreativeIslandData>& Islands = PlayerController->CreativeIslands;
-        for (int32_t Index = 0; Index < Islands.Num() && PlotItemId.IsEmpty(); ++Index)
+        FString First;
+        bool bLastUsedIsIsland = false;
+        for (int32_t Index = 0; Index < Islands.Num(); ++Index)
         {
+            const FString Id = Islands[Index].McpId;
             if (!Islands[Index].bIsDeleted)
             {
-                PlotItemId = Islands[Index].McpId;
+                First = First.IsEmpty() ? Id : First;
+                bLastUsedIsIsland |= Id.Equals(LastUsed, ESearchCase::IgnoreCase);
             }
         }
+        PlotItemId = bLastUsedIsIsland ? LastUsed : First;
     }
     if (PlotItemId.IsEmpty())
     {
@@ -843,7 +876,7 @@ static void LoadLastUsedPlotIntoPortal(AFortPlayerControllerAthena* PlayerContro
         return;
     }
     UE_LOG(LogFortCreative, Log, TEXT("Creative: %s's %s island %s loads into their rift"), *PlayerNameOf(PlayerController),
-        AFortPlayerControllerAthena::HasLastUsedCreativeIsland() && !static_cast<FString>(PlayerController->LastUsedCreativeIsland).IsEmpty() ? L"last used" : L"first", *PlotItemId);
+        !LastUsed.IsEmpty() && PlotItemId == LastUsed ? L"last used" : L"first", *PlotItemId);
     LoadPlotForPortal(PlayerController, Portal, PlotItemId);
 #endif
 }
@@ -883,6 +916,12 @@ AFortVolume* AFortPlayerControllerAthena::GetCreativeVolume()
 static bool TeleportPawnTo(AFortPlayerControllerAthena* PlayerController, const FVector& Location, const FRotator& Rotation, const wchar_t* Where)
 {
     AActor* Pawn = reinterpret_cast<AActor*>(PlayerController->GetPawn());
+    // On foot: TeleportTo leaves the pawn in its seat, still the vehicle's driver (see LeaveVehicle, FortMinigame.cpp).
+    AFortPlayerPawn* const PlayerPawn = Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(Pawn));
+    if (PlayerPawn && PlayerPawn->GetVehicleActor())
+    {
+        PlayerPawn->ServerOnExitVehicle();
+    }
     const bool bMoved = Pawn && Pawn->TeleportTo(Location, Rotation);
     UE_LOG(LogFortCreative, Log, TEXT("Creative: %s %s %s (%.0f, %.0f, %.0f)"), *PlayerNameOf(PlayerController), bMoved ? L"goes to" : L"couldn't go to", Where, Location.X, Location.Y, Location.Z);
     return bMoved;
@@ -907,6 +946,38 @@ void AFortPlayerControllerAthena::ClientStartRespawnPreparation(const FVector& R
         Params.Set(L"HUDReasonText", HUDReasonText);
     }
     Params.Call(this);
+}
+
+bool AFortPlayerControllerAthena::UpdateRespawnPlace(const FVector& Location, const FRotator& Rotation)
+{
+#if WITH_SERVER_CODE
+    AFortPlayerStateAthena* const AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(reinterpret_cast<AController*>(this)->PlayerState)));
+    AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(this);
+    if (!AthenaState || !GameMode || !AFortPlayerStateAthena::HasRespawnData() || !FindStaticFunction_ServerSetRespawnData() || !FindStaticFunction_ClientStartRespawnPreparation())
+    {
+        return false;
+    }
+    if (AFortPlayerStateAthena::HasSetDeathInfo() && FDeathInfo::HasInitialized() && !AthenaState->DeathInfo.bInitialized)
+    {
+        return false;
+    }
+    FFortRespawnData& RespawnData = AthenaState->RespawnData;
+    if (!RespawnData.bRespawnDataAvailable || (RespawnData.bClientIsReady && RespawnData.bServerIsReady) || !GameMode->IsRespawningAllowed(AthenaState))
+    {
+        return false;
+    }
+    const float CameraDistance = FFortRespawnData::HasRespawnCameraDistance() ? static_cast<float>(RespawnData.RespawnCameraDistance) : 0.0f;
+    Reflection::FParams SetData(FindStaticFunction_ServerSetRespawnData(), true);
+    if (!SetData.Set(L"RespawnLoc", Location) || !SetData.Set(L"RespawnRot", Rotation) || !SetData.Set(L"RespawnCameraDist", CameraDistance))
+    {
+        return false;
+    }
+    SetData.Call(this);
+    ClientStartRespawnPreparation(Location, Rotation, CameraDistance, FName(), HasClientRespawnText() ? static_cast<const FText&>(ClientRespawnText) : FText());
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool AFortPlayerControllerAthena::StartDelayedTeleport(const FVector& Location, const FRotator& Rotation, const wchar_t* CameraBehavior, const FText* HUDReasonText)
@@ -1049,42 +1120,15 @@ void AFortPlayerControllerAthena::PostLobbyIslandTeleport(AFortPlayerPawn* Playe
     // pawn's overlap with the island ends) and the link only without one, so a recount before the move still counted
     // the player and the island's rift kept "1/x" with nobody on it. 7.x count the link alone.
     SetCreativePlotLinkedVolume(nullptr);
-    // #844 (10.40): an island's game HUD (its start button, a published island's creator) stayed up in the hub. The
-    // client's HUD reads its island from the manager's VolumeActivePlayers (GetMinigame -> GetMinigameForPlayerState,
-    // 10.40 0x14277A0), and the island's game drops the player through the manager's own exit (HandleActorExitedVolume
-    // 0x142C7C0 -> OnClientExitVolume -> UFortMinigameVolumeComponent::OnClientExitVolume 0x1768C40 ->
-    // AFortMinigame::NativeExitedVolumeEvent 0x1736E60 -> RemoveMinigamePlayer 0x17403C0), which comes after the move
-    // (the volume's overlap end, #803). Whether the manager still has the player on an island once that has had time
-    // says which side keeps the HUD up.
-    if (UWorld* World = GetWorld(); World && AFortVolumeManager::FindStaticFunction_GetVolumeForPlayerState())
+    // The published island's start panel (#844, #485) goes with ClientAlertLeaveIsland, at the manager's exit
+    // (HandleClientExitVolume): the overlap end comes after this move. A build without the manager's event gets it here.
+    if (!ClientExitVolumeHandler)
     {
-        const TWeakObjectPtr<AFortPlayerControllerAthena> WeakThis(this);
-        FTimerHandle Handle;
-        World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakThis]()
-        {
-            AFortPlayerControllerAthena* Controller = WeakThis.Get();
-            APlayerState* State = Controller ? static_cast<APlayerState*>(reinterpret_cast<AController*>(Controller)->PlayerState) : nullptr;
-            AFortVolumeManager* Manager = State ? AFortVolumeManager::Get(Controller) : nullptr;
-            AFortVolume* Island = Manager ? Manager->GetVolumeForPlayerState(State) : nullptr;
-            // The hub is a volume of its own (10.40's FortVolumeActor_Hub_2): being in it is where the player should be.
-            APawn* HubPawn = Controller->GetPawn();
-            AFortVolume* Here = Island && HubPawn ? Manager->GetVolumeForLocation(reinterpret_cast<AActor*>(HubPawn)->GetTransform().GetLocation()) : nullptr;
-            if (Island && Island != Here)
-            {
-                UE_LOG(LogFortCreative, Warning, TEXT("Creative: %s is in the hub, but the volume manager still has them on the island %s (its game's HUD stays up)"), *PlayerNameOf(Controller),
-                    *Island->GetName());
-            }
-            else if (State)
-            {
-                // The island's exit reached the manager (#844's 2026-12-02 log: no warning, so the server had taken
-                // the player out of the island's VolumeActivePlayers; WillPlayerRemainInVolume didn't hold the exit).
-                UE_LOG(LogFortCreative, Log, TEXT("Creative: %s is in the hub, and the volume manager has them in %s"), *PlayerNameOf(Controller),
-                    Island ? *Island->GetName() : L"no volume");
-            }
-        }), 3.0f, false);
+        ClientAlertLeaveIsland();
     }
     // The same pawn arrives, where Epic's stripped trip would have given a new one: no island speed or flight in the hub.
     ResetCreativeMovementState();
+    RemoveMutatorZoneEffects();
     // What they picked up or took from the Creative inventory stays on the island (#499): a game's end resets its
     // players (AFortMinigame::ClearPlayerInventory), but a player who leaves for the hub, during a game or outside one,
     // isn't one of its players any more. 7.20 strips both this function and ClearDroppableItems, and nothing in the image
@@ -1403,6 +1447,31 @@ void AFortPlayerControllerAthena::ResetCreativeMovementState()
 #endif
 }
 
+void AFortPlayerControllerAthena::RemoveMutatorZoneEffects()
+{
+#if WITH_SERVER_CODE
+    // The Mutator Zone (Device_Floor_NoWeaponZone and its wall and ceiling) puts GE_Device_MutatorZone_NoWeapon and
+    // _NoBuilding (Infinite, stacking) on a player inside. Its end overlap takes one stack off, and only from a player its
+    // team and class options still take (14.20: Affects Target, then the use restriction's State Checks): one who has their
+    // team from before the game back, or has left the game, keeps both. A new pawn doesn't lose them either: they are on
+    // the player state's ability system.
+    AFortPlayerState* FortPlayerState = Cast<AFortPlayerState>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(reinterpret_cast<AController*>(this)->PlayerState)));
+    UAbilitySystemComponent* AbilitySystem = Role == ROLE_Authority && FortPlayerState && UAbilitySystemComponent::FindStaticFunction_RemoveActiveEffectsWithTags()
+        ? static_cast<UAbilitySystemComponent*>(FortPlayerState->AbilitySystemComponent) : nullptr;
+    const FName ZoneTag(L"GameplayEffect.Trap.MutatorZone", FNAME_Find);
+    if (!AbilitySystem || ZoneTag.IsNone())
+    {
+        return;
+    }
+    FGameplayTagContainer Tags;
+    Tags.AddTag(FGameplayTag(ZoneTag));
+    if (const int32_t Removed = AbilitySystem->RemoveActiveEffectsWithTags(Tags))
+    {
+        UE_LOG(LogFortCreative, Log, TEXT("Creative: %s loses %d effects of a Mutator Zone"), *PlayerNameOf(this), Removed);
+    }
+#endif
+}
+
 // Whether the pawn is in MOVE_Flying, as Creative flight (StartFly) puts it.
 static bool IsCreativeFlying(AFortPlayerControllerAthena* PlayerController)
 {
@@ -1466,8 +1535,8 @@ void AFortPlayerControllerAthena::OnVerifyAllowedToFly()
         }
         return;
     }
-    UObject* const Globals = GEngine->GameSingleton;
-    const float Interval = Globals && Globals->IsA(UFortGlobals::StaticClass()) ? static_cast<UFortGlobals*>(Globals)->FlyVerificationInterval : 0.0f;
+    const UFortGlobals* const Globals = UFortGlobals::Get();
+    const float Interval = Globals ? Globals->FlyVerificationInterval : 0.0f;
     UWorld* const World = Interval > 0.0f ? GetWorld() : nullptr;
     if (World)
     {
@@ -1634,6 +1703,17 @@ bool AFortPlayerControllerAthena::IsCreativeModeEnabledOnServer()
     return Params.Call(this) && Params.Take<bool>(L"ReturnValue");
 }
 
+bool AFortPlayerControllerAthena::CanPlayerCreateInCurrentVolume()
+{
+    UFunction* const Function = FindStaticFunction_CanPlayerCreateInCurrentVolume();
+    if (!Function)
+    {
+        return true;
+    }
+    Reflection::FParams Params(Function, true);
+    return Params.Call(this) && Params.Take<bool>(L"ReturnValue");
+}
+
 void AFortPlayerControllerAthena::HandleCreativeModeEnabledChanged(bool bIsEnabled)
 {
 #if WITH_SERVER_CODE
@@ -1655,18 +1735,7 @@ void AFortPlayerControllerAthena::HandleCreativeModeEnabledChanged(bool bIsEnabl
         // As 8.51's RevokeItem (K2_RemoveItemFromPlayer, all of them, forced).
         if (UFortWorldItemDefinition* Phone = GetCreativeMoveToolItemDefinition(PhoneReference))
         {
-            const auto HeldWeaponName = [this]()
-            {
-                AFortPawn* Pawn = Cast<AFortPawn>(GetPawn());
-                AFortWeapon* Held = Pawn && AFortPawn::HasCurrentWeapon() ? static_cast<AFortWeapon*>(Pawn->CurrentWeapon) : nullptr;
-                return GetNameSafe(Held);
-            };
-            const auto HeldBefore = HeldWeaponName();
             UFortKismetLibrary::K2_RemoveItemFromPlayer(this, Phone, -1, true);
-            AFortInventory* Inventory = WorldInventory;
-            UE_LOG(LogFortCreative, Log, TEXT("Creative: %s may no longer edit here: after revoking %s, phone in server inventory: %s; equipped weapon %s -> %s"),
-                *PlayerNameOf(this), *Phone->GetName(), Inventory ? (HasCreativePhone(Inventory, Phone) ? L"yes" : L"no") : L"no inventory",
-                *HeldBefore, *HeldWeaponName());
         }
         else
         {
@@ -1702,6 +1771,11 @@ void AFortPlayerControllerAthena::BindCreativeModeEnabledChanged(AFortPlayerCont
     {
         FMulticastScriptDelegate& Changed = Controller->OnCreativeModeEnabledChangedDelegate;
         Changed.AddUniqueDynamic(Controller, CreativeModeEnabledChangedHandler->GetFName());
+    }
+    if (AFortVolumeManager* Manager = Controller && ClientExitVolumeHandler ? AFortVolumeManager::Get(Controller) : nullptr)
+    {
+        FMulticastScriptDelegate& Exited = Manager->OnClientExitVolume;
+        Exited.AddUniqueDynamic(Controller, ClientExitVolumeHandler->GetFName());
     }
     // 12.00: what Athena_PlayerController's BeginPlay bound to PermissionsChanged up to 11.50, and its volume events.
     if (Controller && CreativePermissionsChangedHandler && ClientVolumeChangedHandler)
@@ -1807,6 +1881,59 @@ DEFINE_FUNCTION(AFortPlayerControllerAthena::execHandleClientVolumeChanged)
     P_NATIVE_END;
 }
 
+void AFortPlayerControllerAthena::ClientAlertLeaveIsland()
+{
+    if (UFunction* Function = FindStaticFunction_ClientAlertLeaveIsland())
+    {
+        Reflection::FParams Params(Function);
+        Params.Call(this);
+    }
+}
+
+void AFortPlayerControllerAthena::HandleClientExitVolume(APlayerState* Client, AFortVolume* Volume)
+{
+#if WITH_SERVER_CODE
+    // The published island's start panel (CreativeMiniGameMessage: the island's name, Support a Creator, START GAME) stayed
+    // up in the hub (#844, #485). Its blueprint shows it for an island in its pre-game and takes it down only for the
+    // controller's OnClientLeaveIsland: the hub's own OnClientEnterVolume and InGameLoadScreenChanged find no game and
+    // change nothing. ClientAlertLeaveIsland_Implementation (10.40 0x1231BB0) broadcasts it; the RPC's sender is compiled
+    // out (10.40: only the static initialiser reads its FName). Best guess at Epic's place: the manager taking the player
+    // off the island. Not with the move: the client still counts the player on the island as its travel screen goes, and
+    // InGameLoadScreenChanged would show the panel again.
+    // The manager broadcasts every player's exits. A player linked to another volume is on their way onto that island
+    // (FinishTeleportToLinkedVolume), whose panel must stay.
+    AFortVolume* const Linked = CreativePlotLinkedVolume;
+    if (Role != ROLE_Authority || !Client || Client != static_cast<APlayerState*>(reinterpret_cast<AController*>(this)->PlayerState) || (Linked && Linked != Volume))
+    {
+        return;
+    }
+    // Still linked to this island: the move to the hub unlinks after its overlap end, but an elimination can also end the
+    // overlap (WillPlayerRemainInVolume, 10.40 0x143C0C0, only holds the player with RespawnData or the minigame's word),
+    // and that player comes back on the island.
+    if (Linked)
+    {
+        AFortPawn* const Pawn = MyFortPawn;
+        AFortVolumeManager* const Manager = AFortVolumeManager::Get(reinterpret_cast<UObject*>(this));
+        if (!Pawn || Pawn->bIsDying || (Manager && Manager->GetVolumeForLocation(reinterpret_cast<AActor*>(Pawn)->GetTransform().Translation) == Volume))
+        {
+            return;
+        }
+    }
+    ClientAlertLeaveIsland();
+    UE_LOG(LogFortCreative, Log, TEXT("Creative: %s has left %s (ClientAlertLeaveIsland)"), *PlayerNameOf(this), Volume ? *Volume->GetName() : L"their island");
+#endif
+}
+
+DEFINE_FUNCTION(AFortPlayerControllerAthena::execHandleClientExitVolume)
+{
+    P_GET_OBJECT(APlayerState, Z_Param_Client);
+    P_GET_OBJECT(AFortVolume, Z_Param_Volume);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortPlayerControllerAthena*>(Context)->HandleClientExitVolume(Z_Param_Client, Z_Param_Volume);
+    P_NATIVE_END;
+}
+
 void AFortPlayerControllerAthena::ClientCycleQuickBarToCreativeItem(const FGuid& CreativeItemGuid, const UFortWorldItemDefinition* CreativeItemDef)
 {
     Reflection::FParams Params(FindStaticFunction_ClientCycleQuickBarToCreativeItem(), true);
@@ -1816,7 +1943,22 @@ void AFortPlayerControllerAthena::ClientCycleQuickBarToCreativeItem(const FGuid&
     }
 }
 
-void AFortPlayerControllerAthena::ServerGiveCreativeItem_Implementation(const FFortItemEntry& CreativeItem)
+#if WITH_SERVER_CODE
+// The hub's volume carries bCuratedHub on its level save (10.40+); before it, a player in the hub has no island link.
+static bool IsInCreativeHub(AFortPlayerControllerAthena* PlayerController)
+{
+    if (!UFortLevelSaveComponent::HasCuratedHub())
+    {
+        return AFortPlayerControllerAthena::HasOwnedPortal() && !static_cast<AFortVolume*>(PlayerController->CreativePlotLinkedVolume);
+    }
+    AFortVolumeManager* const VolumeManager = AFortVolumeManager::Get(PlayerController);
+    AFortVolume* const Volume = VolumeManager ? VolumeManager->GetVolumeForPlayerState(static_cast<APlayerState*>(PlayerController->PlayerState)) : nullptr;
+    const UFortLevelSaveComponent* const LevelSave = Volume ? UFortLevelSaveComponent::GetForVolume(reinterpret_cast<AActor*>(Volume)) : nullptr;
+    return LevelSave && LevelSave->bCuratedHub;
+}
+#endif
+
+void AFortPlayerControllerAthena::ServerGiveCreativeItem_Implementation(const FFortItemEntry& CreativeItem, const FGuid& ItemToRemoveGuid)
 {
 #if WITH_SERVER_CODE
     // The Creative inventory's pick (UFortCreativeItemListMenu): the item goes into the player's inventory and their
@@ -1828,6 +1970,20 @@ void AFortPlayerControllerAthena::ServerGiveCreativeItem_Implementation(const FF
         UE_LOG(LogFortCreative, Warning, TEXT("Creative: %s's ServerGiveCreativeItem refused (%s)"), *PlayerNameOf(this), !Definition ? L"no world item definition" : !Inventory ? L"no inventory" : L"not a Creative match");
         return;
     }
+    // Best guess: every build has this body compiled out. ServerSpawnCreativeSupplyDrop_Implementation (14.20 0x20A4470,
+    // intact), the same menu's other request, asks this of the sender.
+    // Epic's check would refuse in the hub too; Core still gives there, as it isn't known whether a client can open the menu.
+    if (!CanPlayerCreateInCurrentVolume() && !IsInCreativeHub(this))
+    {
+        UE_LOG(LogFortCreative, Log, TEXT("Creative: %s's ServerGiveCreativeItem refused: they may not edit this island"), *PlayerNameOf(this));
+        return;
+    }
+    // 13.40: the item the player swaps for this one, with their inventory full. Removed first, so its slot is free.
+    if (ItemToRemoveGuid.IsValid())
+    {
+        const bool bRemoved = RemoveInventoryItem(ItemToRemoveGuid, -1, true, true);
+        UE_LOG(LogFortCreative, Log, TEXT("Creative: %s swaps an item for %s (%s)"), *PlayerNameOf(this), *Definition->GetName(), bRemoved ? L"removed" : L"not in their inventory");
+    }
     UScriptStruct* EntryStruct = FFortItemEntry::StaticStruct();
     TArray<uint8_t> Storage;
     Storage.AddZeroed(static_cast<int32_t>(EntryStruct->GetStructureSize()));
@@ -1835,6 +1991,8 @@ void AFortPlayerControllerAthena::ServerGiveCreativeItem_Implementation(const FF
     EntryStruct->InitializeStruct(Entry);
     EntryStruct->CopyScriptStruct(Entry, &CreativeItem);
     const int32_t Count = FMath::Max<int32_t>(1, Entry->Count);
+    // The entry is the client's: a new gadget starts at its own charges, not at any the client names.
+    Entry->RemoveStateValue(EFortItemEntryState::GetGenericAttributeValueSet());
     // A weapon comes loaded, as Battle Royale's loot does.
     if (Entry->LoadedAmmo <= 0)
     {
@@ -1899,6 +2057,13 @@ void AFortPlayerControllerAthena::ResetMyCurrentCreativePlot_Implementation()
         return;
     }
     Manager->ResetVolumeAndLevelRecord(Volume, reinterpret_cast<AFortPlayerController*>(this));
+    // After the reset's own steps: its new record has no settings machine when the island's playset has no record, and the
+    // GAME and UI tabs then changed nothing until the island was loaded again.
+    if (UAsyncTaskQueue* const Queue = UAsyncTaskQueue::IsAvailable() ? Volume->GetTaskQueue() : nullptr)
+    {
+        Queue->Add(SaveComponent, UAsyncTaskQueue::FAsyncTaskDelegate::CreateUObject(SaveComponent, &UFortLevelSaveComponent::RestoreSettingsMachineAsync));
+        Queue->Start();
+    }
     UE_LOG(LogFortCreative, Log, TEXT("Creative: %s resets their island %s"), *PlayerNameOf(this), *Volume->GetName());
 #endif
 }
@@ -2089,18 +2254,18 @@ void AFortPlayerControllerAthena::ServerCreativeSetFlightSprint_Implementation(b
 // normal). Only the sender's own pawn counts: each client also predicts hits by other players' pawns, whose own clients
 // send those. ClientPing and ClientBallState are not used: nothing in the build shows how the server rewound with them,
 // and SendClientPhysicsBallStateToServer (slot 0x41C, also empty) is left out for the same reason.
-void AFortPlayerControllerAthena::SendPhysicsBallHitToServer_Implementation(APhysicsObject* PhysicsObject, const float ClientPing, APawn* HittingPawn, const FVector VelocityOfHitter,
+void AFortPlayerControllerAthena::SendPhysicsBallHitToServer_Implementation(AFortPhysicsPawnObject* PhysicsObject, const float ClientPing, APawn* HittingPawn, const FVector VelocityOfHitter,
     const FVector HitNormal, const FTimeStampedPhysicsPawnState& ClientBallState)
 {
 #if WITH_SERVER_CODE
-    if (PhysicsObject && PhysicsObject->IsA(APhysicsObject::StaticClass()) && !PhysicsObject->IsPendingKill() && HittingPawn && HittingPawn == GetPawn())
+    if (PhysicsObject && PhysicsObject->IsA(AFortPhysicsPawnObject::StaticClass()) && !PhysicsObject->IsPendingKill() && HittingPawn && HittingPawn == GetPawn())
     {
         PhysicsObject->ApplyImpulseFromPawnHit(VelocityOfHitter, HitNormal, HittingPawn);
     }
 #endif
 }
 
-void AFortPlayerControllerAthena::SendPhysicsBallHitToServer_ImplementationHK(AFortPlayerControllerAthena* This, APhysicsObject* PhysicsObject, float ClientPing, APawn* HittingPawn,
+void AFortPlayerControllerAthena::SendPhysicsBallHitToServer_ImplementationHK(AFortPlayerControllerAthena* This, AFortPhysicsPawnObject* PhysicsObject, float ClientPing, APawn* HittingPawn,
     const FVector& VelocityOfHitter, const FVector& HitNormal, const FTimeStampedPhysicsPawnState& ClientBallState)
 {
     This->SendPhysicsBallHitToServer_Implementation(PhysicsObject, ClientPing, HittingPawn, VelocityOfHitter, HitNormal, ClientBallState);
@@ -2131,9 +2296,11 @@ void AFortPlayerControllerAthena::ServerToggleAutoRestartMinigame_Implementation
     This->ServerToggleAutoRestartMinigame_Implementation();
 }
 
-void AFortPlayerControllerAthena::ServerGiveCreativeItem_ImplementationHK(AFortPlayerControllerAthena* This, const FFortItemEntry& CreativeItem)
+void AFortPlayerControllerAthena::ServerGiveCreativeItem_ImplementationHK(AFortPlayerControllerAthena* This, const FFortItemEntry& CreativeItem, const FGuid& ItemToRemoveGuid)
 {
-    This->ServerGiveCreativeItem_Implementation(CreativeItem);
+    // Before 13.40 the RPC has the one parameter, and r8 holds whatever the exec left there.
+    static const bool bHasItemToRemove = FindStaticFunction_ServerGiveCreativeItem()->FindPropertyByName(FName(L"ItemToRemoveGuid", FNAME_Find)) != nullptr;
+    This->ServerGiveCreativeItem_Implementation(CreativeItem, bHasItemToRemove ? ItemToRemoveGuid : FGuid());
 }
 
 void AFortPlayerControllerAthena::ServerReloadCreativePlot_ImplementationHK(AFortPlayerControllerAthena* This)
@@ -2251,7 +2418,7 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
     // 9.00: the physics ball's hit (#715). Earlier builds have neither the RPC nor APhysicsObject.
     if (FindStaticFunction_SendPhysicsBallHitToServer())
     {
-        if (APhysicsObject::StaticClass() && APhysicsObject::FindStaticFunction_ApplyImpulseFromPawnHit())
+        if (AFortPhysicsPawnObject::StaticClass() && AFortPhysicsPawnObject::FindStaticFunction_ApplyImpulseFromPawnHit())
         {
             RestoreImplementation(FindStaticFunction_SendPhysicsBallHitToServer(), reinterpret_cast<void*>(&SendPhysicsBallHitToServer_ImplementationHK), L"SendPhysicsBallHitToServer");
         }
@@ -2259,13 +2426,13 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
         // 9.00's hit handler (0x11333A0) only fires OnCollisionHitClient/Server, queues a player pawn's FHitData (+0x7B0)
         // on the server and sends this RPC from the client, and its tick (0x115B330) has no impulse queue. What the
         // stripped _Implementation did with the queued hit and ClientBallState isn't left anywhere in the build.
-        else if (APhysicsObject::StaticClass() && !APhysicsObject::StaticClass()->FindFunctionByName(FName(L"ApplyPredictedImpulseFromPawnHitClient", FNAME_Find)))
+        else if (AFortPhysicsPawnObject::StaticClass() && !AFortPhysicsPawnObject::StaticClass()->FindFunctionByName(FName(L"ApplyPredictedImpulseFromPawnHitClient", FNAME_Find)))
         {
             UE_LOG(LogFortCreative, Log, TEXT("Finder: SendPhysicsBallHitToServer_Implementation not restored: this build's physics objects have no ApplyImpulseFromPawnHit (9.20+), and the stripped body isn't recoverable"));
         }
         else
         {
-            UE_LOG(LogFortCreative, Error, TEXT("Finder: APhysicsObject::ApplyImpulseFromPawnHit wasn't found, so pushed Creative balls stay still on the server"));
+            UE_LOG(LogFortCreative, Error, TEXT("Finder: AFortPhysicsPawnObject::ApplyImpulseFromPawnHit wasn't found, so pushed Creative balls stay still on the server"));
         }
     }
 
@@ -2273,6 +2440,16 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
     AFortCreativeMoveTool::RestoreStrippedServerFunctions();
     // 9.40: the prefab quickbar's (UCreativeQuickbarComponent).
     UCreativeQuickbarComponent::RestoreStrippedServerFunctions();
+
+    // The island's exit, for ClientAlertLeaveIsland (7.40+; #844).
+    if (FindStaticFunction_ClientAlertLeaveIsland())
+    {
+        UFunction* const ExitSignature = HasOwnedPortal() && AFortVolumeManager::HasClientVolumeEvents() && Finder::ResolveClassFunctionMap()
+            ? AFortVolumeManager::StaticClass()->FindDelegateSignature(L"OnClientExitVolume") : nullptr;
+        ClientExitVolumeHandler = ExitSignature ? StaticClass()->AddNativeFunction(L"HandleClientExitVolume", &execHandleClientExitVolume, ExitSignature) : nullptr;
+        UE_LOG(LogFortCreative, Log, TEXT("Finder: AFortPlayerControllerAthena::ClientAlertLeaveIsland is sent %s"), ClientExitVolumeHandler ? L"at the volume manager's OnClientExitVolume"
+            : L"with the trip to the hub (no OnClientExitVolume handler)");
+    }
 
     // 9.00 (#658): the phone's grant, which the blueprint left to SetIsCreativeModeEnabled. Earlier builds have no
     // GrantCreativePhoneItemDefLoadedCallback (their blueprint gives the phone).
@@ -2297,10 +2474,9 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
         // 11.10 (CL-9901083) drops AFortPlayerControllerAthena::OnCreativeModeEnabledChanged: the delegate's own signature has
         // the same parameter.
         UFunction* Signature = FindStaticFunction_OnCreativeModeEnabledChanged();
-        const UProperty* const DelegateProperty = Signature ? nullptr : StaticClass()->FindPropertyByName(FName(L"OnCreativeModeEnabledChangedDelegate", FNAME_Find));
-        if (DelegateProperty && DelegateProperty->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty))
+        if (!Signature)
         {
-            Signature = static_cast<const UMulticastDelegateProperty*>(DelegateProperty)->SignatureFunction;
+            Signature = StaticClass()->FindDelegateSignature(L"OnCreativeModeEnabledChangedDelegate");
         }
         if (bStripped && Signature && FindStaticFunction_IsCreativeModeEnabled() && Member_CreativeMoveToolItemDefinition.IsAvailable() && Member_OnCreativeModeEnabledChangedDelegate.IsAvailable())
         {
@@ -2310,15 +2486,8 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
                 Exec - Finder::ImageBase(), CreativeModeEnabledChangedHandler ? L"handled" : L"not handled (no native added)");
             if (NeedsNativeHandlePermissions())
             {
-                const UProperty* const PermissionsProperty = StaticClass()->FindPropertyByName(FName(L"OnCreativePermissionsChanged", FNAME_Find));
-                const UProperty* const ExitProperty = AFortVolumeManager::StaticClass()->FindPropertyByName(FName(L"OnClientExitVolume", FNAME_Find));
-                const auto SignatureOf = [](const UProperty* Property) -> UFunction*
-                {
-                    return Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-                        ? static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction : nullptr;
-                };
-                UFunction* const PermissionsSignature = SignatureOf(PermissionsProperty);
-                UFunction* const ExitSignature = SignatureOf(ExitProperty);
+                UFunction* const PermissionsSignature = StaticClass()->FindDelegateSignature(L"OnCreativePermissionsChanged");
+                UFunction* const ExitSignature = AFortVolumeManager::StaticClass()->FindDelegateSignature(L"OnClientExitVolume");
                 CreativePermissionsChangedHandler = PermissionsSignature ? StaticClass()->AddNativeFunction(L"HandleCreativePermissionsChanged", &execHandleCreativePermissionsChanged, PermissionsSignature) : nullptr;
                 ClientVolumeChangedHandler = ExitSignature ? StaticClass()->AddNativeFunction(L"HandleClientVolumeChanged", &execHandleClientVolumeChanged, ExitSignature) : nullptr;
                 UE_LOG(LogFortCreative, Log, TEXT("Hook AFortPlayerControllerAthena::HandlePermissions: native (no SetIsCreativeModeEnabled UFunction); OnCreativePermissionsChanged %s, volume manager's player events %s"),
@@ -2517,6 +2686,7 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
         }
         // Neither: 7.30 keeps its ESaveOperation from edx (mov r13d, edx), 7.40+ from r8d (mov r12d, r8d) with the
         // buffer in rdx. The 32-bit mov (no REX.W) of an argument register into another tells which.
+        bool bShapeFound = bArgumentByteFound;
         for (int32_t At = 1; !bArgumentByteFound && At + 2 <= 0x40; ++At)
         {
             const uint8_t Rex = (Code[At - 1] & 0xF0) == 0x40 ? Code[At - 1] : 0;
@@ -2529,12 +2699,25 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
             {
                 Natives::UFortLevelSaveComponent_CloudSaveTakesOperation = Source == 2;
                 Natives::UFortLevelSaveComponent_CloudSaveTakesData = Source == 8;
+                bShapeFound = true;
+                // Whether it knows ESaveOperation::CheckIn: 7.40 to 10.40 compare the register with 2 (cmp r12d, 2; 10.40
+                // 0x162C00E), 11.21 and later only with 1.
+                const int32_t Register = ((Code[At + 1] >> 3) & 0x07) | ((Rex & 0x04) << 1);
+                bool bComparesWithTwo = false;
+                for (int32_t Compare = At; Source == 8 && !bComparesWithTwo && Compare < 0x400; ++Compare)
+                {
+                    bComparesWithTwo = Code[Compare] == (Register >= 8 ? 0x41 : 0x40) && Code[Compare + 1] == 0x83 && Code[Compare + 2] == (0xF8 | (Register & 0x07)) && Code[Compare + 3] == 2;
+                }
+                Natives::UFortLevelSaveComponent_CloudSaveKnowsCheckIn = Source == 2 || bComparesWithTwo;
                 break;
             }
         }
         // 7.40+: the record's writer is the call just before the save in its callers (8.20: 0x11EDBAF in the periodic
         // save, 0x11D5001 in EndPlay, both 0x133EC80).
-        if (Natives::UFortLevelSaveComponent_CloudSaveTakesData)
+        // From 12.21 (0x1DD15D0; also 12.50 0x1EC97C0, 12.61 0x1EF3250, 13.00 0x2361800, 13.20 0x23E8C10) the prologue puts
+        // its arguments in their home space instead (mov [rsp+18h], r8d), so neither move is there. The parameters are
+        // still 7.40's, which the same two callers show: they hand it the address of the buffer the writer has just filled.
+        if (Natives::UFortLevelSaveComponent_CloudSaveTakesData || !bShapeFound)
         {
             TMap<uintptr_t, int32_t> Writers;
             for (const uintptr_t Site : Finder::CallsTo(CloudSave, false))
@@ -2550,7 +2733,14 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
                         Previous = Target;
                     }
                 }
-                if (Previous && Site - PreviousSite <= 0x40)
+                bool bPassesBuffer = bShapeFound;
+                for (uintptr_t At = PreviousSite + 5; Previous && !bPassesBuffer && At + 4 <= Site && Site - PreviousSite <= 0x40; ++At)
+                {
+                    // lea rdx, [rbp+x] or [rsp+x]
+                    const auto* Lea = reinterpret_cast<const uint8_t*>(At);
+                    bPassesBuffer = Lea[0] == 0x48 && Lea[1] == 0x8D && (Lea[2] == 0x55 || (Lea[2] == 0x54 && Lea[3] == 0x24));
+                }
+                if (Previous && bPassesBuffer && Site - PreviousSite <= 0x40)
                 {
                     ++Writers.FindOrAdd(Previous);
                 }
@@ -2560,9 +2750,31 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
                 if (Pair.Value >= 2)
                 {
                     Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer = reinterpret_cast<decltype(Natives::ULevelSaveBaseComponent_SaveLevelRecordToBuffer)>(Pair.Key);
+                    Natives::UFortLevelSaveComponent_CloudSaveTakesData = true;
+                    bShapeFound = true;
                     break;
                 }
             }
+        }
+        // mov [rsp+18h], r8d as its first instruction: a 32-bit third argument, so 7.40's, though without the writer
+        // SaveToCloudStorage refuses.
+        constexpr uint8_t ThirdArgumentHome[] = { 0x44, 0x89, 0x44, 0x24, 0x18 };
+        if (!bShapeFound && FMemory::Memcmp(Code, ThirdArgumentHome, sizeof(ThirdArgumentHome)) == 0)
+        {
+            Natives::UFortLevelSaveComponent_CloudSaveTakesData = true;
+            bShapeFound = true;
+        }
+        // An unknown shape isn't called: in another build's it uploads nothing over the island. Before 12.21 (CL-12353830) it
+        // is still called as 7.00's, as not every build there was looked at.
+        if (!bShapeFound)
+        {
+            const bool bCalledAnyway = Packed::Changelist() < 12353830;
+            if (!bCalledAnyway)
+            {
+                Natives::UFortLevelSaveComponent_CloudSave = nullptr;
+            }
+            UE_LOG(LogFortCreative, Error, TEXT("Finder: the parameters of UFortLevelSaveComponent's cloud save 0x%llX aren't known, so %s"), static_cast<uint64_t>(CloudSave - Finder::ImageBase()),
+                bCalledAnyway ? L"it is called as 7.00's and islands may not be saved as their player leaves" : L"islands aren't saved as their player leaves");
         }
         const TMap<uintptr_t, int32_t> NoCounts;
         TSet<uintptr_t> KeyFormatters;
@@ -2758,6 +2970,26 @@ void AFortPlayerControllerAthena::HookCreativeVTables()
                         for (const uint8_t* Next = Code + 7; Next < Code + 0x30 && reinterpret_cast<uintptr_t>(Next) < End; ++Next)
                         {
                             if (*Next == 0xE9)
+                            {
+                                Inner = *reinterpret_cast<const int32_t*>(Code + 3);
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 13.20 (CL-13777676, 0x14751B0, called at 0x14750B5) keeps the holder in r14: "lea rcx, [r14+110h]; ...; jmp"
+                // (0x1475459).
+                for (uintptr_t At = Target; End && At + 12 <= End && Inner < 0; ++At)
+                {
+                    const uint8_t* Code = reinterpret_cast<const uint8_t*>(At);
+                    if ((Code[0] == 0x48 || Code[0] == 0x49) && Code[1] == 0x8D && (Code[2] & 0xF8) == 0x88 && (Code[2] & 7) != 4)
+                    {
+                        for (const uint8_t* Next = Code + 7; Next < Code + 0x30 && reinterpret_cast<uintptr_t>(Next) + 5 <= End; ++Next)
+                        {
+                            // The tail jump leaves the function.
+                            const uintptr_t Jump = reinterpret_cast<uintptr_t>(Next);
+                            const uintptr_t To = *Next == 0xE9 ? Finder::RelativeTarget(Jump, 1, 5) : 0;
+                            if (To && Finder::FunctionStart(To) == To && To != Target)
                             {
                                 Inner = *reinterpret_cast<const int32_t*>(Code + 3);
                                 break;

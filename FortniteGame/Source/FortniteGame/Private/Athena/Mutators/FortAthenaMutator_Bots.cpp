@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "Athena/Mutators/FortAthenaMutator_Bots.h"
+#include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
+#include "Athena/AI/Systems/AthenaAIServiceManager.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlaylistAthena.h"
@@ -22,6 +24,7 @@
 #include "Math/UnrealMathUtility.h"
 #include "ReflectionParams.h"
 #include "Templates/Casts.h"
+#include "TimerManager.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/Class.h"
 #include "UObject/ScriptInterface.h"
@@ -116,6 +119,35 @@ static TArray<UClass*> LoadModifierMutatorClasses(UObject* Modifier)
     return Classes;
 }
 
+// The playlists Epic gave its bots, whose AISettings (14.20: Phoebe_Default_AISettings) name the bots' AI services.
+static constexpr const wchar_t* PhoebePlaylistPaths[] = { L"/Game/Athena/Playlists/Playlist_DefaultSquad.Playlist_DefaultSquad", L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo" };
+
+// From 13.40 the bots' loot is a service the build makes from the game mode's AISettings, the playlist's. A playlist Epic gave
+// no bots names no service (14.20: Team Rumble, Marvel Takeover and Marvel Knockout have no settings, Arena's have none):
+// "Creating 0 AI Services", and the forced bots' UFortAthenaAIBotEvaluator_Loot (its CachedAIServiceLoot null for good) found
+// nothing to loot. The build made the services before Core's bots are settled, so they start here.
+// The services only, not the settings: their goal manager would drive the mode's own creatures (AIGoalManagerBR's sharks and
+// loot gatherers), and nothing of Phoebe's asks it.
+static void StartPhoebeAIServices(AFortGameModeAthena* GameMode, UFortPlaylistAthena* Playlist)
+{
+#if WITH_SERVER_CODE
+    UAthenaAIServiceManager* const Manager = UAthenaAIServiceManager::GetCurrent(GameMode->GetWorld());
+    if (!Manager || !Playlist || !UFortPlaylistAthena::HasAISettings() || static_cast<TArray<UAthenaAIService*>&>(Manager->AIServices).Num() > 0)
+    {
+        return;
+    }
+    UObject* Settings = nullptr;
+    for (const wchar_t* const Path : PhoebePlaylistPaths)
+    {
+        UFortPlaylistAthena* const BotPlaylist = Settings ? nullptr : LoadObject<UFortPlaylistAthena>(nullptr, Path, nullptr, LOAD_NoWarn | LOAD_Quiet);
+        Settings = BotPlaylist ? static_cast<UObject*>(BotPlaylist->AISettings) : Settings;
+    }
+    const bool bStarted = Settings && Manager->StartServices(*Settings);
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s has no bot AI services, the forced bots bring %s's: %d started"), *Playlist->GetName(),
+        Settings ? *Settings->GetName() : L"nobody", bStarted ? static_cast<TArray<UAthenaAIService*>&>(Manager->AIServices).Num() : 0);
+#endif
+}
+
 static void CheckForBotBrainActivation(AFortGameModeAthena* GameMode)
 {
     UObject* const Manager = GameMode ? GameMode->GetServerBotManager() : nullptr;
@@ -179,7 +211,25 @@ void AFortAthenaMutator_Bots::RegisterTables()
         Params.Set(L"InPaths", Paths);
         Params.Call(Registry);
     }
-    UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: the asset registry knows %d of the bots' %d override tables (%d before its scan of them)"), CountKnown(), Tables.Num(), KnownBefore);
+    int32_t Known = CountKnown();
+    int32_t NumLoaded = 0;
+    if (Known == 0)
+    {
+        // 14.40: a scan reads packages out of the paks, and they are in IoStore containers. The registry answers for a loaded
+        // asset first (UAssetRegistryImpl::GetAssetByObjectPath 0x48FDD20, asked by Phoebe through GetAssetDataForPath without
+        // bIncludeOnlyOnDiskAssets), so the tables are loaded and kept.
+        for (const FSoftObjectPtr::FSoftObjectPath& Table : Tables)
+        {
+            UObject* const Loaded = LoadObject<UObject>(nullptr, *Table.AssetPathName.ToString(), nullptr, LOAD_NoWarn | LOAD_Quiet);
+            if (Loaded)
+            {
+                Loaded->AddToRoot();
+                ++NumLoaded;
+            }
+        }
+        Known = CountKnown();
+    }
+    UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: the asset registry knows %d of the bots' %d override tables (%d before its scan of them, %d loaded for it)"), Known, Tables.Num(), KnownBefore, NumLoaded);
 #endif
 }
 
@@ -266,6 +316,12 @@ bool AFortAthenaMutator_Bots::IsForced() const
     return ForcedMutator.Get() == this;
 }
 
+bool AFortAthenaMutator_Bots::HasForced(UWorld* World)
+{
+    AFortAthenaMutator_Bots* const Mutator = ForcedMutator.Get();
+    return Mutator && World && reinterpret_cast<AActor*>(Mutator)->GetWorld() == World;
+}
+
 FString AFortAthenaMutator_Bots::DescribeSpawningInfos() const
 {
 #if WITH_SERVER_CODE
@@ -347,6 +403,8 @@ AFortAthenaMutator_Bots* AFortAthenaMutator_Bots::SpawnPhoebeMutator(AFortGameMo
                 OtherMutatorClasses.Add(WinConditionClass);
             }
         }
+        // Before the mutator's BeginPlay, whose bot manager looks for the loot service (StartBotMutatorServices).
+        StartPhoebeAIServices(GameMode, Playlist);
         AFortAthenaMutator_Bots* Mutator = Cast<AFortAthenaMutator_Bots>(UGameplayStatics::BeginDeferredActorSpawnFromClass(GameMode, PlaylistMutatorClass, SpawnTransform,
             ESpawnActorCollisionHandlingMethod::AlwaysSpawn, GameState));
         if (!Mutator)
@@ -358,7 +416,7 @@ AFortAthenaMutator_Bots* AFortAthenaMutator_Bots::SpawnPhoebeMutator(AFortGameMo
         ForcedMutator = TWeakObjectPtr<AFortAthenaMutator_Bots>(Mutator);
         UGameplayStatics::FinishSpawningActor(Mutator, SpawnTransform);
         // Handed to the spawning policy manager here if it is already up; else as the game mode spawns it
-        // (AFortGameModeAthena::SpawnSpawningPolicyManager), which the mutator's BeginPlay may only reach after this.
+        // (AFortGameModeAthena::CreateSpawningPolicyManager), which the mutator's BeginPlay may only reach after this.
         AFortAthenaSpawningPolicyManager* PolicyManager = static_cast<AFortAthenaSpawningPolicyManager*>(GameMode->GetSpawningPolicyManager());
         RegisterForcedMutatorWith(PolicyManager);
         // The game mode is another of those observers (11.01 CL-9728272 0x12D0080, into its mutator list component): it asks
@@ -508,6 +566,13 @@ void AFortAthenaMutator_Bots::HookWarmupUnpause()
         }
     }
     Hooks::RedirectAddress(L"AFortAthenaMutator_Bots::UnpauseWarmupFailSafe", Natives::AFortAthenaMutator_Bots_UnpauseWarmupFailSafeBinding, reinterpret_cast<void*>(&UnpauseWarmupFailSafeHK));
+    for (uint8_t* const Call : Natives::AFortAthenaMutator_Bots_SpawningDoneCalls)
+    {
+        if (Call)
+        {
+            Hooks::RedirectCall(L"AFortAthenaMutator_Bots's spawning update (no bots to spawn)", Call, reinterpret_cast<void*>(&SpawningDoneCall));
+        }
+    }
     UE_LOG(LogAthenaBots, Log, TEXT("Finder: AFortAthenaMutator_Bots::OnAllBotsSpawned restored in %d classes, UnpauseWarmupFailSafe's binding redirected"), Restored);
     static UClass* const BotControllerClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaAIBotController");
     UProperty* const BehaviorTree = BotControllerClass ? BotControllerClass->FindPropertyByName(FName(L"BehaviorTree", FNAME_Find)) : nullptr;
@@ -523,7 +588,97 @@ void AFortAthenaMutator_Bots::OnAllBotsSpawnedHK(AFortAthenaMutator_Bots* This)
     if (AFortGameModeAthena* GameMode = World ? Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr)
     {
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s has all its bots, the warmup goes on%s"), *reinterpret_cast<UObject*>(This)->GetName(), *GameMode->DescribeTeamXPlayersLeft());
-        GameMode->UnpauseWarmup();
+        GameMode->UnPauseWarmup();
+        CheckForBotBrainActivation(GameMode);
+    }
+#endif
+}
+
+UBotELOSpawningInfo* AFortAthenaMutator_Bots::GetSpawningInfoBeingSpawned() const
+{
+    if (!Member_NextSpawnTime.IsAvailable() || !Member_CachedMMRSpawningInfo.IsAvailable() || !FMMRSpawningBotsRuntimeInfo::HasELOSpawningInfos() || !UBotELOSpawningInfo::IsAvailable())
+    {
+        return nullptr;
+    }
+    // The infos share one item, so one spawn delay: the latest time is this update's. An info it tried first and had nothing
+    // queued for has the same time, so of equal ones the last in the update's order.
+    const FNextSpawnTimeMap& NextSpawnTime = Reflection::AccessMember<FNextSpawnTimeMap>(this, Member_NextSpawnTime);
+    UBotELOSpawningInfo* Info = nullptr;
+    float LatestTime = 0.0f;
+    for (UObject* const Object : CachedMMRSpawningInfo.ELOSpawningInfos)
+    {
+        UBotELOSpawningInfo* const Candidate = Cast<UBotELOSpawningInfo>(Object);
+        const float* const Time = Candidate ? NextSpawnTime.Find(Candidate) : nullptr;
+        if (Time && (!Info || *Time >= LatestTime))
+        {
+            Info = Candidate;
+            LatestTime = *Time;
+        }
+    }
+    return Info;
+}
+
+void AFortAthenaMutator_Bots::OnBotSpawnedBySpawnAI(AFortAthenaAIBotController* LastPlayerBot)
+{
+#if WITH_SERVER_CODE
+    // OnAllBotsSpawned compares the bots wanted with the manager's own (registered in the controller's BeginPlay) itself.
+    const auto AllBotsSpawned = [](const AFortAthenaMutator_Bots* Mutator)
+    {
+        return *(reinterpret_cast<const uint8_t*>(Mutator) + Natives::AFortAthenaMutator_Bots_AllBotsSpawnedOffset) != 0;
+    };
+    UWorld* const World = OnAllBotsSpawnedOG && Natives::AFortAthenaMutator_Bots_AllBotsSpawnedOffset > 0 ? GetWorld() : nullptr;
+    // A henchman's spawn finds a player bot that was here before, not always the same one (PlayerBots loses the dead).
+    static TArray<TWeakObjectPtr<AFortAthenaAIBotController>> SeenBots;
+    const TWeakObjectPtr<AFortAthenaAIBotController> WeakBot(LastPlayerBot && !SeenBots.Contains(TWeakObjectPtr<AFortAthenaAIBotController>(LastPlayerBot)) ? LastPlayerBot : nullptr);
+    // The spawning update doesn't ask the done flag (13.00 0x1EABB70), so a bot that replaces a lost one after it still
+    // needs its skill.
+    if (!World || (!WeakBot.Get() && AllBotsSpawned(this)))
+    {
+        return;
+    }
+    if (WeakBot.Get())
+    {
+        SeenBots.RemoveAll([](const TWeakObjectPtr<AFortAthenaAIBotController>& Bot) { return !Bot.IsValid(); });
+        SeenBots.Add(WeakBot);
+    }
+    // Read now, inside the spawning update; set once SpawnAI's own skill set component has run.
+    const UBotELOSpawningInfo* const Info = GetSpawningInfoBeingSpawned();
+    const TOptional<float> Skill = Info ? Info->GetSkill() : TOptional<float>();
+    const TWeakObjectPtr<AFortAthenaMutator_Bots> WeakThis(this);
+    World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakThis, WeakBot, Skill, AllBotsSpawned]()
+    {
+        AFortAthenaAIBotController* const Controller = WeakBot.Get();
+        if (Controller && Controller->IsAnAthenaGameParticipant() && Skill.IsSet() && Skill.GetValue() > 0.0f)
+        {
+            Controller->OverrideSkill(Skill.GetValue());
+        }
+        else if (Controller)
+        {
+            static int32_t Logged = 0;
+            if (Logged < 5)
+            {
+                ++Logged;
+                UE_LOG(LogAthenaBots, Log, TEXT("Phoebe: %s keeps its spawner data's skill (MMR bracket's %.0f)"), *reinterpret_cast<UObject*>(Controller)->GetName(), Skill.IsSet() ? Skill.GetValue() : -1.0f);
+            }
+        }
+        AFortAthenaMutator_Bots* const Mutator = WeakThis.Get();
+        if (Mutator && !AllBotsSpawned(Mutator))
+        {
+            OnAllBotsSpawnedHK(Mutator);
+        }
+    }));
+#endif
+}
+
+void AFortAthenaMutator_Bots::SpawningDoneCall(AFortAthenaMutator_Bots* This)
+{
+    Natives::AFortAthenaMutator_Bots_SpawningDone(This);
+#if WITH_SERVER_CODE
+    UWorld* const World = This->GetWorld();
+    if (AFortGameModeAthena* const GameMode = World ? Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr)
+    {
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s has no bots to spawn, the warmup goes on"), *reinterpret_cast<UObject*>(This)->GetName());
+        GameMode->UnPauseWarmup();
         CheckForBotBrainActivation(GameMode);
     }
 #endif
@@ -545,7 +700,7 @@ void AFortAthenaMutator_Bots::UnpauseWarmupFailSafeHK(AFortAthenaMutator_Bots* T
     if (AFortGameModeAthena* GameMode = World ? Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(World->GetAuthGameMode())) : nullptr)
     {
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's fail safe ends the warmup's wait for bots"), *reinterpret_cast<UObject*>(This)->GetName());
-        GameMode->UnpauseWarmup();
+        GameMode->UnPauseWarmup();
         CheckForBotBrainActivation(GameMode);
     }
 #endif

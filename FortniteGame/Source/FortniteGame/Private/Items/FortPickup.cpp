@@ -3,6 +3,7 @@
 #include "Athena/AI/CoreAthenaBotManager.h"
 #include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
+#include "Athena/AI/Systems/AthenaAIServiceLoot.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Components/CapsuleComponent.h"
@@ -26,6 +27,7 @@
 #include "Items/FortItemDefinition.h"
 #include "Items/FortPickupInstigatorRegistryComponent.h"
 #include "Items/FortQuickBars.h"
+#include "Items/InventoryManagementLibrary.h"
 #include "Log.h"
 #include "Missions/FortItemCollectedParams.h"
 #include "Natives.h"
@@ -41,9 +43,11 @@
 #include "UObject/Class.h"
 #include "UObject/ScriptDelegates.h"
 #include "UObject/Stack.h"
+#include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectIterator.h"
 #include "UObject/WeakObjectPtr.h"
+#include "Vehicles/FortCharacterVehicle_Ostrich.h"
 #include "Weapons/FortWeapon.h"
 
 #include <cmath>
@@ -130,32 +134,31 @@ static bool PutInSwappedSlot(AFortPlayerController* PlayerController, UFortWorld
     return false;
 }
 
-// OutItem: the first item the entry went into.
+// Whether nothing of the entry fits. An empty one (CanBePickupWithCount) has no overflow to count: it needs a slot.
+static bool HasNoRoomFor(AFortInventory* Inventory, const FFortItemEntry& ItemEntry)
+{
+    if (ItemEntry.Count > 0)
+    {
+        return Inventory->GetOverflowAmount(ItemEntry, true) >= ItemEntry.Count;
+    }
+    const UFortWorldItemDefinition* const ItemDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry.ItemDefinition));
+    return ItemDefinition && ItemDefinition->bInventorySizeLimited && Inventory->IsBackpackFull();
+}
+
+// OutItem: the first item the entry went into (an empty entry gives 0 with its item here).
 static int32_t GiveItemEntry(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry, int32_t SwappedSlot = -1, UFortWorldItem** OutItem = nullptr)
 {
     AFortInventory* Inventory = PlayerController->WorldInventory;
     UFortWorldItemDefinition* ItemDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry.ItemDefinition));
-    if (!Inventory || !ItemDefinition || ItemEntry.Count <= 0)
+    if (!Inventory || !ItemDefinition || !ItemDefinition->CanBePickupWithCount(ItemEntry.Count))
     {
         return 0;
     }
 
     const bool bShouldShowItemToast = ItemEntry.ShouldShowItemToast();
-    const int32_t Count = ItemEntry.Count - Inventory->GetOverflowAmount(ItemEntry, true);
-    return Inventory->AddItemStacks(ItemEntry, Count, -1, true, false,
-        [&](UFortWorldItem* Existing, int32_t Added)
+    const auto NewStack = [&](int32_t StackCount, bool) -> UFortWorldItem*
         {
-            if (OutItem && !*OutItem)
-            {
-                *OutItem = Existing;
-            }
-            FFortItemEntry& ExistingEntry = Existing->ItemEntry;
-            Inventory->UpdateWorldItemCount(Existing, ExistingEntry.Count + Added);
-            ExistingEntry.AddNewItemCount(Added, bShouldShowItemToast);
-        },
-        [&](int32_t StackCount, bool) -> UFortWorldItem*
-        {
-            UFortWorldItem* WorldItem = Cast<UFortWorldItem>(ItemDefinition->CreateTemporaryItemInstanceBP(StackCount, 1));
+            UFortWorldItem* WorldItem = Cast<UFortWorldItem>(ItemDefinition->CreateTemporaryItemInstanceBP(FMath::Max(StackCount, 1), 1));
             if (!WorldItem)
             {
                 return nullptr;
@@ -166,6 +169,8 @@ static int32_t GiveItemEntry(AFortPlayerController* PlayerController, const FFor
             FFortItemEntry::StaticStruct()->CopyScriptStruct(&NewEntry, &ItemEntry);
             NewEntry.ItemGuid = ItemGuid;
             NewEntry.Count = StackCount;
+            // A dropped item's entry says it was past the backpack's size; only what fits is given here.
+            NewEntry.inventory_overflow_date = false;
 
             if (OutItem && !*OutItem)
             {
@@ -178,6 +183,10 @@ static int32_t GiveItemEntry(AFortPlayerController* PlayerController, const FFor
             {
                 WorldItem->SetLoadedAmmo(ItemEntry.LoadedAmmo);
             }
+            if (FFortItemEntry::HasPhantomReserveAmmo())
+            {
+                WorldItem->SetPhantomReserveAmmo(ItemEntry.PhantomReserveAmmo);
+            }
             NewEntry.SetNewItemCount(StackCount, bShouldShowItemToast);
             if (SwappedSlot < 0 || !PutInSwappedSlot(PlayerController, WorldItem, SwappedSlot))
             {
@@ -185,7 +194,28 @@ static int32_t GiveItemEntry(AFortPlayerController* PlayerController, const FFor
             }
             SwappedSlot = -1;
             return WorldItem;
-        });
+        };
+    if (ItemEntry.Count <= 0)
+    {
+        if (!HasNoRoomFor(Inventory, ItemEntry))
+        {
+            NewStack(0, false);
+        }
+        return 0;
+    }
+    const int32_t Count = ItemEntry.Count - Inventory->GetOverflowAmount(ItemEntry, true);
+    return Inventory->AddItemStacks(ItemEntry, Count, -1, true, false,
+        [&](UFortWorldItem* Existing, int32_t Added)
+        {
+            if (OutItem && !*OutItem)
+            {
+                *OutItem = Existing;
+            }
+            FFortItemEntry& ExistingEntry = Existing->ItemEntry;
+            Inventory->UpdateWorldItemCount(Existing, ExistingEntry.Count + Added);
+            ExistingEntry.AddNewItemCount(Added, bShouldShowItemToast);
+        },
+        NewStack);
 }
 
 // Battle Royale swaps a weapon (or consumable) picked up with a full backpack for the item in the player's hands (#88,
@@ -257,31 +287,39 @@ static void BroadcastItemDroppedDueToOverflow(AFortPlayerController* PlayerContr
 // PickupLocationData.PickupGuid), or else the held one (GivePickupToPlayer). It is dropped as a focused slot's item is where the server has quickbars, under
 // the same rules: Battle Royale, an item with no room at all, one that can be dropped. True when it was dropped.
 // bHoldSwap: the player held interact (7.40's hold to swap, AFortPlayerControllerAthena::bTryPickupSwap), so the
-// held item goes even when the backpack has room; a pickup of the held item's own definition stacks instead.
+// held item goes even when the backpack has room; a pickup of the held item's own definition stacks instead, where
+// the item stacks. One that doesn't (a weapon: one per stack) is swapped like any other: the second weapon of the
+// same definition took a new slot, or with a full backpack went back down (#1171).
 static bool DropRequestedItemForSwap(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry, const FGuid& SwapGuid, const UFortItemDefinition*& OutDroppedDefinition, bool bHoldSwap = false)
 {
     const UFortItemDefinition* ItemDefinition = ItemEntry.ItemDefinition;
     AFortInventory* Inventory = PlayerController->WorldInventory;
-    if (!SwapGuid.IsValid() || !ItemDefinition || !Inventory || ItemEntry.Count <= 0 || !AFortGameModeAthena::GetCurrent(PlayerController))
+    if (!SwapGuid.IsValid() || !ItemDefinition || !Inventory || !AFortGameModeAthena::GetCurrent(PlayerController))
+    {
+        return false;
+    }
+    const UFortWorldItemDefinition* WorldDefinition = Cast<UFortWorldItemDefinition>(ItemDefinition);
+    if (!WorldDefinition || !WorldDefinition->CanBePickupWithCount(ItemEntry.Count))
     {
         return false;
     }
     const EFortItemType ItemType = static_cast<EFortItemType>(ItemDefinition->ItemType);
-    if (!IsSwappableItemType(ItemType) || (!bHoldSwap && Inventory->GetOverflowAmount(ItemEntry, true) < ItemEntry.Count))
+    if (!IsSwappableItemType(ItemType) || (!bHoldSwap && !HasNoRoomFor(Inventory, ItemEntry)))
     {
         return false;
     }
     UFortWorldItem* SwapItem = Inventory->FindWorldItem(SwapGuid);
     FFortItemEntry* SwapEntry = SwapItem ? &static_cast<FFortItemEntry&>(SwapItem->ItemEntry) : nullptr;
     UFortWorldItemDefinition* SwapDefinition = SwapEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(SwapEntry->ItemDefinition)) : nullptr;
-    if (bHoldSwap && SwapDefinition == ItemDefinition)
+    if (bHoldSwap && SwapDefinition == ItemDefinition && Inventory->GetMaxStackSize(ItemDefinition) > 1)
     {
         return false;
     }
-    if (!SwapDefinition || !SwapDefinition->bCanBeDropped)
+    // The hold to swap names the held item without asking whether it may go (13.00 0x24A56A0).
+    if (!SwapDefinition || !SwapDefinition->bCanBeDropped || !SwapDefinition->CanBeReplacedByPickup())
     {
         UE_LOG(LogFortPickup, Log, TEXT("Battle Royale: %s's %s isn't swapped: the item it asked to give up is %s"), *PlayerController->GetName(), *ItemDefinition->GetName(),
-            SwapDefinition ? L"one that can't be dropped" : L"not in its inventory");
+            SwapDefinition ? L"one that can't be dropped or replaced by a pickup" : L"not in its inventory");
         return false;
     }
     PlayerController->ServerSpawnInventoryDrop_Implementation(SwapGuid, SwapEntry->Count);
@@ -295,6 +333,59 @@ static bool DropRequestedItemForSwap(AFortPlayerController* PlayerController, co
     BroadcastItemDroppedDueToOverflow(PlayerController, SwapItem, SwapDefinition);
     OutDroppedDefinition = SwapDefinition;
     return true;
+}
+
+bool AFortPickup::DropHeldItemForSwap(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry)
+{
+#if WITH_SERVER_CODE
+    const AFortPawn* const Pawn = PlayerController->MyFortPawn;
+    const AFortWeapon* const HeldWeapon = Pawn && !AFortPlayerController::HasQuickBars() ? static_cast<AFortWeapon*>(Pawn->CurrentWeapon) : nullptr;
+    const UFortItemDefinition* DroppedDefinition = nullptr;
+    return HeldWeapon && DropRequestedItemForSwap(PlayerController, ItemEntry, HeldWeapon->ItemEntryGuid, DroppedDefinition);
+#else
+    return false;
+#endif
+}
+
+bool AFortPickup::GiveItemEntryToPlayer(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry)
+{
+#if WITH_SERVER_CODE
+    const bool bSwapped = DropHeldItemForSwap(PlayerController, ItemEntry);
+    UFortWorldItem* GivenItem = nullptr;
+    const int32_t Given = GiveItemEntry(PlayerController, ItemEntry, -1, &GivenItem);
+    if (Given > 0)
+    {
+        UFortItemCollectedParams::SendItemCollected(PlayerController, Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry.ItemDefinition)), Given);
+    }
+    // As GivePickupToPlayer: the new item goes into the player's hands.
+    if (bSwapped && GivenItem && AFortPlayerController::FindStaticFunction_ClientEquipItem())
+    {
+        PlayerController->ClientEquipItem(static_cast<FFortItemEntry&>(GivenItem->ItemEntry).ItemGuid, true);
+    }
+    AFortPawn* const Pawn = PlayerController->MyFortPawn;
+    bool bDropped = false;
+    if (Given < ItemEntry.Count && Pawn)
+    {
+        FStructOnScope LeftoverStorage(FFortItemEntry::StaticStruct());
+        FFortItemEntry* const Leftover = reinterpret_cast<FFortItemEntry*>(LeftoverStorage.GetStructMemory());
+        FFortItemEntry::StaticStruct()->CopyScriptStruct(Leftover, &ItemEntry);
+        Leftover->Count = ItemEntry.Count - Given;
+        const FVector Location = Pawn->GetTransform().GetLocation();
+        if (UFortItemEntryComponent::SpawnDroppedActor(Pawn, *Leftover, Location))
+        {
+            bDropped = true;
+        }
+        else if (AFortPickup* const Pickup = CreatePickup(PlayerController->GetWorld(), *Leftover, &Location))
+        {
+            Pickup->TossPickup(Location, Pawn, 0);
+            bDropped = true;
+        }
+    }
+    // True once the item has left its giver, into the backpack or onto the ground.
+    return Given > 0 || bDropped;
+#else
+    return false;
+#endif
 }
 
 static int32_t DropFocusedItemForSwap(AFortPlayerController* PlayerController, const FFortItemEntry& ItemEntry, const UFortItemDefinition*& OutDroppedDefinition)
@@ -352,10 +443,10 @@ static int32_t DropFocusedItemForSwap(AFortPlayerController* PlayerController, c
     UFortWorldItem* FocusedItem = SlotItems.Num() > 0 ? Inventory->FindWorldItem(SlotItems[0]) : nullptr;
     FFortItemEntry* FocusedEntry = FocusedItem ? &static_cast<FFortItemEntry&>(FocusedItem->ItemEntry) : nullptr;
     UFortWorldItemDefinition* FocusedDefinition = FocusedEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(FocusedEntry->ItemDefinition)) : nullptr;
-    if (!FocusedDefinition || !FocusedDefinition->bCanBeDropped)
+    if (!FocusedDefinition || !FocusedDefinition->bCanBeDropped || !FocusedDefinition->CanBeReplacedByPickup())
     {
         UE_LOG(LogFortPickup, Log, TEXT("Battle Royale: %s's %s isn't swapped: quickbar slot %d holds %s"), *PlayerController->GetName(), *ItemDefinition->GetName(), FocusedSlot,
-            FocusedDefinition ? L"an item that can't be dropped" : L"no item");
+            FocusedDefinition ? L"an item that can't be dropped or replaced by a pickup" : L"no item");
         return -1;
     }
 
@@ -558,14 +649,6 @@ static const void* GetDelegateParameter(const FFrame& Stack, const UFunction* Fu
     }
     uint8_t* const Locals = Natives::FFrame_Locals >= 0 ? Stack.Locals : nullptr;
     return Field && Locals ? Locals + reinterpret_cast<const UProperty*>(Field)->GetOffset_ForInternal() : nullptr;
-}
-
-// The signature of a class's BlueprintAssignable delegate (a UMulticastDelegateProperty's SignatureFunction), or null.
-static const UFunction* GetDelegateSignature(const UClass* Class, const wchar_t* PropertyName)
-{
-    const UProperty* Property = Class ? Class->FindPropertyByName(FName(PropertyName, FNAME_Find)) : nullptr;
-    return Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-        ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
 }
 
 static int32_t GetPickupMaxStackSize(const FFortItemEntry& Entry)
@@ -889,7 +972,27 @@ void AFortPickup::SetPickupTarget(AFortPawn* PickupTarget, float InFlyTime, cons
     {
         return;
     }
-    Natives::AFortPickup_SetPickupTarget(this, PickupTarget, InFlyTime, InStartDirection, bPlayPickupSound);
+    // Virtual from 10.00, as every caller in 21.40 calls it: AFortPickupCreative's override (10.40 0x12552F0, 12.50
+    // 0x19C74C0, 21.40 0x149125B40; intact) asks its cost component whether the pawn can pay before Super and charges
+    // the pawn once the pickup is on its way.
+    const int32_t Index = Natives::AFortPickup_SetPickupTargetIndex;
+    const auto Function = Index >= 0 ? reinterpret_cast<decltype(Natives::AFortPickup_SetPickupTarget)>((*reinterpret_cast<void***>(this))[Index]) : Natives::AFortPickup_SetPickupTarget;
+    // The clients refuse a pickup that flies into another (1.7.2 0x6783E0), but one can ask for it before it hears of the
+    // combine, and SetPickupTarget looks at bPickedUp alone (21.40 0x14A2AE040): the pickup goes to the pawn, out of the
+    // combine, whose end would otherwise give its count to the other pickup and destroy it on its way.
+    bool bWasCombining = false;
+    TakeCombine(this, bWasCombining, 0);
+    if (bWasCombining)
+    {
+        FFortPickupLocationData& LocationData = PickupLocationData;
+        LocationData.CombineTarget = nullptr;
+    }
+    Function(this, PickupTarget, InFlyTime, InStartDirection, bPlayPickupSound);
+    // Refused (AFortPickupCreative's cost): back to where it lay.
+    if (bWasCombining && !bPickedUp)
+    {
+        CancelCombine(this);
+    }
 }
 
 bool AFortPickup::CanInteract(AFortPlayerPawn* RequestingPawn)
@@ -1098,7 +1201,11 @@ void AFortPickup::OnServerStopCallback(const FHitResult& Hit)
     {
         CombinePickups(this);
     }
-    if (Role == ROLE_Authority && Natives::UFortServerBotManagerAthena_LastNewPickupLootTimeOffset > 0)
+    if (UAthenaAIServiceLoot* const LootService = Role == ROLE_Authority ? UAthenaAIServiceLoot::GetCurrent(GetWorld()) : nullptr)
+    {
+        LootService->RegisterPickupLoot(*this);
+    }
+    else if (Role == ROLE_Authority && Natives::UFortServerBotManagerAthena_LastNewPickupLootTimeOffset > 0)
     {
         UFortServerBotManagerAthena::OnPickupTossEnded(this);
     }
@@ -1449,7 +1556,7 @@ static void WatchTossedPickups()
 #endif
 }
 
-void AFortPickup::GivePickupTo(IFortInventoryOwnerInterface* InventoryOwner, bool bDestroyPickup)
+void AFortPickup::GivePickupToOwner(IFortInventoryOwnerInterface* InventoryOwner)
 {
 #if WITH_SERVER_CODE
     UObject* OwnerObject = InventoryOwner ? InventoryOwner->_getUObject() : nullptr;
@@ -1500,6 +1607,24 @@ void AFortPickup::GivePickupTo(IFortInventoryOwnerInterface* InventoryOwner, boo
         InventoryOwner->OnPickupPostGiven(this);
     }
     BroadcastOnPickup(this);
+#endif
+}
+
+void AFortPickup::GivePickupTo(IFortInventoryOwnerInterface* InventoryOwner, bool bDestroyPickup)
+{
+#if WITH_SERVER_CODE
+    if (Role != ROLE_Authority || !InventoryOwner || !InventoryOwner->_getUObject())
+    {
+        return;
+    }
+    // Best guess for the share's place: its caller is stripped, and nothing left of the pickup's arrival (10.40 0x16F7D10)
+    // or of this function asks for it. Here both riders of a B.R.U.T.E. get theirs as the pickup reaches it.
+    AFortPawn* const PickupTarget = FFortPickupLocationData::HasPickupTarget() ? static_cast<AFortPawn*>(static_cast<FFortPickupLocationData&>(PickupLocationData).PickupTarget) : nullptr;
+    AFortCharacterVehicle_Ostrich* const Vehicle = Cast<AFortCharacterVehicle_Ostrich>(PickupTarget);
+    if (!Vehicle || !Vehicle->AttemptSharePickupWithAllSeats(this))
+    {
+        GivePickupToOwner(InventoryOwner);
+    }
 
     // Each picked-up item flew in further round to the side than the last (#99). A pickup flying to a pawn adds an entry
     // to the pawn's PickupDirectionData when its path is built (0x681660 -> 0x779E30), at the last entry's angle plus 40,
@@ -1515,6 +1640,33 @@ void AFortPickup::GivePickupTo(IFortInventoryOwnerInterface* InventoryOwner, boo
         K2_DestroyActor();
     }
 #endif
+}
+
+int32_t AFortPickup::GiveIncomingPickups(AFortPawn* Pawn, AFortPlayerController* PlayerController)
+{
+    int32_t Given = 0;
+#if WITH_SERVER_CODE
+    const int32_t GiveIndex = Natives::AFortPickup_GivePickupToIndex;
+    const ptrdiff_t InterfaceOffset = Natives::AFortPlayerController_InventoryOwnerInterface;
+    if (!Pawn || !PlayerController || !AFortPawn::HasIncomingPickups() || GiveIndex < 0 || InterfaceOffset <= 0)
+    {
+        return 0;
+    }
+    IFortInventoryOwnerInterface* const InventoryOwner = reinterpret_cast<IFortInventoryOwnerInterface*>(reinterpret_cast<uint8_t*>(PlayerController) + InterfaceOffset);
+    // A copy: what a give spawns or destroys can change the pawn's list.
+    const TArray<AFortPickup*> Incoming = Pawn->IncomingPickups;
+    for (AFortPickup* const Pickup : Incoming)
+    {
+        if (Pickup && !Pickup->IsPendingKill())
+        {
+            // The virtual, as the arrival calls it: a subclass may have its own (Creative's). It destroys the pickup, and
+            // the arrival's timer with it.
+            CallVirtual<void>(Pickup, GiveIndex, InventoryOwner, true);
+            ++Given;
+        }
+    }
+#endif
+    return Given;
 }
 
 void AFortPickup::GivePickupToPlayer(AFortPlayerController* PlayerController)
@@ -1563,8 +1715,24 @@ void AFortPickup::GivePickupToPlayer(AFortPlayerController* PlayerController)
     UWorld* World = GetWorld();
     AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     AFortWorldManager* WorldManager = GameState && AFortWorldManager::HasEarnedItemCaches() ? static_cast<AFortWorldManager*>(GameState->WorldManager) : nullptr;
+    // A pack (UFortBackpackItemDefinition: the mission reward gift UFortMissionLibrary::GiveMissionRewardsToPlayerAsPickups
+    // fills) is only what its MultiItemPickupEntries come in: they are given, the pack is not an item the player keeps.
+    // Core's guess, as Epic's give (AFortPickup::GivePickupTo, 21.40 0x14A29CA80) is cut from every build. The client lets
+    // the owner take such a pack whatever their inventory holds (12.60 AFortPickup::CanInteract 0x7FF6179C7EC0: an owned
+    // BackpackPickup is always interactable), so what doesn't fit goes back down below.
+    const FFortItemEntry& PrimaryEntry = PrimaryPickupItemEntry;
+    const bool bPack = MultiItemPickupEntries.Num() > 0 && Cast<UFortBackpackItemDefinition>(static_cast<UFortItemDefinition*>(PrimaryEntry.ItemDefinition));
+    if (bPack)
+    {
+        const UFortItemDefinition* PackDefinition = PrimaryEntry.ItemDefinition;
+        UE_LOG(LogFortPickup, Log, TEXT("Pickup: %s opens %s, its %d items are given"), *PlayerController->GetName(), *PackDefinition->GetName(), static_cast<int32_t>(MultiItemPickupEntries.Num()));
+    }
     for (FFortItemEntry* Entry : Entries)
     {
+        if (bPack && Entry == &PrimaryEntry)
+        {
+            continue;
+        }
         if (UFortItemCacheItemDefinition* ItemCache = WorldManager ? Cast<UFortItemCacheItemDefinition>(static_cast<UFortItemDefinition*>(Entry->ItemDefinition)) : nullptr)
         {
             int32_t Earned = 0;
@@ -1597,12 +1765,20 @@ void AFortPickup::GivePickupToPlayer(AFortPlayerController* PlayerController)
         {
             SwappedSlot = EntrySwappedSlot = DropFocusedItemForSwap(PlayerController, *Entry, DroppedDefinition);
         }
-        const int32_t Given = GiveItemEntry(PlayerController, *Entry, EntrySwappedSlot, bEntrySwapped ? &SwappedInItem : nullptr);
+        UFortWorldItem* GivenItem = nullptr;
+        const int32_t Given = GiveItemEntry(PlayerController, *Entry, EntrySwappedSlot, &GivenItem);
+        if (bEntrySwapped)
+        {
+            SwappedInItem = GivenItem;
+        }
         if (Given > 0)
         {
             UFortItemCollectedParams::SendItemCollected(PlayerController, Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(Entry->ItemDefinition)), Given);
         }
-        if (Given >= Entry->Count || !Pawn)
+        // An empty item (CanBePickupWithCount) that found no slot goes back down like any other leftover.
+        const UFortWorldItemDefinition* const EntryDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(Entry->ItemDefinition));
+        const bool bEmptyLeft = Entry->Count == 0 && !GivenItem && EntryDefinition && EntryDefinition->CanBePickupWithCount(0);
+        if ((Given >= Entry->Count && !bEmptyLeft) || !Pawn)
         {
             continue;
         }
@@ -1689,7 +1865,7 @@ static void BroadcastOnPickup(AFortPickup* Pickup)
         return;
     }
     const FMulticastScriptDelegate& Delegate = Pickup->OnPickup;
-    static const UFunction* const Signature = GetDelegateSignature(AFortPickup::StaticClass(), L"OnPickup");
+    static const UFunction* const Signature = AFortPickup::StaticClass()->FindDelegateSignature(L"OnPickup");
     if (!Delegate.IsBound() || !Signature)
     {
         return;
@@ -1783,7 +1959,9 @@ static void GivePickupToBot(AFortPickup* Pickup, AFortAthenaAIBotController* Bot
     // (CL-9562734 0x1093C90) runs from the evaluators' attack and loot steps, so until then it ran about with the pickaxe.
     AFortWeapon* const Held = BotPawn->CurrentWeapon;
     const bool bHoldsMelee = !Held || !Cast<UFortWeaponRangedItemDefinition>(reinterpret_cast<UObject*>(static_cast<UFortWeaponItemDefinition*>(Held->WeaponData)));
-    AFortWeapon* const Equipped = NewWeapon && bHoldsMelee ? BotPawn->EquipWeaponDefinition(NewWeapon, static_cast<FFortItemEntry&>(NewWeaponItem->ItemEntry).ItemGuid) : nullptr;
+    // A hero's fists or claws stay in hand.
+    const bool bHoldsPower = Held && Bot->IsPower(Inventory->FindWorldItem(Held->ItemEntryGuid));
+    AFortWeapon* const Equipped = NewWeapon && bHoldsMelee && !bHoldsPower ? BotPawn->EquipWeaponDefinition(NewWeapon, static_cast<FFortItemEntry&>(NewWeaponItem->ItemEntry).ItemGuid) : nullptr;
     static int32_t Logged = 0;
     if (Logged < 8)
     {
@@ -1839,7 +2017,8 @@ static void GivePickupToAI(AFortPickup* Pickup, AFortAIPawn* AIPawn, IFortInvent
             WeaponItem = NewItems[0];
         }
     }
-    if (!WeaponItem)
+    // The Loot Shark swallows a weapon and keeps what it had (13.00's NPC_Pawn_SpicySake_Parent).
+    if (!WeaponItem || !AIPawn->UsesDefenderInventoryManagement())
     {
         return;
     }
@@ -1909,13 +2088,15 @@ float AFortPickup::GetCollisionRadius()
     return Radius;
 }
 
-float AFortPickup::CalculateItemFlyTime()
+float AFortPickup::GetFlyTime() const
 {
-    UFortGameData* GameData = UFortAssetManager::Get().GetGameData();
+    // Builds without the two members (7.40 and older at least) keep the 1.5 s Core gave a missing curve.
+    const bool bHasDefaultFlyTime = Member_bForceDefaultFlyTime.IsAvailable() && Member_DefaultFlyTime.IsAvailable();
+    UFortGameData* GameData = bHasDefaultFlyTime && bForceDefaultFlyTime ? nullptr : UFortAssetManager::Get().GetGameData();
     UCurveVector* SplineCurve = GameData ? GameData->GetPickupSplineCurve() : nullptr;
     if (!SplineCurve)
     {
-        return 1.5f;
+        return bHasDefaultFlyTime ? DefaultFlyTime : 1.5f;
     }
     float MinTime = 0.0f;
     float MaxTime = 0.0f;
@@ -2002,7 +2183,7 @@ void AFortPickup::HookNatives()
     }
     // Before 4.0 nothing binds the movement's OnProjectileStop: Core adds OnServerStopCallback, 4.0's name, with the
     // delegate's signature, and binds it to its own tosses (BindServerMovementCallbacks).
-    else if (const UFunction* StopSignature = GetDelegateSignature(MovementClass, L"OnProjectileStop"))
+    else if (const UFunction* StopSignature = MovementClass->FindDelegateSignature(L"OnProjectileStop"))
     {
         OnServerStopCallbackFunction = PickupClass->AddNativeFunction(L"OnServerStopCallback", &execOnServerStopCallback, StopSignature);
         bBindServerStopCallback = OnServerStopCallbackFunction != nullptr;
@@ -2015,9 +2196,13 @@ void AFortPickup::HookNatives()
     // 4.5 on: ServerImpactSoundFlash, rung from the movement's bounces (OnServerBounceCallback).
     if (Member_ServerImpactSoundFlash.IsAvailable() && Member_LastLandedSoundPlayTime.IsAvailable())
     {
-        if (const UFunction* BounceSignature = GetDelegateSignature(MovementClass, L"OnProjectileBounce"))
+        if (const UFunction* BounceSignature = MovementClass->FindDelegateSignature(L"OnProjectileBounce"))
         {
-            OnServerBounceCallbackFunction = PickupClass->AddNativeFunction(L"OnServerBounceCallback", &execOnServerBounceCallback, BounceSignature);
+            // 13.30 (CL-13884634) has an OnServerBounceCallback (slot 0xD3, 0x259E5D0), bound by PostInitializeComponents
+            // (0x258E6F0). It only slows a pickup whose hit started in penetration and doesn't touch the flash, so it stays
+            // as it is and Core's is a second binding of the delegate, under a name of its own.
+            const wchar_t* const Name = FindStaticFunction_OnServerBounceCallback() ? L"OnServerBounceImpactSound" : L"OnServerBounceCallback";
+            OnServerBounceCallbackFunction = PickupClass->AddNativeFunction(Name, &execOnServerBounceCallback, BounceSignature);
         }
         if (!OnServerBounceCallbackFunction)
         {
@@ -2027,7 +2212,7 @@ void AFortPickup::HookNatives()
 
     // A combine target being picked up sends what flies into it back at once (HandleCombineTargetPickupAttempted). Without
     // OnPickupAttempted it goes back when its fly time is up (EndCombine).
-    if (const UFunction* AttemptedSignature = GetDelegateSignature(PickupClass, L"OnPickupAttempted"))
+    if (const UFunction* AttemptedSignature = PickupClass->FindDelegateSignature(L"OnPickupAttempted"))
     {
         HandleCombineTargetPickupAttemptedFunction = PickupClass->AddNativeFunction(L"HandleCombineTargetPickupAttempted", &execHandleCombineTargetPickupAttempted, AttemptedSignature);
     }
@@ -2074,6 +2259,31 @@ void AFortPickup::HookVTables()
             Hooks::RedirectCall(L"AFortPickup::GivePickupTo (Super call)", SuperCall, reinterpret_cast<void*>(&GivePickupToHK));
         }
     }
+}
+
+void AFortPickup::HookGivePickupToOwner()
+{
+    const int32_t Index = Natives::AFortPickup_GivePickupToIndex - 1;
+    void** const PickupVTable = *reinterpret_cast<void***>(StaticClass()->GetDefaultObject(false));
+    void* const Stripped = PickupVTable[Index];
+    if (!Finder::IsStubFunction(reinterpret_cast<uintptr_t>(Stripped)))
+    {
+        return;
+    }
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        UObject* const ClassDefault = It->IsChildOf(StaticClass()) ? It->GetDefaultObject(false) : nullptr;
+        void** const VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
+        if (VTable && VTable[Index] == Stripped)
+        {
+            Hooks::SwapVTable(L"AFortPickup::GivePickupToOwner", VTable, Index, reinterpret_cast<void*>(&GivePickupToOwnerHK));
+        }
+    }
+}
+
+void AFortPickup::GivePickupToOwnerHK(AFortPickup* This, IFortInventoryOwnerInterface* InventoryOwner)
+{
+    This->GivePickupToOwner(InventoryOwner);
 }
 
 void AFortPickup::GivePickupToHK(AFortPickup* This, IFortInventoryOwnerInterface* InventoryOwner, bool bDestroyPickup)

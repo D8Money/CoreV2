@@ -1,5 +1,8 @@
 #include "pch.h"
 #include "Athena/Mutators/FortAthenaMutator_Uranium.h"
+#include "Athena/Mutators/FortAthenaMutator_PerkSystemMutator.h"
+#include "Athena/Mutators/FortAthenaMutator_SynchronizedTeleport.h"
+#include "Athena/Mutators/FortAthenaMutatorUtilities.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortCheckPointSplineActor.h"
@@ -7,12 +10,16 @@
 #include "Athena/FortPlayerPushableCart.h"
 #include "Athena/FortPlayerStateAthena.h"
 #include "Athena/FortPlaylistAthena.h"
+#include "Building/BuildingActor.h"
 #include "Engine/World.h"
 #include "Finder.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/GameStateBase.h"
 #include "Hooks.h"
+#include "Kismet/GameplayStatics.h"
+#include "Math/Rotator.h"
 #include "Math/UnrealMathUtility.h"
+#include "Missions/FortMissionStormShield.h"
 #include "Natives.h"
 #include "Pawns/FortPlayerPawn.h"
 #include "ReflectionParams.h"
@@ -53,9 +60,105 @@ static FUraniumRoundClock& RoundClockOf(const AFortAthenaMutator_Uranium* Mutato
     return UraniumRoundClock;
 }
 
-static AController* ControllerOf(APlayerState* PlayerState)
+// Core's own steps of the round machine (12.50 has no body to name them from).
+static void SpawnPushCart(AFortAthenaMutator_Uranium* Mutator);
+// The round's storm shield (StormShieldClass), around its route.
+static void SpawnStormShield(AFortAthenaMutator_Uranium* Mutator);
+// With bPerkModeOn, the playlist's perk mutator unlocks a perk for every player as the round's PerkSelect phase begins.
+static void UnlockPerksForRound(AFortAthenaMutator_Uranium* Mutator);
+static void ReleasePlayersIntoGameplay(AFortAthenaMutator_Uranium* Mutator);
+// RespawnLocation_PusherTeam/DefenderTeam from the cart's checkpoints and, with the moving respawns, the cart's own place
+// on the route.
+static void UpdateRespawnLocations(AFortAthenaMutator_Uranium* Mutator);
+static AFortAthenaMutator_SynchronizedTeleport* GetTeleportMutator(AFortAthenaMutator_Uranium* Mutator);
+// ActorClassesToDestroy's actors go (a building class's only where a player built them).
+static void DestroyActorsForNewRound(AFortAthenaMutator_Uranium* Mutator);
+
+// Each player controller without a pawn asks for its restart (ServerRestartPlayer's implementation: Spectating with
+// bPlayerIsWaiting, the game mode's PlayerCanRestart, RestartPlayer), as the engine's UnFreeze does for a controller whose
+// pawn was destroyed. How many got a pawn; OutWithoutPawn is how many had none.
+static int32_t RestartPlayersWithoutPawn(AGameStateBase* GameState, int32_t& OutWithoutPawn)
 {
-    return PlayerState ? Cast<AController>(reinterpret_cast<UObject*>(reinterpret_cast<AActor*>(PlayerState)->GetOwner())) : nullptr;
+    UFunction* const RestartFunction = APlayerController::FindStaticFunction_ServerRestartPlayer();
+    const int32_t RestartIndex = RestartFunction ? Finder::ImplementationIndex(RestartFunction) : -1;
+    int32_t Restarted = 0;
+    OutWithoutPawn = 0;
+    for (APlayerState* const State : static_cast<TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerControllerAthena* const Controller = State ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwningController())) : nullptr;
+        if (!Controller || Controller->GetPawn())
+        {
+            continue;
+        }
+        ++OutWithoutPawn;
+        if (RestartIndex >= 0)
+        {
+            reinterpret_cast<void (*)(AFortPlayerControllerAthena*)>((*reinterpret_cast<void***>(Controller))[RestartIndex])(Controller);
+        }
+        if (Controller->GetPawn())
+        {
+            ++Restarted;
+        }
+        else
+        {
+            UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: %s wasn't restarted (state %s, bPlayerIsWaiting %d)"), *Controller->GetName(), *Controller->StateName.ToString(),
+                APlayerController::HasPlayerIsWaiting() ? (Controller->bPlayerIsWaiting ? 1 : 0) : -1);
+        }
+    }
+    return Restarted;
+}
+
+// Core's best guess at Epic's stripped half: a player who died too late in the last round to come back in it plays the next
+// one. The respawn they waited for is refused once the round is over (FortGameStateAthena_IsRespawningAllowed: only in
+// RoundActive), which PlayerCanRestart asks too, so not through ServerRestartPlayer as above. The round's teleport moves
+// them to their team.
+static void RestartPlayersForNextRound(AFortAthenaMutator_Uranium* Mutator)
+{
+#if WITH_SERVER_CODE
+    AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(Mutator);
+    AGameStateBase* const GameState = Mutator->GetWorld() ? Mutator->GetWorld()->GetGameState() : nullptr;
+    if (!GameMode || !GameState || !AGameModeBase::FindStaticFunction_RestartPlayer())
+    {
+        return;
+    }
+    for (APlayerState* const PlayerState : static_cast<TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        AFortPlayerControllerAthena* const Controller = State ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwningController())) : nullptr;
+        if (!Controller || Controller->GetPawn() || !Controller->bMarkedAlive)
+        {
+            continue;
+        }
+        GameMode->RestartPlayer(reinterpret_cast<AController*>(Controller));
+        // As RespawnPlayerAfterDeath does: the HUD draws the player dead while it is set.
+        if (Controller->GetPawn() && AFortPlayerStateAthena::HasEliminator() && FDeathInfo::HasInitialized() && State->DeathInfo.bInitialized)
+        {
+            State->ClearDeathInfo();
+        }
+        UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: %s was waiting for a respawn as the round ended, %s"), *Controller->GetName(),
+            Controller->GetPawn() ? TEXT("back for the next one") : TEXT("and got no pawn"));
+    }
+#endif
+}
+
+// Core's best guess at the round's POI camera, whose server code 12.50 strips: on the client ShowPOICamera only broadcasts
+// the HUD's delegate (OnRep_CurrentRoundPhase 0x1B00320) and OnRep_CurrentPOI (0x1B0AD40) only colours the route, so
+// nothing there views CurrentPOI's camera (the level's UraniumPOICamera, an ACobaltPOICameraActor registered by tag). Each
+// player's camera views ViewTarget, or its own pawn when null, through the engine's SetViewTargetWithBlend, which sends
+// the client ClientSetViewTarget. How many player controllers were set.
+static int32_t SetPlayersViewTarget(AGameStateBase* GameState, AActor* ViewTarget)
+{
+    int32_t Set = 0;
+    for (APlayerState* const State : GameState ? static_cast<TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+    {
+        APlayerController* const Controller = State ? Cast<APlayerController>(reinterpret_cast<UObject*>(State->GetOwningController())) : nullptr;
+        AActor* const Target = ViewTarget ? ViewTarget : (Controller ? reinterpret_cast<AActor*>(Controller->GetPawn()) : nullptr);
+        if (Controller && Target && Controller->SetViewTargetWithBlend(Target))
+        {
+            ++Set;
+        }
+    }
+    return Set;
 }
 
 static AFortPlayerPushableCart* CartOf(const AFortAthenaMutator_Uranium* Mutator)
@@ -68,6 +171,28 @@ static float WorldTimeOf(const AFortAthenaMutator_Uranium* Mutator)
 {
     UWorld* const World = Mutator->GetWorld();
     return World ? World->GetTimeSeconds() : 0.0f;
+}
+
+// The round's clock on the clients' HUD: the game state's playlist timer (Core's best guess at where Epic's stripped round
+// code put it: 12.50's AFortAthenaMutator_SpecialEvent::SetMatchTime (0x1B05410) gives a mutator's match time to the HUD
+// this way, and Playlist_Uranium_P's TimedWinConditionTime is the escort time row, Uranium.Escort.Time). Seconds left in
+// the round, or none (StopPlaylistTimer) when it is less than 0.
+static void SetRoundClock(const AFortAthenaMutator_Uranium* Mutator, float SecondsLeft)
+{
+    UWorld* const World = Mutator->GetWorld();
+    AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    if (!GameState || !AFortGameStateAthena::HasPlaylistTimer())
+    {
+        return;
+    }
+    if (SecondsLeft < 0.0f)
+    {
+        GameState->StopPlaylistTimer();
+    }
+    else
+    {
+        GameState->StartPlaylistTimer(FMath::Max(SecondsLeft, 1.0f), false);
+    }
 }
 
 void AFortAthenaMutator_Uranium::BeginPlay()
@@ -95,7 +220,7 @@ void AFortAthenaMutator_Uranium::OnPlaylistDataLoaded(FName PlaylistName, const 
     // CartMovementRuleOnNewRound), once the route levels are visible and their splines have registered.
     if (!PushCart.Get())
     {
-        SpawnPushCart();
+        SpawnPushCart(this);
     }
     // The first round's route waits for the route levels (OnAllAdditionalPlaylistLevelsVisible, 21.40's handler of the
     // game state's OnAllAdditionalPlaylistLevelsVisibleDelegate): their splines and cameras register with the mutator
@@ -128,7 +253,12 @@ bool AFortAthenaMutator_Uranium::HasRoundMachine()
         // RegisteredPOIs (0x50) and UnusedPOIs (0x10) fill the 0x60 between PushCart and StormShieldClass; 21.40's
         // timer handles the padding after CurrentRoundPhase, up to MatchTimeAtStart; HighestGamePhaseProcessed and
         // WinningTeams the 0x20 between PushersAbandonedCartDuration and the overtime bits before DestroyActorsOnNewRound.
-        return IsAvailable() && AFortPlayerPushableCart::HasRoute() && Member_StormShieldClass.IsAvailable() && Member_CurrentPOI.IsAvailable()
+        const UScriptStruct* const POIStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.UraniumPOIData");
+        const UScriptStruct* const RoundStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.UraniumRoundData");
+        const UScriptStruct* const SingleRoundStruct = FindObject<UScriptStruct>(nullptr, L"/Script/FortniteGame.UraniumSingleRoundInfo");
+        return IsAvailable() && POIStruct && POIStruct->GetStructureSize() == sizeof(FUraniumPOIData) && RoundStruct && RoundStruct->GetStructureSize() == sizeof(FUraniumRoundData)
+            && SingleRoundStruct && SingleRoundStruct->GetStructureSize() == sizeof(FUraniumSingleRoundInfo) && AFortPlayerPushableCart::HasRoute()
+            && Member_StormShieldClass.IsAvailable() && Member_CurrentPOI.IsAvailable()
             && Member_NumberOfRounds.IsAvailable() && Member_RoundEndCondition.IsAvailable() && Member_CartMovementRuleOnNewRound.IsAvailable()
             && Member_bOnRoundEndSwitchTeamRoles.IsAvailable() && Member_bPerkSelectBeforePOICamera.IsAvailable() && Member_RoundPhaseDurations.IsAvailable()
             && Member_RoundData.IsAvailable() && Member_EndOfRoundStasisDelay.IsAvailable() && Member_CurrentRoundPhase.IsAvailable()
@@ -137,7 +267,7 @@ bool AFortAthenaMutator_Uranium::HasRoundMachine()
             && Member_StormShieldClass.GetOffsetChecked() - Member_PushCart.GetOffsetChecked() == 0x68
             && Member_MatchTimeAtStart.GetOffsetChecked() - Member_CurrentRoundPhase.GetOffsetChecked() == 0x20
             && Member_DestroyActorsOnNewRound.GetOffsetChecked() - Member_PushersAbandonedCartDuration.GetOffsetChecked() == 0x28
-            && FindStaticFunction_HandleRoundPhase() && FindStaticFunction_OnAllAdditionalPlaylistLevelsVisible() && FindStaticFunction_OnPushCartReachedCheckPoint()
+            && FindStaticFunction_HandleRoundPhase() && FindStaticFunction_OnPushCartReachedCheckPoint()
             && FindStaticFunction_StartEndOfRoundStasis() && FindStaticFunction_MulticastSetWinningTeams();
     }();
     return bAvailable;
@@ -166,6 +296,57 @@ FTimerHandle& AFortAthenaMutator_Uranium::GetRoundStasisTimerHandle() const
 bool& AFortAthenaMutator_Uranium::GetbRoundTimerStarted() const
 {
     return *reinterpret_cast<bool*>(reinterpret_cast<uintptr_t>(this) + Member_CurrentRoundPhase.GetOffsetChecked() + 0x18);
+}
+
+FTimerHandle& AFortAthenaMutator_Uranium::GetPushersAbandonedCartTimerHandle() const
+{
+    return *reinterpret_cast<FTimerHandle*>(reinterpret_cast<uintptr_t>(this) + Member_PushersAbandonedCartStartTime.GetOffsetChecked() + 0x4);
+}
+
+float& AFortAthenaMutator_Uranium::GetOvertimeStartTime() const
+{
+    return *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(this) + Member_PushersAbandonedCartDuration.GetOffsetChecked() + 0x4);
+}
+
+bool AFortAthenaMutator_Uranium::HasOvertime()
+{
+    static const bool bAvailable = []
+    {
+        // StartTime, the timer handle, Duration and OvertimeStartTime fill 0x81C to 0x830 in 12.50 (21.40's order).
+        return HasRoundMachine() && Member_PushersAbandonedCartOvertime.IsAvailable() && Member_PushersAbandonedCartOvertimeInterval.IsAvailable()
+            && Member_PushersAbandonedCartOvertimeDuration.IsAvailable() && Member_PushersAbandonedCartStartTime.IsAvailable() && Member_bInOvertime.IsAvailable()
+            && Member_PushersAbandonedCartDuration.GetOffsetChecked() - Member_PushersAbandonedCartStartTime.GetOffsetChecked() == 0xC
+            && FindStaticFunction_OnPushCartPushersOrDefendersChanged() && FindStaticFunction_OnRep_bInOvertime()
+            && AFortPlayerPushableCart::HasPushArea() && AFortPlayerPushableCart::HasPushersOrDefendersChanged();
+    }();
+    return bAvailable;
+}
+
+bool AFortAthenaMutator_Uranium::HasMovingRespawns()
+{
+    static const bool bAvailable = []
+    {
+        return HasRoundMachine() && Member_RespawnLocation_PusherTeam.IsAvailable() && Member_RespawnLocation_DefenderTeam.IsAvailable()
+            && Member_RespawnLocationOffset_PusherTeam.IsAvailable() && Member_RespawnLocationOffset_DefenderTeam.IsAvailable()
+            && Member_StartMovingRespawnCheckPointPct_PusherTeam.IsAvailable() && Member_StartMovingRespawnCheckPointPct_DefenderTeam.IsAvailable()
+            && Member_StopMovingRespawnCheckPointPct_PusherTeam.IsAvailable() && Member_StopMovingRespawnCheckPointPct_DefenderTeam.IsAvailable()
+            && Member_MovingRespawnOffsetMultiplier_PusherTeam.IsAvailable() && Member_MovingRespawnOffsetMultiplier_DefenderTeam.IsAvailable()
+            && Member_bAlignMovingRespawnToCart.IsAvailable() && Member_CurrentMovingRespawnOffset_PusherTeam.IsAvailable() && Member_CurrentMovingRespawnOffset_DefenderTeam.IsAvailable()
+            && AFortPlayerPushableCart::HasRouteDistances();
+    }();
+    return bAvailable;
+}
+
+bool AFortAthenaMutator_Uranium::HasRoundTeleport()
+{
+    static const bool bAvailable = []
+    {
+        return HasRoundMachine() && Member_RespawnLocation_PusherTeam.IsAvailable() && Member_RespawnLocation_DefenderTeam.IsAvailable() && Member_RespawnRadius.IsAvailable()
+            && Member_TeleportMutator.IsAvailable() && Member_CheckpointTeleportPlayersReleased.IsAvailable() && Member_CheckpointTeleportComplete.IsAvailable()
+            && Member_TeleportHeight.IsAvailable() && FindStaticFunction_HandleTeleportComplete() && FindStaticFunction_OnRep_TeleportComplete()
+            && AFortAthenaMutator_SynchronizedTeleport::IsAvailable();
+    }();
+    return bAvailable;
 }
 
 uint8_t& AFortAthenaMutator_Uranium::GetHighestGamePhaseProcessed() const
@@ -210,8 +391,7 @@ void AFortAthenaMutator_Uranium::SetupForNextRound()
     const bool bFirstRound = !CurrentPOI.SplineActor.Get();
     if (!bFirstRound)
     {
-        ++Data.CurrentRoundNumber;
-        // Each round's roles swap when the playlist says so; OnRep_TeamRoles (0x1A25980) broadcasts
+        // The round number moved on as the last round ended (EndRound). Each round's roles swap when the playlist says so; OnRep_TeamRoles (0x1A25980) broadcasts
         // PlayerPushableCartOnTeamsRolesChanged to the mutator's intact OnPushCartTeamsRolesChanged.
         if (bOnRoundEndSwitchTeamRoles.GetValueAtLevel(0.0f) > 0.0f)
         {
@@ -289,7 +469,8 @@ void AFortAthenaMutator_Uranium::SetupForNextRound()
     }
     Cart->SetIsPlayerPushable(false);
     Data.CurrentRoundCheckPoint = static_cast<int8_t>(Cart->CurrentCheckPoint);
-    UpdateRespawnLocations();
+    UpdateRespawnLocations(this);
+    SpawnStormShield(this);
     ForceNetUpdate();
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d of %d on %s, the cart at checkpoint %d"), Data.CurrentRoundNumber + 1, static_cast<int32_t>(NumberOfRounds),
         *reinterpret_cast<UObject*>(SplineActor)->GetName(), static_cast<int32_t>(Data.CurrentRoundCheckPoint));
@@ -310,6 +491,42 @@ void AFortAthenaMutator_Uranium::OnGamePhaseChanged(uint8_t NewPhase)
     const uint8_t EndGame = static_cast<uint8_t>(EAthenaGamePhase::GetEndGame());
     const bool bStartRounds = NewPhase >= SafeZones && Highest < SafeZones && NewPhase < EndGame;
     Highest = NewPhase;
+    if (NewPhase == static_cast<uint8_t>(EAthenaGamePhase::GetAircraft()))
+    {
+        // Payload has no bus (the playlist's AirCraftBehavior NoAircraft, without bSkipAircraft): StartAircraftPhase
+        // (12.50 0x193EC70) spawns no aircraft but still destroys the warmup pawns and sets this phase, and only an
+        // aircraft leaving its drop zone ends it (OnAircraftExitedDropZone 0x19257B0), so the players stayed without a
+        // pawn and the rounds never began (CoreV2 #1183). Core's best guess at Uranium's stripped half, from the build's
+        // own AFortAthenaMutator_Infiltration::OnGamePhaseChanged (0x1AD6300, intact): at Aircraft it calls the game
+        // mode's JumpToSafeZonePhase, which starts the safe zones (this function again, the rounds). Highest is already
+        // Aircraft for that nested call.
+        // The jump restarts nobody in Payload: it asks PlayerCanRestart (slot 0xC9, 0x192C5C0) once the safe zones have
+        // begun, where the respawn check (0x193A410) asks this mutator's own FortGameStateAthena_IsRespawningAllowed
+        // (slot 0x10D, 0x1AF4C00, intact), which says no outside RoundActive: the players kept StartAircraftPhase's
+        // APlayerController::Reset (their own view target on the warmup island, Spectating, bPlayerIsWaiting) and round
+        // 1 teleported nobody. In the Aircraft phase PlayerCanRestart says yes for a NoAircraft playlist, so they are
+        // restarted here, before the jump. Epic's restart was likely the engine's: BeginInactiveState (0x44278C0) arms
+        // TimerHandle_UnFreeze as the warmup pawn goes, and UnFreeze (slot 0x145) calls ServerRestartPlayer; that slot is
+        // the shared empty function in every controller class of this build.
+        AFortGameModeAthena* const GameMode = Role == ROLE_Authority && AFortGameModeAthena::HasJumpToSafeZonePhase() ? AFortGameModeAthena::GetCurrent(this) : nullptr;
+        AFortGameStateAthena* const GameState = GameMode && GetWorld() ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(GetWorld()->GetGameState())) : nullptr;
+        const UFortPlaylistAthena* const Playlist = GameState && AFortGameStateAthena::HasCurrentPlaylist() ? GameState->GetCurrentPlaylist() : nullptr;
+        const uint8_t NoAircraft = EAirCraftBehavior::StaticEnum() ? static_cast<uint8_t>(EAirCraftBehavior::GetNoAircraft()) : Reflection::InvalidEnumValue;
+        if (Playlist && NoAircraft != Reflection::InvalidEnumValue && Playlist->AirCraftBehavior == NoAircraft)
+        {
+            int32_t WithoutPawn = 0;
+            const int32_t Restarted = RestartPlayersWithoutPawn(GameState, WithoutPawn);
+            UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: %s has no aircraft, %d of %d players without a pawn restarted, the game mode jumps to the safe zones"),
+                *Playlist->PlaylistNameText(), Restarted, WithoutPawn);
+            GameMode->JumpToSafeZonePhase();
+            if (static_cast<uint8_t>(GameState->GamePhase) < SafeZones)
+            {
+                // StartSafeZones (0x19250D0) refused: no map info, fewer than two safe zone definitions or bSkipSafeZones.
+                UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: the game mode didn't start the safe zones, the rounds don't begin"));
+            }
+        }
+        return;
+    }
     if (!bStartRounds)
     {
         return;
@@ -319,6 +536,13 @@ void AFortAthenaMutator_Uranium::OnGamePhaseChanged(uint8_t NewPhase)
         OnAllAdditionalPlaylistLevelsVisible();
     }
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: the safe zones begin, round 1 starts"));
+    // Core's best guess: the first round's players are teleported and held over the route through the intro as every
+    // later round's are. On the timer manager's next tick, as AFortAthenaMutator_Cobalt's first round is (CoreV2 #1076):
+    // this broadcast comes from inside the game mode's phase change, which may still move the players as it returns.
+    if (HasRoundTeleport() && GetWorld())
+    {
+        GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &AFortAthenaMutator_Uranium::BeginRoundTeleport));
+    }
     HandleRoundPhase(EUraniumRoundPhase::ShowRoundIntro);
 #endif
 }
@@ -353,6 +577,11 @@ void AFortAthenaMutator_Uranium::HandleRoundPhase(EUraniumRoundPhase NewRoundPha
         return;
     }
     GetWorld()->GetTimerManager().ClearTimer(GetRoundPhaseTimerHandle());
+    // The match may have ended without the rounds, one team having left: no round goes on, and it has its winner.
+    if (const AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(this); GameMode && GameMode->IsInEndGamePhase())
+    {
+        return;
+    }
     CurrentRoundPhase = NewRoundPhase;
     ForceNetUpdate();
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d, phase %d"), RoundData.CurrentRoundNumber + 1, static_cast<int32_t>(NewRoundPhase));
@@ -378,13 +607,19 @@ void AFortAthenaMutator_Uranium::HandleRoundPhase(EUraniumRoundPhase NewRoundPha
         Next = EUraniumRoundPhase::HideRoundEnd;
         break;
     case EUraniumRoundPhase::HideRoundEnd:
-        Next = RoundData.CurrentRoundNumber + 1 < NumberOfRounds ? EUraniumRoundPhase::FadeOut : EUraniumRoundPhase::EndGame;
+        // CurrentRoundNumber already counts the round that just ended (EndRound).
+        Next = RoundData.CurrentRoundNumber < NumberOfRounds ? EUraniumRoundPhase::FadeOut : EUraniumRoundPhase::EndGame;
         break;
     case EUraniumRoundPhase::FadeOut:
         Next = EUraniumRoundPhase::SetupForNextRound;
         break;
     case EUraniumRoundPhase::SetupForNextRound:
+        // The clients' screens are black (FadeOut): the cart and the roles move on, the last round's builds go and both
+        // teams are teleported to the new route.
         SetupForNextRound();
+        DestroyActorsForNewRound(this);
+        RestartPlayersForNextRound(this);
+        BeginRoundTeleport();
         Next = EUraniumRoundPhase::FadeIn;
         break;
     case EUraniumRoundPhase::FadeIn:
@@ -397,16 +632,25 @@ void AFortAthenaMutator_Uranium::HandleRoundPhase(EUraniumRoundPhase NewRoundPha
         Next = bPerkSelectFirst ? EUraniumRoundPhase::PerkSelect : EUraniumRoundPhase::ShowPOICamera;
         break;
     case EUraniumRoundPhase::ShowPOICamera:
+    {
+        // The players are held TeleportHeight over the route (BeginRoundTeleport) until ReleasePlayersIntoGameplay; the
+        // POI camera shows the route meanwhile.
+        AActor* const Camera = Cast<AActor>(CurrentPOI.CameraActor.Get());
+        const int32_t Viewing = Camera ? SetPlayersViewTarget(GetWorld()->GetGameState(), Camera) : 0;
+        UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d's POI camera %s, %d players view it"), RoundData.CurrentRoundNumber + 1,
+            Camera ? *reinterpret_cast<UObject*>(Camera)->GetName() : TEXT("isn't registered"), Viewing);
         Next = bPerkSelectFirst ? EUraniumRoundPhase::FadeBeforeReleasePlayerIntoGameplay : EUraniumRoundPhase::PerkSelect;
         break;
+    }
     case EUraniumRoundPhase::PerkSelect:
+        UnlockPerksForRound(this);
         Next = bPerkSelectFirst ? EUraniumRoundPhase::ShowPOICamera : EUraniumRoundPhase::FadeBeforeReleasePlayerIntoGameplay;
         break;
     case EUraniumRoundPhase::FadeBeforeReleasePlayerIntoGameplay:
         Next = EUraniumRoundPhase::ReleasePlayersIntoGameplay;
         break;
     case EUraniumRoundPhase::ReleasePlayersIntoGameplay:
-        ReleasePlayersIntoGameplay();
+        ReleasePlayersIntoGameplay(this);
         Next = EUraniumRoundPhase::RoundActive;
         break;
     case EUraniumRoundPhase::RoundActive:
@@ -417,7 +661,16 @@ void AFortAthenaMutator_Uranium::HandleRoundPhase(EUraniumRoundPhase NewRoundPha
         const float Duration = FMath::Max(MatchTimeAtStart.GetValueAtLevel(0.0f), 1.0f);
         Clock.RoundEndTime = WorldTimeOf(this) + Duration;
         GetbRoundTimerStarted() = true;
+        SetRoundClock(this, Duration);
         GetWorld()->GetTimerManager().SetTimer(Clock.RoundTimerHandle, FTimerDelegate::CreateUObject(this, &AFortAthenaMutator_Uranium::OnRoundTimeExpired), Duration, false);
+        // Core's best guess at where Epic made the cart pushable when bPushCartIsPushableAtStart is off (its ctor default,
+        // 12.50 0x1AE55F0, which Mutator_Uranium_P_C keeps): as the round's clock starts. 12.50 has no server writer of the
+        // cart's bIsPushable left, and EUraniumEventId has CartBecomesPushable apart from RoundStart. Without it
+        // GetDesiredSpeed (0x1A14E50) stays 0 and the cart never moves.
+        if (AFortPlayerPushableCart* const Cart = CartOf(this))
+        {
+            Cart->SetIsPlayerPushable(true);
+        }
         const bool bTracksEvents = Member_EventTracking_TimeBetweenTicks.IsAvailable() && Member_EventTracking_CheckPointIsNearDistance.IsAvailable() && AFortPlayerPushableCart::HasPushArea();
         const float TickInterval = bTracksEvents ? EventTracking_TimeBetweenTicks.GetValueAtLevel(0.0f) : 0.0f;
         if (TickInterval > 0.0f)
@@ -438,35 +691,69 @@ void AFortAthenaMutator_Uranium::HandleRoundPhase(EUraniumRoundPhase NewRoundPha
 #endif
 }
 
+static void UnlockPerksForRound(AFortAthenaMutator_Uranium* Mutator)
+{
+#if WITH_SERVER_CODE
+    // Core's best guess at Epic's stripped call: 12.50 keeps the perk mutator's UnlockPerk (0x1AE12A0), which
+    // AFortAthenaMutator_Infiltration::UnlockPerk (0x1AE11D0) and AFortAthenaMutator_SpyRumble::UnlockPerk (0x1B09250, the
+    // first unlock rolling the perks) call, but nothing in Uranium does. With its select screen the players' tech selection
+    // shows (the client's UInfiltrationPerkSelectContainerWidget reads Athena.LTM.Infiltration.ShowTechSelectScreen).
+    UClass* const PerkMutatorClass = AFortAthenaMutator_PerkSystemMutator::StaticClass();
+    if (!AFortAthenaMutator_Uranium::HasPerkModeOn() || !Mutator->bPerkModeOn || !PerkMutatorClass)
+    {
+        return;
+    }
+    const bool bFirstRound = Mutator->RoundData.CurrentRoundNumber <= 0;
+    int32_t Unlocked = 0;
+    for (AActor* const PerkMutator : UGameplayStatics::GetAllActorsOfClass(Mutator, PerkMutatorClass))
+    {
+        Unlocked += static_cast<AFortAthenaMutator_PerkSystemMutator*>(reinterpret_cast<UObject*>(PerkMutator))->UnlockPerk(1, true, bFirstRound) ? 1 : 0;
+    }
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d unlocks a perk for every player (%d perk mutators)"), Mutator->RoundData.CurrentRoundNumber + 1, Unlocked);
+#endif
+}
+
 void AFortAthenaMutator_Uranium::StartEndOfRoundStasis()
 {
     Reflection::FParams Params(FindStaticFunction_StartEndOfRoundStasis(), true);
     Params.Call(this);
 }
 
-void AFortAthenaMutator_Uranium::ReleasePlayersIntoGameplay()
+static void ReleasePlayersIntoGameplay(AFortAthenaMutator_Uranium* Mutator)
 {
 #if WITH_SERVER_CODE
-    // Core's best guess: what StartEndOfRoundStasis held is let go (EFortPawnStasisMode::None), and the cart can be pushed
-    // as the playlist starts it (bPushCartIsPushableAtStart). Epic likely also teleported the teams to the new route
-    // (TeleportMutator, whose AFortAthenaMutator_SynchronizedTeleport is itself stripped in 12.50) and reset their
-    // abilities here (bOnRoundSetUpResetPlayerAbilities): not restored yet.
-    AGameStateBase* const GameState = GetWorld() ? GetWorld()->GetGameState() : nullptr;
-    int32_t Released = 0;
+    // Core's best guess: what the round's teleport held over the route skydives in, what StartEndOfRoundStasis held
+    // without being teleported (no teleport mutator) is let go (EFortPawnStasisMode::None), and the cart can be pushed from
+    // here if bPushCartIsPushableAtStart is set (otherwise from RoundActive). Epic likely also reset the players' abilities
+    // for the round (bOnRoundSetUpResetPlayerAbilities, unset in Mutator_Uranium_P_C): not restored.
+    AGameStateBase* const GameState = Mutator->GetWorld() ? Mutator->GetWorld()->GetGameState() : nullptr;
+    AFortAthenaMutator_SynchronizedTeleport* const Teleport = AFortAthenaMutator_Uranium::HasRoundTeleport() ? GetTeleportMutator(Mutator) : nullptr;
+    int32_t Released = Teleport ? Teleport->ReleasePlayersInStasis() : 0;
+    if (AFortAthenaMutator_Uranium::HasRoundTeleport())
+    {
+        Mutator->CheckpointTeleportPlayersReleased = 1;
+        Mutator->ForceNetUpdate();
+    }
     for (APlayerState* const State : GameState ? static_cast<TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
     {
-        AController* const Controller = ControllerOf(State);
+        AController* const Controller = State ? State->GetOwningController() : nullptr;
         AFortPlayerPawn* const Pawn = Controller ? Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(static_cast<APawn*>(Controller->Pawn))) : nullptr;
         if (Pawn && Pawn->StasisMode != 0 && Pawn->SetStasisMode(0))
         {
             ++Released;
         }
     }
-    if (AFortPlayerPushableCart* const Cart = CartOf(this))
+    // Back from the POI camera (ShowPOICamera) to their own pawns, under FadeBeforeReleasePlayerIntoGameplay's fade.
+    if (Mutator->CurrentPOI.CameraActor.Get())
     {
-        Cart->SetIsPlayerPushable(static_cast<bool>(bPushCartIsPushableAtStart));
+        SetPlayersViewTarget(GameState, nullptr);
     }
-    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: %d players released into round %d"), Released, RoundData.CurrentRoundNumber + 1);
+    AFortPlayerPushableCart* const Cart = CartOf(Mutator);
+    if (Cart && static_cast<bool>(Mutator->bPushCartIsPushableAtStart))
+    {
+        Cart->SetIsPlayerPushable(true);
+    }
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: %d players released into round %d"), Released, Mutator->RoundData.CurrentRoundNumber + 1);
 #endif
 }
 
@@ -476,7 +763,17 @@ void AFortAthenaMutator_Uranium::TickUraniumEvents()
     // 21.40's name; 12.50's exec is the shared stub. The cart is near its checkpoint within
     // EventTracking_CheckPointIsNearDistance of it along the route (GetDistanceToNextCheckPoint, intact).
     AFortPlayerPushableCart* const Cart = CartOf(this);
-    if (!Cart || CurrentRoundPhase != EUraniumRoundPhase::RoundActive || !AFortPlayerPushableCart::HasPushArea() || !Member_EventTracking_CheckPointIsNearDistance.IsAvailable())
+    if (!Cart || CurrentRoundPhase != EUraniumRoundPhase::RoundActive)
+    {
+        return;
+    }
+    // The moving respawns follow the cart (21.40 keeps CurrentPercentTowardsNextCheckpoint and LastCartDistance beside
+    // this timer's handle; best guess that this tick is where Epic moved them).
+    if (HasMovingRespawns())
+    {
+        UpdateRespawnLocations(this);
+    }
+    if (!AFortPlayerPushableCart::HasPushArea() || !Member_EventTracking_CheckPointIsNearDistance.IsAvailable())
     {
         return;
     }
@@ -485,28 +782,286 @@ void AFortAthenaMutator_Uranium::TickUraniumEvents()
 #endif
 }
 
-void AFortAthenaMutator_Uranium::UpdateRespawnLocations()
+static void UpdateRespawnLocations(AFortAthenaMutator_Uranium* Mutator)
 {
 #if WITH_SERVER_CODE
-    // Core's best guess: the pushers respawn at the checkpoint the cart last reached and the defenders at the one it heads
-    // for. Epic moved them with the cart (RespawnLocationOffset_*, StartMovingRespawnCheckPointPct_*,
-    // MovingRespawnOffset_*), which isn't restored.
-    AFortPlayerPushableCart* const Cart = CartOf(this);
-    if (!Cart || !Member_RespawnLocation_PusherTeam.IsAvailable() || !Member_RespawnLocation_DefenderTeam.IsAvailable())
+    AFortPlayerPushableCart* const Cart = CartOf(Mutator);
+    if (!Cart || !AFortAthenaMutator_Uranium::HasRespawnLocations())
     {
         return;
     }
     const int32_t Reached = Cart->CurrentCheckPoint;
     const int32_t Last = Cart->SplineCheckPointIndices.Num() - 1;
-    FTransform PusherSpawn;
-    FTransform DefenderSpawn;
-    if (!Cart->GetTransformAtCheckPoint(PusherSpawn, FMath::Min(Reached, Last)) || !Cart->GetTransformAtCheckPoint(DefenderSpawn, FMath::Min(Reached + 1, Last)))
+    const float ReachedDistance = AFortAthenaMutator_Uranium::HasMovingRespawns() ? Cart->GetSplineDistanceAtCheckPoint(FMath::Min(Reached, Last)) : -1.0f;
+    const float NextDistance = AFortAthenaMutator_Uranium::HasMovingRespawns() ? Cart->GetSplineDistanceAtCheckPoint(FMath::Min(Reached + 1, Last)) : -1.0f;
+    const float CartDistance = AFortAthenaMutator_Uranium::HasMovingRespawns() ? Cart->GetCartDistanceAlongSpline() : -1.0f;
+    if (ReachedDistance < 0.0f || NextDistance < 0.0f || CartDistance < 0.0f)
+    {
+        // Without the route's distances: the pushers at the checkpoint the cart last reached, the defenders at the next.
+        FTransform PusherSpawn;
+        FTransform DefenderSpawn;
+        if (Cart->GetTransformAtCheckPoint(PusherSpawn, FMath::Min(Reached, Last)) && Cart->GetTransformAtCheckPoint(DefenderSpawn, FMath::Min(Reached + 1, Last)))
+        {
+            Mutator->RespawnLocation_PusherTeam = PusherSpawn.GetLocation();
+            Mutator->RespawnLocation_DefenderTeam = DefenderSpawn.GetLocation();
+            Mutator->ForceNetUpdate();
+        }
+        return;
+    }
+    // Core's best guess at Epic's moving respawns (12.50 has no body; the members' names and Payload's curve rows:
+    // offsets 5000, moving from 0.5 to 1.0 of the way, multipliers 0.85 for the pushers and 1.25 for the defenders,
+    // aligned to the cart). A team respawns RespawnLocationOffset from its checkpoint, away from the cart's stretch of
+    // the route: the pushers behind the one reached, the defenders past the next. While the cart is between
+    // StartMovingRespawnCheckPointPct and StopMovingRespawnCheckPointPct of the way there, the offset is scaled by
+    // MovingRespawnOffsetMultiplier and counted from the cart instead (bAlignMovingRespawnToCart), so both teams come
+    // back near it.
+    const float Segment = NextDistance - ReachedDistance;
+    const float Percent = Segment > 1.0f ? FMath::Clamp((CartDistance - ReachedDistance) / Segment, 0.0f, 1.0f) : 0.0f;
+    const bool bAlignToCart = Mutator->bAlignMovingRespawnToCart.GetValueAtLevel(0.0f) > 0.0f;
+    const auto IsMoving = [Percent](const FScalableFloat& Start, const FScalableFloat& Stop)
+    {
+        const float StartPercent = Start.GetValueAtLevel(0.0f);
+        const float StopPercent = Stop.GetValueAtLevel(0.0f);
+        return StopPercent > StartPercent && Percent >= StartPercent && Percent <= StopPercent;
+    };
+    const bool bPushersMoving = IsMoving(Mutator->StartMovingRespawnCheckPointPct_PusherTeam, Mutator->StopMovingRespawnCheckPointPct_PusherTeam);
+    const bool bDefendersMoving = IsMoving(Mutator->StartMovingRespawnCheckPointPct_DefenderTeam, Mutator->StopMovingRespawnCheckPointPct_DefenderTeam);
+    const float PusherOffset = Mutator->RespawnLocationOffset_PusherTeam.GetValueAtLevel(0.0f) * (bPushersMoving ? Mutator->MovingRespawnOffsetMultiplier_PusherTeam.GetValueAtLevel(0.0f) : 1.0f);
+    const float DefenderOffset = Mutator->RespawnLocationOffset_DefenderTeam.GetValueAtLevel(0.0f) * (bDefendersMoving ? Mutator->MovingRespawnOffsetMultiplier_DefenderTeam.GetValueAtLevel(0.0f) : 1.0f);
+    const float PusherDistance = (bPushersMoving && bAlignToCart ? CartDistance : ReachedDistance) - PusherOffset;
+    const float DefenderDistance = (bDefendersMoving && bAlignToCart ? CartDistance : NextDistance) + DefenderOffset;
+    FVector PusherLocation;
+    FVector DefenderLocation;
+    FRotator Unused;
+    if (!Cart->GetRouteLocationAtDistance(PusherDistance, PusherLocation, Unused) || !Cart->GetRouteLocationAtDistance(DefenderDistance, DefenderLocation, Unused))
     {
         return;
     }
-    RespawnLocation_PusherTeam = PusherSpawn.GetLocation();
-    RespawnLocation_DefenderTeam = DefenderSpawn.GetLocation();
+    Mutator->CurrentMovingRespawnOffset_PusherTeam = PusherOffset;
+    Mutator->CurrentMovingRespawnOffset_DefenderTeam = DefenderOffset;
+    Mutator->RespawnLocation_PusherTeam = PusherLocation;
+    Mutator->RespawnLocation_DefenderTeam = DefenderLocation;
+    Mutator->ForceNetUpdate();
+#endif
+}
+
+static AFortAthenaMutator_SynchronizedTeleport* GetTeleportMutator(AFortAthenaMutator_Uranium* Mutator)
+{
+    // Nothing in 12.50 sets TeleportMutator (Epic's write is in the stripped server code): the playlist's teleport
+    // mutator is the world's one actor of the class.
+    AFortAthenaMutator_SynchronizedTeleport* Teleport = Mutator->TeleportMutator;
+    if (!Teleport)
+    {
+        const TArray<AActor*> Mutators = UGameplayStatics::GetAllActorsOfClass(Mutator, AFortAthenaMutator_SynchronizedTeleport::StaticClass());
+        Teleport = Mutators.Num() > 0 ? static_cast<AFortAthenaMutator_SynchronizedTeleport*>(reinterpret_cast<UObject*>(Mutators[0])) : nullptr;
+        Mutator->TeleportMutator = Teleport;
+    }
+    return Teleport;
+}
+
+void AFortAthenaMutator_Uranium::BeginRoundTeleport()
+{
+#if WITH_SERVER_CODE
+    // Core's best guess at Epic's site and flow: the round's setup hands both teams to TeleportMutator (21.40's
+    // BeginGroupTeleport), and its OnGroupTeleportComplete runs HandleTeleportComplete. Those delegates aren't reflected
+    // in 12.50 and Core's group teleport is done when it returns, so HandleTeleportComplete is called here.
+    AFortPlayerPushableCart* const Cart = CartOf(this);
+    AFortAthenaMutator_SynchronizedTeleport* const Teleport = HasRoundTeleport() ? GetTeleportMutator(this) : nullptr;
+    AGameStateBase* const GameState = GetWorld() ? GetWorld()->GetGameState() : nullptr;
+    if (!Cart || !Teleport || !GameState)
+    {
+        UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: round %d has no teleport (%s)"), RoundData.CurrentRoundNumber + 1,
+            !Cart ? TEXT("no cart") : !Teleport ? TEXT("no teleport mutator") : TEXT("no game state"));
+        return;
+    }
+    const FTeamRoles& Roles = Cart->TeamRoles;
+    const FVector CartLocation = Cart->GetTransform().GetLocation();
+    const float Height = TeleportHeight.GetValueAtLevel(0.0f);
+    const float Radius = RespawnRadius;
+    TArray<FSynchronizedTeleportPlayer> Players;
+    for (APlayerState* const State : static_cast<TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* const AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State));
+        const uint8_t Team = AthenaState ? static_cast<uint8_t>(AthenaState->TeamIndex) : 0xFF;
+        if (Team != Roles.PusherTeam && Team != Roles.DefenderTeam)
+        {
+            continue;
+        }
+        // Spread over the team's respawn circle as the intact CalculateRespawnData (0x1AEF750) spreads a respawn, facing
+        // the cart.
+        const FVector Center = Team == Roles.PusherTeam ? static_cast<FVector>(RespawnLocation_PusherTeam) : static_cast<FVector>(RespawnLocation_DefenderTeam);
+        const float Distance = FMath::Sqrt(FMath::FRand()) * Radius;
+        const float Angle = FMath::FRand() * 2.0f * 3.1415926535897932f;
+        FSynchronizedTeleportPlayer Player;
+        Player.FortPlayerState = AthenaState;
+        Player.TeleportLocation = FVector(Center.X + FMath::Cos(Angle) * Distance, Center.Y + FMath::Sin(Angle) * Distance, Center.Z + Height);
+        Player.TeleportYaw = FMath::Atan2(CartLocation.Y - Player.TeleportLocation.Y, CartLocation.X - Player.TeleportLocation.X) * (180.0f / 3.1415926535897932f);
+        Players.Add(Player);
+    }
+    const int32_t Teleported = Teleport->BeginGroupTeleport(Players);
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d, %d of %d players teleported %.0f over their respawn spots"), RoundData.CurrentRoundNumber + 1, Teleported,
+        Players.Num(), Height);
+    HandleTeleportComplete();
+#endif
+}
+
+void AFortAthenaMutator_Uranium::HandleTeleportComplete()
+{
+#if WITH_SERVER_CODE
+    // 21.40's name; 12.50's exec is the shared stub. The intact OnRep_TeleportComplete (0x1B00F00) broadcasts
+    // OnTeleportOutComplete once CheckpointTeleportComplete's bit 0 is set; EndRound clears it for the next round.
+    if (!HasRoundTeleport())
+    {
+        return;
+    }
+    CheckpointTeleportComplete = 1;
+    OnRep_TeleportComplete();
     ForceNetUpdate();
+#endif
+}
+
+void AFortAthenaMutator_Uranium::OnRep_TeleportComplete()
+{
+    if (UFunction* const Function = FindStaticFunction_OnRep_TeleportComplete())
+    {
+        ProcessEvent(Function, nullptr);
+    }
+}
+
+static void DestroyActorsForNewRound(AFortAthenaMutator_Uranium* Mutator)
+{
+#if WITH_SERVER_CODE
+    // Core's best guess (12.50 has no reader of ActorClassesToDestroy): what the last round's players left on the map
+    // goes. A building class's actors go only where a player built them: the classes are ABuildingFloor, ABuildingWall
+    // and ABuildingRoof themselves, which the island's own buildings are too.
+    if (!AFortAthenaMutator_Uranium::HasActorClassesToDestroy() || Mutator->DestroyActorsOnNewRound.GetValueAtLevel(0.0f) <= 0.0f)
+    {
+        return;
+    }
+    static UFunction* const SilentDie = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.BuildingActor:SilentDie");
+    UClass* const BuildingClass = ABuildingActor::StaticClass();
+    int32_t Destroyed = 0;
+    const TArray<UClass*>& Classes = Mutator->ActorClassesToDestroy;
+    for (UClass* const Class : Classes)
+    {
+        const bool bBuildingClass = Class && BuildingClass && Class->IsChildOf(BuildingClass);
+        if (!Class || (bBuildingClass && !ABuildingActor::HasPlayerPlaced()))
+        {
+            continue;
+        }
+        for (AActor* const Actor : UGameplayStatics::GetAllActorsOfClass(Mutator, Class))
+        {
+            ABuildingActor* const Building = bBuildingClass ? static_cast<ABuildingActor*>(reinterpret_cast<UObject*>(Actor)) : nullptr;
+            if (Building && (!Building->bPlayerPlaced || Building->bDestroyed))
+            {
+                continue;
+            }
+            if (Building && SilentDie)
+            {
+                // The game's own silent removal of a building (Die with Gameplay.Effect.InstantDeath.Silent).
+                Reflection::FParams Params(SilentDie, true);
+                Params.Call(Building);
+            }
+            else
+            {
+                Actor->K2_DestroyActor();
+            }
+            ++Destroyed;
+        }
+    }
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: %d actors of the last round destroyed"), Destroyed);
+#endif
+}
+
+void AFortAthenaMutator_Uranium::OnRep_bInOvertime()
+{
+    if (UFunction* const Function = FindStaticFunction_OnRep_bInOvertime())
+    {
+        ProcessEvent(Function, nullptr);
+    }
+}
+
+void AFortAthenaMutator_Uranium::ClearPushersAbandonedCart()
+{
+    if (PushersAbandonedCartStartTime < 0.0f)
+    {
+        return;
+    }
+    if (GetWorld())
+    {
+        GetWorld()->GetTimerManager().ClearTimer(GetPushersAbandonedCartTimerHandle());
+    }
+    PushersAbandonedCartStartTime = -1.0f;
+    ForceNetUpdate();
+}
+
+void AFortAthenaMutator_Uranium::SetInOvertime(bool bNewInOvertime)
+{
+#if WITH_SERVER_CODE
+    if (!HasOvertime() || bInOvertime == bNewInOvertime)
+    {
+        return;
+    }
+    bInOvertime = bNewInOvertime;
+    GetOvertimeStartTime() = bNewInOvertime ? WorldTimeOf(this) : -1.0f;
+    if (!bNewInOvertime)
+    {
+        ClearPushersAbandonedCart();
+    }
+    // The server doesn't get its own OnRep: the build's (exec 0x27E2C70) broadcasts OnOvertimeChanged.
+    OnRep_bInOvertime();
+    ForceNetUpdate();
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d's overtime %s"), RoundData.CurrentRoundNumber + 1, bNewInOvertime ? TEXT("begins") : TEXT("is over"));
+#endif
+}
+
+void AFortAthenaMutator_Uranium::OnPushCartPushersOrDefendersChanged()
+{
+#if WITH_SERVER_CODE
+    // 21.40's name; 12.50's exec is the shared stub. Core's best guess at its body, from the overtime members (see the
+    // header): in overtime the round lasts while the pushers keep to the cart. As the last one leaves, the abandoned-cart
+    // count starts; one coming back stops it.
+    AFortPlayerPushableCart* const Cart = CartOf(this);
+    if (!Cart || !HasOvertime() || !bInOvertime || CurrentRoundPhase != EUraniumRoundPhase::RoundActive || !GetWorld())
+    {
+        return;
+    }
+    if (Cart->TotalActivePushers > 0)
+    {
+        ClearPushersAbandonedCart();
+        return;
+    }
+    if (PushersAbandonedCartStartTime >= 0.0f)
+    {
+        return;
+    }
+    // The curve's level is the overtime's step so far: PushersAbandonedCartOvertimeDuration seconds in
+    // PushersAbandonedCartOvertimeInterval steps (60 s in 20: the base table's row falls from 10 s to 0.5 s over 0..20).
+    const float Now = WorldTimeOf(this);
+    const float Period = PushersAbandonedCartOvertimeDuration.GetValueAtLevel(0.0f);
+    const int32_t Intervals = PushersAbandonedCartOvertimeInterval;
+    const float Level = Period > 0.0f && Intervals > 0
+        ? static_cast<float>(FMath::Clamp(FMath::FloorToInt((Now - GetOvertimeStartTime()) * static_cast<float>(Intervals) / Period), 0, Intervals)) : 0.0f;
+    const float Duration = FMath::Max(PushersAbandonedCartOvertime.GetValueAtLevel(Level), 0.1f);
+    PushersAbandonedCartStartTime = Now;
+    PushersAbandonedCartDuration = Duration;
+    GetWorld()->GetTimerManager().SetTimer(GetPushersAbandonedCartTimerHandle(), FTimerDelegate::CreateUObject(this, &AFortAthenaMutator_Uranium::OnPushersAbandonedCartTimeExpired),
+        Duration, false);
+    ForceNetUpdate();
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: the pushers left the cart in overtime, %.1f s to come back"), Duration);
+#endif
+}
+
+void AFortAthenaMutator_Uranium::OnPushersAbandonedCartTimeExpired()
+{
+#if WITH_SERVER_CODE
+    AFortPlayerPushableCart* const Cart = CartOf(this);
+    if (!Cart || !HasOvertime() || !bInOvertime || CurrentRoundPhase != EUraniumRoundPhase::RoundActive)
+    {
+        return;
+    }
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: the pushers stayed off the cart, round %d's overtime ends"), RoundData.CurrentRoundNumber + 1);
+    EndRound(Cart->TeamRoles.DefenderTeam);
 #endif
 }
 
@@ -518,6 +1073,13 @@ void AFortAthenaMutator_Uranium::OnRoundTimeExpired()
     }
     AFortPlayerPushableCart* const Cart = CartOf(this);
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d's time is out"), RoundData.CurrentRoundNumber + 1);
+    // Core's best guess: with pushers on the cart the round goes to overtime (bInOvertime; the clients' OnOvertimeChanged)
+    // and lasts until they leave it for PushersAbandonedCartOvertime seconds or the cart gets there.
+    if (Cart && HasOvertime() && !bInOvertime && Cart->TotalActivePushers > 0 && PushersAbandonedCartOvertime.GetValueAtLevel(0.0f) > 0.0f)
+    {
+        SetInOvertime(true);
+        return;
+    }
     EndRound(Cart ? Cart->TeamRoles.DefenderTeam : 0);
 }
 
@@ -534,10 +1096,11 @@ void AFortAthenaMutator_Uranium::OnPushCartReachedCheckPoint(int32_t CheckPointI
     }
     RoundData.CurrentRoundCheckPoint = static_cast<int8_t>(CheckPointIndex);
     ForceNetUpdate();
-    UpdateRespawnLocations();
+    UpdateRespawnLocations(this);
     const TArray<int32_t>& Indices = Cart->SplineCheckPointIndices;
     const bool bLast = CheckPointIndex + 1 >= Indices.Num();
-    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: the cart reached checkpoint %d of %d"), CheckPointIndex, Indices.Num() - 1);
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: the cart reached checkpoint %d of %d, %.0f along the route of %.0f"), CheckPointIndex, Indices.Num() - 1,
+        Cart->GetCartDistanceAlongSpline(), Cart->GetRouteLength());
     if (bLast || RoundEndCondition == EUraniumRoundEndCondition::RanOutOfTime_Or_CheckpointReached)
     {
         EndRound(Cart->TeamRoles.PusherTeam);
@@ -547,9 +1110,39 @@ void AFortAthenaMutator_Uranium::OnPushCartReachedCheckPoint(int32_t CheckPointI
     const float Added = MatchTimeAddedPerCheckpoint.GetValueAtLevel(0.0f);
     if (Added > 0.0f && GetWorld())
     {
+        // The checkpoint's time takes the round out of overtime; it counts from now.
+        if (HasOvertime() && bInOvertime)
+        {
+            SetInOvertime(false);
+            Clock.RoundEndTime = WorldTimeOf(this);
+        }
         Clock.RoundEndTime += Added;
         GetWorld()->GetTimerManager().SetTimer(Clock.RoundTimerHandle, FTimerDelegate::CreateUObject(this, &AFortAthenaMutator_Uranium::OnRoundTimeExpired),
             FMath::Max(Clock.RoundEndTime - WorldTimeOf(this), 0.1f), false);
+        SetRoundClock(this, Clock.RoundEndTime - WorldTimeOf(this));
+    }
+#endif
+}
+
+// Core's: the round's accolades, one for the round and one more for the team that won it. Which moment Epic gave them at
+// isn't in any image; Operation: Infiltration's intact round end (12.61 0x1AFFF80) gives its two as the round is decided.
+static void GrantRoundAccolades(AFortAthenaMutator_Uranium* Mutator, uint8_t WinningTeam)
+{
+#if WITH_SERVER_CODE
+    AGameStateBase* const GameState = AFortAthenaMutator_Uranium::HasAccolades() && Mutator->GetWorld() ? Mutator->GetWorld()->GetGameState() : nullptr;
+    for (APlayerState* const State : GameState ? static_cast<TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+    {
+        AFortPlayerStateAthena* const AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State));
+        AFortPlayerControllerAthena* const Controller = AthenaState ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwningController())) : nullptr;
+        if (!Controller)
+        {
+            continue;
+        }
+        UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(Mutator, Mutator->RoundCompleteAccoladeTag, Controller);
+        if (static_cast<uint8_t>(AthenaState->TeamIndex) == WinningTeam)
+        {
+            UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(Mutator, Mutator->RoundWinAccoladeTag, Controller);
+        }
     }
 #endif
 }
@@ -564,6 +1157,14 @@ void AFortAthenaMutator_Uranium::EndRound(uint8_t WinningTeam)
         GetWorld()->GetTimerManager().ClearTimer(Clock.TickUraniumEventsTimerHandle);
     }
     GetbRoundTimerStarted() = false;
+    SetRoundClock(this, -1.0f);
+    SetInOvertime(false);
+    if (HasRoundTeleport())
+    {
+        // Cleared here so the next round's teleport and release reach the clients as changes.
+        CheckpointTeleportComplete = 0;
+        CheckpointTeleportPlayersReleased = 0;
+    }
     FUraniumRoundData& Data = RoundData;
     if (Data.CurrentRoundNumber >= 0 && Data.CurrentRoundNumber < Data.SingleRoundInfos.Num())
     {
@@ -580,6 +1181,15 @@ void AFortAthenaMutator_Uranium::EndRound(uint8_t WinningTeam)
     }
     ForceNetUpdate();
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: team %d wins round %d"), static_cast<int32_t>(WinningTeam), Data.CurrentRoundNumber + 1);
+    GrantRoundAccolades(this, WinningTeam);
+    // Core's best guess at where Epic moved the round number on: as the winner is recorded, so the round end's screen
+    // finds it. The client's round results (UUraniumRoundEndWidgetBase's PerkIntroScreenWidget, created at 0x4B9AFC0)
+    // read GetWinningTeamForRound(GetCurrentRound() - 1) (0x1AFB5F0, GetCurrentRound 0x1AF83D0) both at the round's end
+    // and at the next round's intro; with the number moved on only at the next round's setup, round 1's end read
+    // RoundTeamWinners[-1] and showed "THE DEFENDERS STOPPED THE PAYLOAD" to pushers who had delivered it, and every
+    // later round end showed the round before's result. During play it stays the round's 0-based index.
+    ++Data.CurrentRoundNumber;
+    ForceNetUpdate();
     HandleRoundPhase(EUraniumRoundPhase::EndOfRoundStart);
 #endif
 }
@@ -616,68 +1226,180 @@ void AFortAthenaMutator_Uranium::EndMatch()
             WinningTeams.Add(Pair.Key);
         }
     }
-    MulticastSetWinningTeams(WinningTeams);
     AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(this);
     if (!GameMode || !Natives::AFortGameModeAthena_StartEndGamePhase || WinningTeams.Num() == 0)
     {
         UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: the rounds are over, but the match can't end (%d winning teams)"), WinningTeams.Num());
         return;
     }
-    AFortPlayerControllerAthena* Winner = nullptr;
-    TArray<AFortPlayerControllerAthena*> Teammates;
+    MulticastSetWinningTeams(WinningTeams);
+    // Before the end game phase, which has the match's accolades reported.
     AGameStateBase* const GameState = GetWorld() ? GetWorld()->GetGameState() : nullptr;
-    for (APlayerState* const State : GameState ? static_cast<TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
+    for (APlayerState* const State : GameState && HasAccolades() ? static_cast<TArray<APlayerState*>&>(GameState->PlayerArray) : TArray<APlayerState*>())
     {
         AFortPlayerStateAthena* const AthenaState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(State));
-        AFortPlayerControllerAthena* const Controller = AthenaState ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(ControllerOf(State))) : nullptr;
-        if (!Controller || !WinningTeams.Contains(static_cast<uint8_t>(AthenaState->TeamIndex)))
+        AFortPlayerControllerAthena* const Controller = AthenaState ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwningController())) : nullptr;
+        if (Controller && WinningTeams.Contains(static_cast<uint8_t>(AthenaState->TeamIndex)))
         {
-            continue;
-        }
-        AthenaState->Place = 1;
-        reinterpret_cast<AActor*>(AthenaState)->ForceNetUpdate();
-        if (!Winner)
-        {
-            Winner = Controller;
-        }
-        else
-        {
-            Teammates.Add(Controller);
+            UFortAthenaMutatorUtilities::GrantAccoladeToPlayer(this, MatchWinAccoladeTag, Controller);
         }
     }
     UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: team %d wins the match with %d rounds"), static_cast<int32_t>(WinningTeams[0]), MostWins);
-    Natives::AFortGameModeAthena_StartEndGamePhase(GameMode, Winner, nullptr, nullptr, EDeathCause::GetUnspecified());
-    for (AFortPlayerControllerAthena* const Teammate : AFortPlayerControllerAthena::HasClientNotifyTeamWonFinisher() ? Teammates : TArray<AFortPlayerControllerAthena*>())
-    {
-        Teammate->ClientNotifyTeamWon(nullptr, nullptr, EDeathCause::GetUnspecified());
-    }
+    GameMode->EndMatchForTeams(WinningTeams);
 #endif
 }
 
-void AFortAthenaMutator_Uranium::SpawnPushCart()
+bool AFortAthenaMutator_Uranium::HasStormShield()
+{
+    return Member_StormShield.IsAvailable() && Member_StormShieldClass.IsAvailable() && Member_SafeZoneRadius.IsAvailable() && Member_RespawnRadius.IsAvailable()
+        && AFortMissionStormShield::StaticClass() && AFortMissionStormShield::HasCurrentLocalRadius() && AFortMissionStormShield::FindStaticFunction_InitializeRadiusValue()
+        && AFortMissionStormShield::FindStaticFunction_DestroyStormShield();
+}
+
+static void SpawnStormShield(AFortAthenaMutator_Uranium* Mutator)
 {
 #if WITH_SERVER_CODE
-    UWorld* const World = GetWorld();
-    UClass* const CartClass = PushCartClass;
-    if (!World || !CartClass)
+    // Core's best guess at the stripped server code that filled StormShield (12.50 +0x4E0, replicated; written by nothing
+    // the build keeps). The safe-zone override (0x1A928F0) asks it in RoundActive only and otherwise answers "inside";
+    // without it the game mode's own zone decides, which Payload's rows make map-wide (Default.SafeZone.Radius 250000), so
+    // nobody is ever outside. The shield (BP_UraniumStormShield_C, an AFortMissionStormShield) counts a location inside
+    // within CurrentLocalRadius of its root in 2D (0x20A7B20), and CurrentLocalRadius is -1, everyone outside, until
+    // InitializeRadiusValue (0x20A6ED0, intact) sets it. Its radius is the mutator's SafeZoneRadius (Uranium.SafeZoneRadius,
+    // 50000 in Athena_CompositeGD_Uranium_P); where Epic centred it isn't in the build, so Core centres it on the round's
+    // route and keeps it only if the whole route, which carries both teams' respawn spots, lies inside it with
+    // RespawnRadius to spare. Anything short of that spawns nothing and leaves the map-wide zone.
+    if (!AFortAthenaMutator_Uranium::HasStormShield())
     {
-        UE_LOG(LogFortUranium, Error, TEXT("Operation: Payload: %s has no cart to spawn"), *GetName());
+        return;
+    }
+    // Each round's route is a new POI: the last round's shield goes first (DestroyStormShield, intact, as Knockout's).
+    if (AActor* const OldShield = Mutator->StormShield)
+    {
+        Mutator->StormShield = nullptr;
+        Reflection::FParams DestroyParams(AFortMissionStormShield::StaticFunction_DestroyStormShield(), true);
+        DestroyParams.Call(OldShield);
+    }
+    UWorld* const World = Mutator->GetWorld();
+    UClass* const ShieldClass = Mutator->StormShieldClass;
+    AFortPlayerPushableCart* const Cart = CartOf(Mutator);
+    const float Radius = Mutator->SafeZoneRadius.GetValueAtLevel(0.0f);
+    const float Margin = FMath::Max(static_cast<float>(Mutator->RespawnRadius), 0.0f);
+    const float Length = Cart ? Cart->GetRouteLength() : -1.0f;
+    const TCHAR* Problem = nullptr;
+    if (!World || !ShieldClass || !ShieldClass->IsChildOf(AFortMissionStormShield::StaticClass()))
+    {
+        Problem = TEXT("StormShieldClass isn't a loaded storm shield");
+    }
+    else if (!(Radius > Margin))
+    {
+        Problem = TEXT("SafeZoneRadius isn't larger than RespawnRadius");
+    }
+    else if (!(Length > 0.0f))
+    {
+        Problem = TEXT("the round has no route");
+    }
+    if (Problem)
+    {
+        UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: no storm shield this round (%s), the game mode's own zone stays"), Problem);
+        return;
+    }
+    // The route's points, every 1/RouteSamples of its length, and its 2D bounds' middle.
+    constexpr int32_t RouteSamples = 64;
+    TArray<FVector> Points;
+    float MinX = 0.0f, MaxX = 0.0f, MinY = 0.0f, MaxY = 0.0f, MinZ = 0.0f;
+    for (int32_t Index = 0; Index <= RouteSamples; ++Index)
+    {
+        FVector Location;
+        FRotator Unused;
+        if (!Cart->GetRouteLocationAtDistance(Length * Index / RouteSamples, Location, Unused))
+        {
+            UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: no storm shield this round (the route can't be read), the game mode's own zone stays"));
+            return;
+        }
+        MinX = Points.Num() ? FMath::Min(MinX, Location.X) : Location.X;
+        MaxX = Points.Num() ? FMath::Max(MaxX, Location.X) : Location.X;
+        MinY = Points.Num() ? FMath::Min(MinY, Location.Y) : Location.Y;
+        MaxY = Points.Num() ? FMath::Max(MaxY, Location.Y) : Location.Y;
+        MinZ = Points.Num() ? FMath::Min(MinZ, Location.Z) : Location.Z;
+        Points.Add(Location);
+    }
+    Points.Add(Mutator->RespawnLocation_PusherTeam);
+    Points.Add(Mutator->RespawnLocation_DefenderTeam);
+    const FVector Centre((MinX + MaxX) * 0.5f, (MinY + MaxY) * 0.5f, MinZ);
+    float Farthest = 0.0f;
+    for (const FVector& Point : Points)
+    {
+        const float DX = Point.X - Centre.X;
+        const float DY = Point.Y - Centre.Y;
+        Farthest = FMath::Max(Farthest, FMath::Sqrt(DX * DX + DY * DY));
+    }
+    if (Farthest + Margin > Radius)
+    {
+        UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: no storm shield this round (the route reaches %.0f from its middle, radius %.0f less %.0f), the game mode's own zone stays"),
+            Farthest, Radius, Margin);
         return;
     }
     FActorSpawnParameters SpawnParameters;
-    SpawnParameters.Owner = this;
+    SpawnParameters.Owner = Mutator;
     SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-    const FTransform SpawnTransform = GetTransform();
+    FTransform SpawnTransform;
+    SpawnTransform.SetLocation(Centre);
+    AFortMissionStormShield* const Shield = Cast<AFortMissionStormShield>(World->SpawnActor(ShieldClass, &SpawnTransform, SpawnParameters));
+    if (!Shield)
+    {
+        UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: %s couldn't be spawned, the game mode's own zone stays"), *ShieldClass->GetName());
+        return;
+    }
+    Reflection::FParams RadiusParams(AFortMissionStormShield::StaticFunction_InitializeRadiusValue(), true);
+    RadiusParams.Set(L"InRadius", Radius);
+    RadiusParams.Call(Shield);
+    // InitializeRadiusValue does nothing off authority or with the shield's byte +0x28C set: a shield whose radius didn't
+    // take would hold everyone outside, so it goes.
+    const float Taken = Shield->CurrentLocalRadius;
+    if (!(Taken >= Radius - 1.0f))
+    {
+        Reflection::FParams DestroyParams(AFortMissionStormShield::StaticFunction_DestroyStormShield(), true);
+        DestroyParams.Call(Shield);
+        UE_LOG(LogFortUranium, Warning, TEXT("Operation: Payload: %s didn't take radius %.0f (%.0f), no storm shield this round"), *ShieldClass->GetName(), Radius, Taken);
+        return;
+    }
+    Mutator->StormShield = reinterpret_cast<AActor*>(Shield);
+    Mutator->ForceNetUpdate();
+    UE_LOG(LogFortUranium, Log, TEXT("Operation: Payload: round %d's storm shield %s at (%.0f, %.0f, %.0f), radius %.0f (the route reaches %.0f from it)"), Mutator->RoundData.CurrentRoundNumber + 1,
+        *Shield->GetName(), Centre.X, Centre.Y, Centre.Z, Radius, Farthest);
+#endif
+}
+
+static void SpawnPushCart(AFortAthenaMutator_Uranium* Mutator)
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = Mutator->GetWorld();
+    UClass* const CartClass = Mutator->PushCartClass;
+    if (!World || !CartClass)
+    {
+        UE_LOG(LogFortUranium, Error, TEXT("Operation: Payload: %s has no cart to spawn"), *Mutator->GetName());
+        return;
+    }
+    FActorSpawnParameters SpawnParameters;
+    SpawnParameters.Owner = Mutator;
+    SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    const FTransform SpawnTransform = Mutator->GetTransform();
     AFortPlayerPushableCart* const Cart = Cast<AFortPlayerPushableCart>(World->SpawnActor(CartClass, &SpawnTransform, SpawnParameters));
     if (!Cart)
     {
         UE_LOG(LogFortUranium, Error, TEXT("Operation: Payload: %s couldn't be spawned"), *CartClass->GetName());
         return;
     }
-    Cart->UraniumMutatorOwner = TWeakObjectPtr<AFortAthenaMutator_Uranium>(this);
-    PushCart = TWeakObjectPtr<AFortPlayerPushableCart>(Cart);
+    Cart->UraniumMutatorOwner = TWeakObjectPtr<AFortAthenaMutator_Uranium>(Mutator);
+    Mutator->PushCart = TWeakObjectPtr<AFortPlayerPushableCart>(Cart);
     // The server doesn't get its own OnRep: the build's binds the mutator to the cart's checkpoints and team roles.
-    OnRep_PushCart();
+    Mutator->OnRep_PushCart();
+    // OnRep_PushCart (0x1B00BE0) doesn't bind this one; Epic's binding is in the stripped server code.
+    if (AFortAthenaMutator_Uranium::HasOvertime())
+    {
+        FMulticastScriptDelegate& PushersOrDefendersChanged = Cart->OnPushersOrDefendersChanged;
+        PushersOrDefendersChanged.AddUniqueDynamic(Mutator, AFortAthenaMutator_Uranium::FindStaticFunction_OnPushCartPushersOrDefendersChanged()->GetFName());
+    }
 
     // Core's: the first round's roles, the playlist's first team pushing and the next defending (Playlist_Uranium_P: teams
     // 3 and 4). bOnRoundEndSwitchTeamRoles swaps them each round (the round machine's). OnRep_TeamRoles (0x1A25980)
@@ -738,6 +1460,22 @@ DEFINE_FUNCTION(AFortAthenaMutator_Uranium::execTickUraniumEvents)
     P_FINISH;
     P_NATIVE_BEGIN;
     static_cast<AFortAthenaMutator_Uranium*>(Context)->TickUraniumEvents();
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortAthenaMutator_Uranium::execOnPushCartPushersOrDefendersChanged)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortAthenaMutator_Uranium*>(Context)->OnPushCartPushersOrDefendersChanged();
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortAthenaMutator_Uranium::execHandleTeleportComplete)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortAthenaMutator_Uranium*>(Context)->HandleTeleportComplete();
     P_NATIVE_END;
 }
 
@@ -837,13 +1575,14 @@ void AFortAthenaMutator_Uranium::HookRoundMachine(void** VTable)
 {
 #if WITH_SERVER_CODE
     UFunction* const HandleRoundPhaseFunction = HasRoundMachine() ? FindStaticFunction_HandleRoundPhase() : nullptr;
+    // No UFunction any more in 14.20 (CL-14354056): only the game state's delegate calls it there.
     UFunction* const LevelsVisibleFunction = FindStaticFunction_OnAllAdditionalPlaylistLevelsVisible();
     if (!HandleRoundPhaseFunction)
     {
         UE_LOG(LogFortUranium, Warning, TEXT("Finder: AFortAthenaMutator_Uranium's round machine members not found, Operation: Payload has no rounds"));
         return;
     }
-    if (!IsStrippedExec(HandleRoundPhaseFunction) || !IsStrippedExec(LevelsVisibleFunction))
+    if (!IsStrippedExec(HandleRoundPhaseFunction) || (LevelsVisibleFunction && !IsStrippedExec(LevelsVisibleFunction)))
     {
         UE_LOG(LogFortUranium, Log, TEXT("Finder: AFortAthenaMutator_Uranium's HandleRoundPhase (exec 0x%llX) or OnAllAdditionalPlaylistLevelsVisible (exec 0x%llX) has a body, left alone"),
             reinterpret_cast<uintptr_t>(HandleRoundPhaseFunction->GetNativeFunc()) - Finder::ImageBase(),
@@ -875,13 +1614,33 @@ void AFortAthenaMutator_Uranium::HookRoundMachine(void** VTable)
     // (0x752DE0) are shared stubs; OnPushCartReachedCheckPoint's body (0x1B000B0) is the client's UI half, nothing on a
     // dedicated server, which the cart's OnCheckPointReached reaches through OnRep_PushCart's binding.
     HandleRoundPhaseFunction->SetNativeFunc(&execHandleRoundPhase);
-    LevelsVisibleFunction->SetNativeFunc(&execOnAllAdditionalPlaylistLevelsVisible);
+    if (LevelsVisibleFunction)
+    {
+        LevelsVisibleFunction->SetNativeFunc(&execOnAllAdditionalPlaylistLevelsVisible);
+    }
     FindStaticFunction_OnPushCartReachedCheckPoint()->SetNativeFunc(&execOnPushCartReachedCheckPoint);
     // TickUraniumEvents' exec is the shared stub 0x752DE0 too; the round's timer calls the member itself.
     if (UFunction* const TickFunction = FindStaticFunction_TickUraniumEvents(); TickFunction && IsStrippedExec(TickFunction))
     {
         TickFunction->SetNativeFunc(&execTickUraniumEvents);
     }
+    // OnPushCartPushersOrDefendersChanged's and HandleTeleportComplete's are that stub as well.
+    UFunction* const PushersChangedFunction = HasOvertime() ? FindStaticFunction_OnPushCartPushersOrDefendersChanged() : nullptr;
+    const bool bOvertime = PushersChangedFunction && IsStrippedExec(PushersChangedFunction);
+    if (bOvertime)
+    {
+        PushersChangedFunction->SetNativeFunc(&execOnPushCartPushersOrDefendersChanged);
+    }
+    UFunction* const TeleportCompleteFunction = HasRoundTeleport() ? FindStaticFunction_HandleTeleportComplete() : nullptr;
+    const bool bTeleport = TeleportCompleteFunction && IsStrippedExec(TeleportCompleteFunction);
+    if (bTeleport)
+    {
+        TeleportCompleteFunction->SetNativeFunc(&execHandleTeleportComplete);
+    }
+    UE_LOG(LogFortUranium, Log, TEXT("Finder: AFortAthenaMutator_Uranium's overtime %s, round teleport %s, moving respawns %s"),
+        bOvertime ? TEXT("restored (OnPushCartPushersOrDefendersChanged is stripped)") : TEXT("left alone (members not found or the handler has a body)"),
+        bTeleport ? TEXT("restored (HandleTeleportComplete is stripped)") : TEXT("left alone (members not found or the handler has a body)"),
+        HasMovingRespawns() ? TEXT("on") : TEXT("off (members not found)"));
     AFortPlayerPushableCart::HookNatives();
     AFortGameState::ResolveOnAllAdditionalPlaylistLevelsVisibleDelegate();
     UE_LOG(LogFortUranium, Log, TEXT("Finder: AFortAthenaMutator_Uranium's round machine is stripped, restored (OnGamePhaseChanged slot 0x%X, SetStasisMode %s)"), Index,

@@ -48,7 +48,11 @@ struct FFortGameplayEffectContainer
     DefineUnrealStruct(FFortGameplayEffectContainer, FortniteGame)
 
 public:
+    DefineUProperty(FGameplayTag, ApplicationTag)
     DefineUStructProperty(FFortAbilityTargetSelectionList, TargetSelection)
+    DefineUProperty(TArray<UClass*>, TargetGameplayEffectClasses)
+    // The build has both members with those types: an array of hard class pointers (a UClassProperty, not a soft one).
+    static bool HasEffectClasses();
 };
 
 // An effect container made ready for its targets (1.11: its TargetSelection, a spec of each effect in
@@ -76,6 +80,12 @@ public:
     DefineUProperty(UFortItemDefinition*, ItemDefinition)
 };
 
+class EFortGameplayAbilityActivation
+{
+    DefineUnrealEnum(EFortGameplayAbilityActivation, FortniteGame)
+    DefineUEnumValue(Passive)
+};
+
 class UFortGameplayAbility : public UGameplayAbility
 {
     DefineUnrealClass(UFortGameplayAbility, FortniteGame)
@@ -86,11 +96,17 @@ class UFortGameplayAbility : public UGameplayAbility
 
 public:
     DefineUProperty(UTexture2D*, SmallPreviewImageOverride)
+    DefineUProperty(EFortGameplayAbilityActivation, ActivationType)
+    static bool HasActivationType() { return Member_ActivationType.IsAvailable(); }
     DefineUStructArrayProperty(FFortAbilityCost, AbilityCosts)
     static bool HasAbilityCosts() { return Member_AbilityCosts.IsAvailable(); }
     // The first of a fixed array (EffectContainers[5]); an ability's targets come from the one whose ApplicationTag it
     // asks for (GetGameplayEffectContainer, 1.8.2 0x29B420).
     DefineUStructProperty(FFortGameplayEffectContainer, EffectContainers)
+
+    // The ApplicationTag of the effect container a thrown explosive's ability gives its projectile's explosion: the first
+    // whose tag has Explode in its name, that picks targets and applies a damage effect. NAME_None without one.
+    FName FindExplosionDamageTag() const;
 
     // Lets every target selection in its effect containers keep enemy pawns; how many filters it changed.
     int32_t IncludeEnemyTargets();

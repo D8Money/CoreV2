@@ -14,7 +14,32 @@ class UWorld;
 class ESpawnMachineState
 {
     DefineUnrealEnum(ESpawnMachineState, FortniteGame)
+    DefineUEnumValue(WaitingForUse)
     DefineUEnumValue(OnCooldown)
+};
+
+// A player's Reboot Van component (from 8.30): the ids of the squad's eliminated players whose cards were picked up
+// (every squadmate's component gets them, the eliminated player's own too), and, as the van reboots them, where.
+class UAthenaResurrectionComponent : public UObject
+{
+    DefineUnrealClass(UAthenaResurrectionComponent, FortniteGame)
+
+public:
+    DefineUStructArrayProperty(FUniqueNetIdRepl, PlayerIdsForResurrection)
+    DefineUProperty(FWeakObjectPtr, ResurrectionLocation)
+    static bool HasResurrection() { return Member_PlayerIdsForResurrection.IsAvailable() && Member_ResurrectionLocation.IsAvailable(); }
+};
+
+// An eliminated player's Reboot Card (BGA_Athena_SCMachine_Pickup_C). Its ServerOnAttemptInteract (8.51 0x10FAA20, 10.40
+// 0xFFFF800893D66330) gives its owner's id to the squad's components and runs BlueprintOnInteract, which takes the card
+// away; the interacting player controller is only read for analytics, so a bot's pawn alone will do.
+class ABuildingGameplayActorSpawnChip : public ABuildingActor
+{
+    DefineUnrealClass(ABuildingGameplayActorSpawnChip, FortniteGame)
+
+public:
+    DefineUProperty(AFortPlayerControllerAthena*, OwnerPlayerController)
+    static bool HasOwner() { return Member_OwnerPlayerController.IsAvailable(); }
 };
 
 // The Reboot Van (from 8.30, BGA_Athena_SCMachine_C; an ABuildingGameplayActor in Epic's tree). A dead player's
@@ -39,6 +64,17 @@ public:
     static bool HasResurrection() { return Member_ResurrectLocation.IsAvailable() && Member_PlayerIdsForResurrection.IsAvailable() && Member_ResurrectionNextPlayerDelay.IsAvailable(); }
     // The player whose interaction started the reboot (ServerOnAttemptInteract sets it).
     DefineUProperty(FWeakObjectPtr, InstigatorPC)
+    static bool HasInstigatorPC() { return Member_InstigatorPC.IsAvailable(); }
+    // The team of that player (an EFortTeam; server only), which HandleOnTeamWipedOut compares.
+    DefineUProperty(uint8_t, ActiveTeam)
+    static bool HasActiveTeam() { return Member_ActiveTeam.IsAvailable(); }
+
+    // Core's: whether a bot can reboot its team's players here (CanBotsReboot), and the finished interaction of one
+    // (RebootByBot). The build's ServerOnAttemptInteract (8.51 0x10FAC80, 10.40 0xFFFF800893D66590) refuses anyone but an
+    // AFortPlayerControllerAthena, whose component gives it the ids. So it runs for the eliminated player Player itself, whose
+    // component has them too, and what it does for every squadmate but the interacting one is done for Player here.
+    static bool CanBotsReboot();
+    bool RebootByBot(AFortPawn* BotPawn, AFortPlayerControllerAthena* Player);
     DefineUProperty(uint8_t, SpawnMachineState)
     // The van's item in the game state's SpawnMachineRepData (0 until it has one): its index on 8.20 to 9.41; from 10.00
     // the item's SpawnMachineRepDataHandle instead.
@@ -48,14 +84,6 @@ public:
     static bool HasRepDataHandle() { return Member_HandleIntoGameState.IsAvailable(); }
     DefineUFunction(SetSpawnMachineState)
 
-    // Core's name (21.40 binds a lambda to StartResurrectionTimerHandle in ServerOnAttemptInteract): what the
-    // interaction's timer runs once ResurrectionStartDelay is up. Each player whose id the van took and who is still
-    // being rebooted comes back through the game's own respawn (RespawnPlayerAfterDeath: AFortGameModeAthena's
-    // PlayerCanRestart and ChoosePlayerStart let a player with bResurrectingNow restart at their component's
-    // ResurrectionLocation, and FinishRestartPlayer clears it), one every ResurrectionNextPlayerDelay; then
-    // OnResurrectionCompleted.
-    void StartResurrection();
-
     // Core's: what the van's server BeginPlay did and 8.30 strips (its BeginPlay, 0x104FC40, has nothing of it), for every
     // van in World once the match's playlist is final: ResurrectLocation from the van's ResurrectionLocation child actor
     // (without it neither the dead players' cameras nor their components get the place), and, where the match has
@@ -63,28 +91,29 @@ public:
     // the clients' map and the card carrier's van marker read. Run when the bus leaves, before anyone can use a van.
     static void SetUpSpawnMachines(UWorld* World);
 
-    // From 8.30: StartResurrection where ServerOnAttemptInteract binds the stripped method (Hooks::RedirectAddress), and
+    // From 8.30: ResurrectPlayer where ServerOnAttemptInteract binds the stripped method (Hooks::RedirectAddress), and
     // SetSpawnMachineState's native, which keeps the van's SpawnMachineRepData item in step. Nothing on builds without
     // the van.
     static void HookNatives();
 
 private:
-    // Rebooting the player at Index of the van's PlayerIdsForResurrection, then the next one after
+    // 21.40's name and signature (0x14958D850, empty there too; its ServerOnAttemptInteract binds a lambda to
+    // StartResurrectionTimerHandle, 8.30's a method taking only the van): what the interaction's timer runs once
+    // ResurrectionStartDelay is up. Each player whose id the van took and who is still being rebooted comes back through
+    // the game's own respawn (RespawnPlayerAfterDeath: AFortGameModeAthena's PlayerCanRestart and ChoosePlayerStart let
+    // a player with bResurrectingNow restart at their component's ResurrectionLocation, and FinishRestartPlayer clears
+    // it), one every ResurrectionNextPlayerDelay; then OnResurrectionCompleted.
+    void ResurrectPlayer();
+    // Core's: rebooting the player at Index of the van's PlayerIdsForResurrection, then the next one after
     // ResurrectionNextPlayerDelay, then OnResurrectionCompleted.
     void ResurrectPlayer(int32_t Index);
     void OnPlayerPawnResurrected(class APawn* PlayerPawn);
     void OnResurrectionCompleted();
     bool RebootPlayersInAir();
-    void SendRebootStatEvent(APawn* RebootedPawn);
 
-    // SetSpawnMachineState (8.30 exec 0x18359F0, body 0x1073F20) keeps the build's part (the state, OnSpawnMachineStateChanged,
-    // ForceNetUpdate); the server's update of the van's SpawnMachineRepData item is stripped. Core's native runs the
-    // build's and then that update: the item's state and, on cooldown, its start and end (GetCooldownLength).
-    void UpdateSpawnMachineRepData();
     DECLARE_FUNCTION(execSetSpawnMachineState);
     static inline FNativeFuncPtr SetSpawnMachineStateNative = nullptr;
-    AFortGameStateAthena* GetAthenaGameState() const;
 
     // The method the timer's delegate calls (this in rcx, as a member function's).
-    static void StartResurrectionHK(ABuildingGameplayActorSpawnMachine* This);
+    static void ResurrectPlayerHK(ABuildingGameplayActorSpawnMachine* This);
 };

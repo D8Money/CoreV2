@@ -1,11 +1,13 @@
 #include "pch.h"
 #include "Building/BuildingFoundation.h"
+#include "Athena/FortPoiVolume.h"
 #include "Finder.h"
 #include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
 #include "ReflectionParams.h"
 #include "UObject/Class.h"
+#include "Engine/Level.h"
 #include "Engine/LevelStreaming.h"
 #include "Kismet/GameplayStatics.h"
 #include "UObject/UObjectGlobals.h"
@@ -14,6 +16,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFort)
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortBuilding, Log, All);
+
+// Core's native for OnDynamicLevelShown, null on builds that don't need it.
+static UFunction* LevelShownHandler = nullptr;
 
 void ABuildingFoundation::SetDynamicFoundationTransform(const FTransform& NewTransform)
 {
@@ -55,6 +60,16 @@ void ABuildingFoundation::SetDynamicFoundationTransform(const FTransform& NewTra
 #endif
 }
 
+void FDynamicBuildingFoundationRepData::SetRotation(const FQuat& NewRotation)
+{
+    if (Member_RotationRotator.IsAvailable())
+    {
+        Reflection::AccessMember<FRotator>(this, Member_RotationRotator) = NewRotation.Rotator();
+        return;
+    }
+    Reflection::AccessMember<FQuat>(this, Member_Rotation) = NewRotation;
+}
+
 void ABuildingFoundation::OnRep_DynamicFoundationTransform()
 {
     // 9.30 replicates the transform in DynamicFoundationRepData, whose OnRep moves the plot.
@@ -63,7 +78,7 @@ void ABuildingFoundation::OnRep_DynamicFoundationTransform()
         FDynamicBuildingFoundationRepData& RepData = DynamicFoundationRepData;
         const FTransform& Transform = DynamicFoundationTransform;
         RepData.Translation = Transform.Translation;
-        RepData.Rotation = Transform.Rotation;
+        RepData.SetRotation(Transform.Rotation);
         OnRep_DynamicFoundationRepData();
         return;
     }
@@ -73,8 +88,24 @@ void ABuildingFoundation::OnRep_DynamicFoundationTransform()
 
 void ABuildingFoundation::OnRep_DynamicFoundationRepData()
 {
+    // On an enabled plot with bServerStreamedInLevel set, the OnRep also registers the plot with the client's own streaming by
+    // distance (13.00: 0x1FEA540 -> 0x1FE4B40 tests 0xB88 & 2 -> 0x2160990; the same test on 9.41, 11.31, 12.00, 12.21, 12.50,
+    // 12.61 and 13.20). A server must not: its plots stay whoever is near. The first placement comes before the level is in,
+    // so the flag is still clear; a second one in the same world registered the plot. 13.00's Apollo_WaterSetup_Foundations
+    // places its 47 plots again whenever the calendar is fetched again, and from the match's start Fortilla, the Yacht, Sunny
+    // Shores, Pleasant Park's floating half and the oil rigs left the server (108 levels with floor loot) and never came back.
+    // So the OnRep runs here with the flag clear, and it is put back before anything replicates.
+    const bool bKeepsStreaming = Role == ROLE_Authority && Member_bServerStreamedInLevel.IsAvailable() && bServerStreamedInLevel;
+    if (bKeepsStreaming)
+    {
+        bServerStreamedInLevel = false;
+    }
     Reflection::FParams Params(StaticFunction_OnRep_DynamicFoundationRepData());
     Params.Call(this);
+    if (bKeepsStreaming)
+    {
+        bServerStreamedInLevel = true;
+    }
 }
 
 bool ABuildingFoundation::SelectAndSetupMyBuildingLevel(FFortBuildingRandomList* RandomList)
@@ -158,6 +189,23 @@ void ABuildingFoundation::SetDynamicFoundationEnabled(bool bEnabled)
     {
         SelectAndSetupMyBuildingLevel(nullptr);
     }
+    if (ULevelStreaming* const PlotStreaming = LevelShownHandler ? static_cast<ULevelStreaming*>(LevelStreamInfo) : nullptr)
+    {
+        if (bEnabled)
+        {
+            PlotStreaming->OnLevelShown.AddUniqueDynamic(this, LevelShownHandler->GetFName());
+            // On again before its level has left the world: nothing is shown a second time.
+            ULevel* const Level = PlotStreaming->LoadedLevel;
+            if (Level && ULevel::HasIsVisible() && Level->bIsVisible)
+            {
+                AFortPoiVolume::HandleLevelShown(Level);
+            }
+        }
+        else
+        {
+            AFortPoiVolume::HandleLevelHidden(PlotStreaming->LoadedLevel);
+        }
+    }
     // Turned off before its PostUpdate, a plot that doesn't start disabled must not stream its level then. 12.30's PostUpdate
     // (slot 0x104, 0x1B191D0) streams a StartEnabled_Stationary plot (and a StartEnabled_Dynamic one once bTransformSet is set)
     // whatever its FoundationEnabledState; only StartDisabled waits for Enabled. Epic's servers ran one match each, so the
@@ -233,6 +281,22 @@ void ABuildingFoundation::SetDynamicFoundationEnabled(bool bEnabled)
         : bStreamFollows ? (bEnabled ? TEXT(", its level streaming in again") : TEXT(", its level streaming out"))
         : bKeptOut ? TEXT(", before its PostUpdate: its level isn't streamed") : TEXT(""));
 #endif
+}
+
+void ABuildingFoundation::OnDynamicLevelShown()
+{
+    if (ULevelStreaming* const Streaming = LevelStreamInfo)
+    {
+        AFortPoiVolume::HandleLevelShown(Streaming->LoadedLevel);
+    }
+}
+
+DEFINE_FUNCTION(ABuildingFoundation::execOnDynamicLevelShown)
+{
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<ABuildingFoundation*>(Context)->OnDynamicLevelShown();
+    P_NATIVE_END;
 }
 
 void ABuildingFoundation::OnRep_FoundationEnabled(bool bOldEnabled)
@@ -329,6 +393,11 @@ void ABuildingFoundation::HookNatives()
             return;
         }
         Enabled->SetNativeFunc(&execSetDynamicFoundationEnabled);
+        // Only builds whose volumes can come in such a level: their own late registration is the calendar's (13.00+).
+        if (AFortPoiVolume::HasEventsEnabledDuring())
+        {
+            LevelShownHandler = StaticClass()->AddNativeFunction(L"OnDynamicLevelShown", &execOnDynamicLevelShown);
+        }
         UE_LOG(LogFort, Log, TEXT("Hook ABuildingFoundation::SetDynamicFoundationEnabled: native"));
     }
 #endif

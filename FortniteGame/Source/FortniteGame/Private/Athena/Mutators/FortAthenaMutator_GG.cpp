@@ -11,6 +11,7 @@
 #include "FortKismetLibrary.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/GameStateBase.h"
+#include "GameplayTagContainer.h"
 #include "Items/FortInventoryOwnerInterface.h"
 #include "Items/FortItemDefinition.h"
 #include "Algo/AllOf.h"
@@ -18,6 +19,7 @@
 #include "Log.h"
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
+#include "UObject/UnrealType.h"
 
 #include <format>
 #include "Logging/LogMacros.h"
@@ -54,11 +56,13 @@ AFortAthenaMutator_GG* AFortAthenaMutator_GG::GetCurrent(UWorld* World)
     return nullptr;
 }
 
-void AFortAthenaMutator_GG::GetAwardElims(TArray<int32_t>& OutElims, int32_t& OutHighest) const
+// BeginPlay's build of AwardEntriesAtElimMap, read straight from WeaponEntries: the sorted AwardAtElim keys of the
+// enabled entries with a weapon, and the highest (HighestElimToAwardWeaponAt, 0 with none).
+static void GetAwardElims(const AFortAthenaMutator_GG* Mutator, TArray<int32_t>& OutElims, int32_t& OutHighest)
 {
     OutElims.Reset();
     OutHighest = 0;
-    const TStructArray<FGunGameGunEntry>& Entries = WeaponEntries;
+    const TStructArray<FGunGameGunEntry>& Entries = Mutator->WeaponEntries;
     for (int32_t Index = 0; Index < Entries.Num(); ++Index)
     {
         const FGunGameGunEntry& Entry = Entries[Index];
@@ -73,7 +77,9 @@ void AFortAthenaMutator_GG::GetAwardElims(TArray<int32_t>& OutElims, int32_t& Ou
     Algo::Sort(OutElims);
 }
 
-int32_t AFortAthenaMutator_GG::GetAwardElimForPlayer(AFortPlayerStateAthena* PlayerState) const
+// The client's tier lookup (0x13034A0): the player's KillScore (counted down from the highest key in a reverse
+// game), clamped to the keys, then the key itself or the nearest one past it; -1 for none.
+static int32_t GetAwardElimForPlayer(const AFortAthenaMutator_GG* Mutator, AFortPlayerStateAthena* PlayerState)
 {
     if (!PlayerState)
     {
@@ -81,8 +87,8 @@ int32_t AFortAthenaMutator_GG::GetAwardElimForPlayer(AFortPlayerStateAthena* Pla
     }
     TArray<int32_t> Elims;
     int32_t Highest = 0;
-    GetAwardElims(Elims, Highest);
-    const bool bReverse = GameIsReverse.GetValueAtLevel(GunGameCurveLevel) > 0.0f;
+    GetAwardElims(Mutator, Elims, Highest);
+    const bool bReverse = Mutator->GameIsReverse.GetValueAtLevel(GunGameCurveLevel) > 0.0f;
     int32_t Elim = PlayerState->GetKills();
     if (bReverse)
     {
@@ -114,10 +120,11 @@ int32_t AFortAthenaMutator_GG::GetAwardElimForPlayer(AFortPlayerStateAthena* Pla
     return -1;
 }
 
-void AFortAthenaMutator_GG::GetWeaponsAtElim(int32_t Elim, TArray<UFortWeaponItemDefinition*>& OutWeapons) const
+// AwardEntriesAtElimMap[Elim]'s weapons.
+static void GetWeaponsAtElim(const AFortAthenaMutator_GG* Mutator, int32_t Elim, TArray<UFortWeaponItemDefinition*>& OutWeapons)
 {
     OutWeapons.Reset();
-    const TStructArray<FGunGameGunEntry>& Entries = WeaponEntries;
+    const TStructArray<FGunGameGunEntry>& Entries = Mutator->WeaponEntries;
     for (int32_t Index = 0; Index < Entries.Num(); ++Index)
     {
         const FGunGameGunEntry& Entry = Entries[Index];
@@ -125,6 +132,29 @@ void AFortAthenaMutator_GG::GetWeaponsAtElim(int32_t Elim, TArray<UFortWeaponIte
         {
             OutWeapons.Add(Entry.Weapon);
         }
+    }
+}
+
+// Epic's bot asks its skills, not the mode, for endless ammo (AFortAthenaAIBotController::HasInfiniteAmmo, 13.40
+// 0x1BC3AD0, intact): a gun with one of InfiniteAmmoCheats' tags has it, and Phoebe_SkillSets leaves the bows and
+// launchers out (Phoebe.Skill.Inventory.Cheat.UseInfiniteAmmo.*). The tier's weapon joins the bot's own copy of the list,
+// or the bot has one magazine and nothing to reload from. 21.40 has bHasInfiniteAmmoForAllWeapons on the skill set.
+static void AddInfiniteAmmoCheat(AFortAthenaAIBotController* Bot, const UFortWeaponItemDefinition* Weapon)
+{
+    static UClass* const SkillSetClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaAIBotInventoryDigestedSkillSet");
+    static UProperty* const Property = SkillSetClass ? SkillSetClass->FindPropertyByName(FName(L"InfiniteAmmoCheats", FNAME_Find)) : nullptr;
+    static const bool bTagContainer = Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UStructProperty)
+        && static_cast<UStructProperty*>(Property)->Struct->GetName().Equals(L"GameplayTagContainer");
+    UObject* const SkillSet = bTagContainer ? static_cast<UObject*>(Bot->CacheInventoryDigestedSkillSet) : nullptr;
+    // Without skill sets of its own the bot reads the class default object, which every bot shares.
+    if (!SkillSet || !Weapon || SkillSet->HasAnyFlags(RF_ClassDefaultObject))
+    {
+        return;
+    }
+    FGameplayTagContainer& InfiniteAmmoCheats = *Property->ContainerPtrToValuePtr<FGameplayTagContainer>(SkillSet);
+    for (const FGameplayTag& Tag : static_cast<const FGameplayTagContainer&>(Weapon->GameplayTags).GameplayTags)
+    {
+        InfiniteAmmoCheats.AddTag(Tag);
     }
 }
 
@@ -138,9 +168,9 @@ void AFortAthenaMutator_GG::AwardWeapons(AFortPlayerStateAthena* PlayerState)
     // 🟡 Inferred: the old tier's weapons go first; the new ones come loaded, and the game's ShouldHaveInfiniteAmmo
     // override (UseInfiniteAmmo) keeps them loaded. Only a server build, or a capture of the inventory's changes at an
     // elimination, would say more.
-    const int32_t Elim = GetAwardElimForPlayer(PlayerState);
+    const int32_t Elim = GetAwardElimForPlayer(this, PlayerState);
     TArray<UFortWeaponItemDefinition*> Weapons;
-    GetWeaponsAtElim(Elim, Weapons);
+    GetWeaponsAtElim(this, Elim, Weapons);
     if (Weapons.Num() == 0)
     {
         return;
@@ -167,6 +197,9 @@ void AFortAthenaMutator_GG::AwardWeapons(AFortPlayerStateAthena* PlayerState)
         return;
     }
 
+    // The class's own answer to ShouldHaveInfiniteAmmo (10.40 0x1301920, slot 0x111, intact) is UseInfiniteAmmo at the
+    // player's elimination tier (1 without a curve in 10.40). No bot asks it.
+    const bool bInfiniteAmmo = Member_UseInfiniteAmmo.IsAvailable() && UseInfiniteAmmo.GetValueAtLevel(static_cast<float>(Elim)) > 0.0f;
     if (PlayerController)
     {
         for (int32_t Index = 0; Index < Assigned.Num(); ++Index)
@@ -200,19 +233,32 @@ void AFortAthenaMutator_GG::AwardWeapons(AFortPlayerStateAthena* PlayerState)
             if (!Assigned.Contains(Weapons[Index]))
             {
                 Given.Add(Weapons[Index]);
+                if (bInfiniteAmmo)
+                {
+                    AddInfiniteAmmoCheat(PhoebeBot, Weapons[Index]);
+                }
             }
         }
         PhoebeBot->SwapGrantedItems(Removed, Given);
     }
     else
     {
-        // The bot takes them as a playlist grant, which adds and doesn't swap: a weapon of a kind it already holds
-        // stays out.
+        // The old tier's weapons go first: Core's bot holds one gun of each kind, three at most (WeaponSlotFor), so the next
+        // tier's gun of a kind it still held stayed out (#1222).
+        for (int32_t Index = 0; Index < Assigned.Num(); ++Index)
+        {
+            if (Assigned[Index] && !Weapons.Contains(Assigned[Index]))
+            {
+                Bot->RemoveGrantedItem(Assigned[Index]);
+            }
+        }
+        // Core's bot reloads from its own ammo: with one magazine a tier and nothing to reload from, it ended on the
+        // pickaxe (#1222).
         for (int32_t Index = 0; Index < Weapons.Num(); ++Index)
         {
             if (!Assigned.Contains(Weapons[Index]))
             {
-                Bot->GiveGrantedItem(Weapons[Index], 1);
+                Bot->GiveGrantedItem(Weapons[Index], 1, bInfiniteAmmo);
             }
         }
     }

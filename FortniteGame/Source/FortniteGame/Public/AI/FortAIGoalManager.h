@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AI/FortAIEncounterInfo.h"
+#include "AIController.h"
 #include "Containers/Array.h"
 #include "FortTeamInfo.h"
 #include "GameFramework/Actor.h"
@@ -74,14 +75,6 @@ struct FAIAssignmentInfo
     void ClearExpiredFrustrationDiscouragements(double CurrentTime);
 };
 
-class AAIController : public AController
-{
-    DefineUnrealClass(AAIController, AIModule)
-
-public:
-    DefineUProperty(UObject*, PerceptionComponent)
-};
-
 class AFortAIController : public AAIController
 {
     DefineUnrealClass(AFortAIController, FortniteGame)
@@ -121,6 +114,7 @@ public:
     DefineUStructProperty(FFortAIAssignmentIdentifier, AssignmentIdentifier)
 
     static bool HasAssignmentIdentifier() { return Member_AssignmentIdentifier.IsAvailable(); }
+    static bool HasAssignmentSettings() { return Member_AssignmentSettings.IsAvailable(); }
     UObject* GetAssignmentSettings() const { return Member_AssignmentSettings.IsAvailable() ? AssignmentSettings : nullptr; }
 
     // The goals AI can take (FFortAIGoal::CanAIUse with the assignment's settings) as goal items of QueryInstance (an
@@ -160,7 +154,14 @@ public:
     DefineUProperty(TArray<UObject*>, WorldAssignments)
     DefineUProperty(TArray<UObject*>, WorldEnemyAssignments)
 
+    // What an assignment gets when its goal query names no settings: an encounter's and the world's, and the enemies'.
+    DefineUProperty(UFortAIAssignmentSettings*, DefaultEncounterAssignmentSettings)
+    DefineUProperty(UFortAIAssignmentSettings*, DefaultEnemyAssignmentSettings)
+
     UObject* FindAssignment(const FFortAIAssignmentIdentifier& Identifier, UObject* EncounterInfo);
+    // FindAssignment, or a new one with these settings and goal provider (13.00 0x1A82370, 21.40's
+    // FindOrCreateAssignmentForGoalComponent 0x153368F70). Only finds on builds whose FindOrCreateAssignment isn't found.
+    UObject* FindOrCreateAssignmentForAI(const FFortAIAssignmentIdentifier& Identifier, AFortAIController* AI, UFortAIAssignmentSettings* OptionalAssignmentSettings, UClass* OptionalGoalProvider);
     FAIAssignmentInfo* GetAssignmentInfo(AFortAIController* AI);
 
     // The goals Pawn's AI can take from the assignments Pawn can use: its encounter's, then the world's, as goal items
@@ -194,6 +195,9 @@ public:
     DECLARE_FUNCTION(execSetCurrentGoalDiscouragement);
 
 private:
+    // Core's name: gives an encounter's primary assignment the settings 14.10's encounters no longer do
+    // (GetCurrentForEncounterAssignments).
+    void SetEncounterAssignmentSettings(UFortAIEncounterInfo* Encounter);
     // One list of assignments' part of AddValidGoalsForAIToEQI / AddValidGoalsForAI (6.20 0xABAEA0 / 0xABADD0).
     void AddValidGoalsForAIToEQI(AFortAIPawn* Pawn, const TArray<UObject*>& Assignments, void* QueryInstance);
     void AddValidGoalsForAI(AFortAIPawn* Pawn, const TArray<UObject*>& Assignments, TArray<FFortAIAssignmentGoalInfo>& OutGoals);

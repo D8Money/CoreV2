@@ -2,6 +2,7 @@
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
 #include "Athena/AI/FortAthenaAIBotController.h"
+#include "Athena/AI/FortServerBotManagerAthena.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerPawnAthena.h"
@@ -17,6 +18,7 @@
 #include "GameFramework/Pawn.h"
 #include "GameplayTagContainer.h"
 #include "Hooks.h"
+#include "Items/FortInventory.h"
 #include "Logging/LogMacros.h"
 #include "Minigame/FortMinigame.h"
 #include "Minigame/FortMinigameManager.h"
@@ -24,10 +26,15 @@
 #include "ObjectLayout.h"
 #include "Packed.h"
 #include "Pawns/FortPawn.h"
+#include "Player/FortControllerComponent_InventoryService.h"
+#include "Player/FortControllerComponent_TransientQuests.h"
 #include "Player/FortPlayerControllerZone.h"
 #include "Quests/FortQuestManager.h"
 #include "Athena/FortPlayerControllerAthenaXPComponent.h"
+#include "Athena/Mutators/FortAthenaMutator_Heist.h"
+#include "Athena/Mutators/FortAthenaMutator_Payback.h"
 #include "ReflectionParams.h"
+#include "RemoteControlledPawn/FortRemoteControlledPawnAthena.h"
 #include "Templates/Casts.h"
 #include "TimerManager.h"
 #include "UObject/Class.h"
@@ -37,6 +44,10 @@
 #include "Templates/UnrealTemplate.h"
 
 #include <cstring>
+
+#if WITH_SERVER_CODE
+#include "FortPlayerConversationComponent.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogFortPlayerController, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFortPlayerController)
@@ -67,11 +78,11 @@ static bool IsSwitchingToSpectate(uint8_t DeathCause)
 
 // A team game: the game mode's bSquadPlay up to 4.2. 4.4 drops it and reads the playlist instead: its team win
 // (4.4.2 0xA74DB0, RemoveFromAlivePlayers' last call) checks "cmp [CurrentPlaylistData + MaxTeamSize], 1; jle".
-static bool IsSquadPlay(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState)
+bool AFortGameModeAthena::IsSquadPlay(AFortGameStateAthena* GameState)
 {
-    if (AFortGameModeAthena::HasSquadPlay())
+    if (HasSquadPlay())
     {
-        return GameMode->bSquadPlay;
+        return bSquadPlay;
     }
     UFortPlaylist* Playlist = AFortGameStateAthena::HasCurrentPlaylist() && UFortPlaylist::HasMaxTeamSize() ? static_cast<UFortPlaylist*>(GameState->GetCurrentPlaylist()) : nullptr;
     return Playlist && Playlist->MaxTeamSize > 1;
@@ -200,6 +211,16 @@ bool FDeathInfo::FinisherOrDownerIsAnyActor()
     return bAnyActor;
 }
 
+void FDeathInfo::GetPawnTags(AFortPawn* Pawn, FGameplayTagContainer& OutTags)
+{
+    FGameplayTagContainer Tags;
+    if (UAbilitySystemComponent* const AbilitySystem = Pawn ? static_cast<UAbilitySystemComponent*>(Pawn->AbilitySystemComponent) : nullptr)
+    {
+        AbilitySystem->GetOwnedGameplayTags(Tags);
+    }
+    OutTags = Tags;
+}
+
 void AFortPlayerControllerAthena::SpectateOnDeath()
 {
     Reflection::FParams Params(StaticFunction_SpectateOnDeath());
@@ -299,7 +320,25 @@ void AFortGameModeAthena::SendRankStatEvent(AFortPlayerControllerAthena* Control
     if (UFortQuestManager* QuestManager = PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr)
     {
         const FGameplayTagContainer NoTags;
-        QuestManager->SendNamedStatEvent(L"AthenaRank", nullptr, NoTags, NoTags, 1, true);
+        FGameplayTagContainer SourceTags;
+        // 14.00's punch card asks for a win with a friend (quest_s14_punchcard_winwithfriend: source tag
+        // Quest.Metadata.PlayedWithSquadFriend). The build only registers the tag, so its sender was this event's: the friends
+        // are those the player's client named (ServerSendSquadFriend), as for SquadFriend.Count.
+        const FGameplayTag PlayedWithSquadFriend{ FName(L"Quest.Metadata.PlayedWithSquadFriend", FNAME_Find) };
+        AFortPlayerStateAthena* const PlayerState = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState)));
+        if (!PlayedWithSquadFriend.TagName.IsNone() && PlayerState && AFortPlayerStateAthena::HasFriendsInSquad() && PlayerState->FriendsInSquad.Num() > 0)
+        {
+            SourceTags.AddTag(PlayedWithSquadFriend);
+        }
+        // 9.30's 14 Days of Summer ask for a top 20 with the bus driver thanked (quest_br_fds_thankbusdriver_and_top20:
+        // "Source.Tags HasTag Gameplay.Action.Player.ThankBusDriver" on an AthenaRank row). Natively only the thanks' own
+        // event carries the tag (9.41 0x11C5E80), so this event's stripped sender added it, from the player state.
+        const FGameplayTag ThankedBusDriver{ FName(L"Gameplay.Action.Player.ThankBusDriver", FNAME_Find) };
+        if (!ThankedBusDriver.TagName.IsNone() && PlayerState && AFortPlayerStateAthena::HasThankedBusDriver() && PlayerState->bThankedBusDriver)
+        {
+            SourceTags.AddTag(ThankedBusDriver);
+        }
+        QuestManager->SendNamedStatEvent(L"AthenaRank", nullptr, NoTags, SourceTags, 1, true);
     }
 #endif
 }
@@ -337,12 +376,26 @@ void AFortPlayerControllerAthena::SendDeathStatEvent(AFortPawn* DeadPawn, APawn*
         return;
     }
     FGameplayTagContainer TargetTags;
+    FGameplayTagContainer SourceTags = DamageTags;
     if (KillerPawn && reinterpret_cast<UObject*>(KillerPawn) != reinterpret_cast<UObject*>(DeadPawn))
     {
         UFortQuestManager::AppendOwnedGameplayTags(reinterpret_cast<UObject*>(KillerPawn), TargetTags);
+        // 13.00's quest_s13_feat_death_marauder asks for the killer among the source tags (Pawn.Athena.NPC.Gibson) and a
+        // player as the target (Homebase.Class), as a Kill event has them. Not for a fall or the storm, whose rows ask for no
+        // class on the target.
+        const FGameplayTag NPCTag{ FName(L"Pawn.Athena.NPC", FNAME_Find) };
+        const FGameplayTag EnvironmentTag{ FName(L"Gameplay.Damage.Environment", FNAME_Find) };
+        if (!NPCTag.TagName.IsNone() && TargetTags.HasTag(NPCTag) && (EnvironmentTag.TagName.IsNone() || !DamageTags.HasTag(EnvironmentTag)))
+        {
+            SourceTags.AppendTags(TargetTags);
+            FGameplayTagContainer PlayerTags;
+            FGameplayTagContainer ContextTags;
+            QuestManager->GetSourceAndContextTags(PlayerTags, ContextTags);
+            TargetTags.AppendTags(PlayerTags);
+        }
     }
     TargetTags.AppendTags(DamageTags);
-    QuestManager->SendNamedStatEvent(L"Death", reinterpret_cast<UObject*>(KillerPawn), TargetTags, DamageTags, 1, false);
+    QuestManager->SendNamedStatEvent(L"Death", reinterpret_cast<UObject*>(KillerPawn), TargetTags, SourceTags, 1, false);
 #endif
 }
 
@@ -351,9 +404,11 @@ void AFortPlayerControllerAthena::SendDeathStatEvent(AFortPawn* DeadPawn, APawn*
 // ALL(Minigame.Stat.Deaths), source tags NONE(Gameplay.Damage.MinigameClassSlotSwitchSuicide): the damage's tags go with
 // the source). That count, the game's PlayerDeathsStatFilter in RoundStats, is what AFortMinigame::IsPlayerOutOfLives
 // (10.40 0x17354A0) holds against GetMaxLivesForPlayer (the settings machine's Spawns), and the scoreboard's
-// "Eliminated". No code left in 10.40 or 11.00 sends it: their global tag (10.40's +0x1978) is only ever initialised,
-// and no SendStatEventWithTags caller passes it. 🟡 Core's: the stripped handler is taken to be the sender, the one
-// stripped step of the pawn's death before both respawn checks, with the minigame manager's own source and context tags.
+// "Eliminated". No code left in 10.40 or 11.00 sends it: their global tag (10.40's +0x1978) is only ever initialised, and
+// no SendStatEventWithTags caller passes it. 8.51's 11 callers have none for a death either (its Killed, 0x12E1170, tells
+// the contributors' minigame managers of the assist and the score). 🟡 Core's: the stripped handler is taken to be the
+// sender, the one stripped step of the pawn's death before both respawn checks, with the minigame manager's own source and
+// context tags.
 // The death in the player's island game (Minigame.Stat.Deaths), from OnPawnDied.
 static void SendMinigameDeathStatEvent(AFortPlayerControllerAthena* PlayerController, APawn* KillerPawn, const FGameplayTagContainer& DamageTags)
 {
@@ -508,17 +563,34 @@ void AFortPlayerControllerAthena::HookVTables()
         return;
     }
     SwapStripped(L"AFortPlayerControllerAthena::OnPawnDied", Index, Natives::AFortPlayerControllerZone_OnPawnDiedWithPawn ? reinterpret_cast<void*>(&OnPawnDiedWithPawnHK) : reinterpret_cast<void*>(&OnPawnDiedHK));
+    // The respawn invalidation watcher the restored handler starts (8.40+) ends in FixupInvalidRespawnStats once a waiting
+    // player's respawn is no longer allowed (died in the storm on InfiniteRespawnExceptStorm, a mutator's no): it clears
+    // the respawn's timers and has the game mode take the player out, the same stripped call as PawnPendingDestroy's
+    // (21.40 FixupInvalidRespawnStats 0x1490F39C0 -> CleanupLatePlayerRespawnAttempt 0x148FAFFA0). Its other callers,
+    // HandleGamePhaseChanged at EndGame and ClientNotifyAbortRespawn, reach the same call.
+    if (uint8_t* const FixupCall = Finder::FixupInvalidRespawnStatsRemovalCall())
+    {
+        Hooks::RedirectCall(L"AFortPlayerControllerAthena::FixupInvalidRespawnStats -> AFortGameModeAthena::CleanupLatePlayerRespawnAttempt", FixupCall,
+            reinterpret_cast<void*>(&AFortGameModeAthena::CleanupLatePlayerRespawnAttemptCall));
+    }
     AFortPlayerStateAthena::HookSecondsAliveCalls();
     // The player state's own store of a death, which the restored handler hands its FDeathInfo to (OnPawnDied). From
-    // 6.01 only: every reader of a stored death was read in 6.01's and 6.02's images, no older build's, and bInitialized
-    // (from 4.4) changes what each of them does. Older builds keep the report written field by field. 6.01 to 6.22 are
+    // 5.41 only: every reader of a stored death was read in 5.41's, 6.01's and 6.02's images (in 6.00's the store, the
+    // respawn rule, its clear and the squad bar's), no older build's, and bInitialized (from 4.4) changes what each of them
+    // does. Older builds keep the report written field by field. 6.01 to 6.22 are
     // the builds whose game state reflects bAllowRespawning; 6.30 (CL-4573096) drops it and reflects the game state's
     // IsRespawningAllowed instead (AFortGameModeAthena::IsRespawningAllowed), and keeps every reader. Gated on the
     // first alone, 6.30 to 7.20 stored no death the game's way, so the volume manager's respawn place for a player
     // (7.10 0xDBAD80: the minigame of the volume the death is in, AFortMinigame::OverridePlayerSpawnLocation, whose
     // ChoosePlayerStart takes the player's latest Creative checkpoint, a spawn pad or the air) was never asked, and the
     // game mode's FinishRestartPlayer (7.10 0xC2AB10) never moved the respawned pawn (PongooDev/CoreV2#492).
-    if ((AFortGameStateAthena::HasAllowRespawning() || AFortGameStateZone::HasIsRespawningAllowed()) && FDeathInfo::HasInitialized() && Natives::AFortPlayerStateAthena_ToDeathCause)
+    // 6.00 reflects neither, but has the same store (0xFFFF80091AE9A900, the knock's at 0xFFFF80091AEAC7C7), the same
+    // IsRespawningAllowed (AFortGameModeAthena::HookVTables found its slot) and the same clear in RespawnPlayerAfterDeath
+    // (0xFFFF80091AE77460); the pawn's death handler asks the rule right after this handler (0xFFFF80091AE98E10).
+    // 5.41 (CL-4363240) has them all too: the store 0xC57200 (the knock's at 0xC69827), the rule 0xBF1BF0, the clear in
+    // RespawnPlayerAfterDeath (0xC31300) and the same readers.
+    if ((AFortGameStateAthena::HasAllowRespawning() || AFortGameStateZone::HasIsRespawningAllowed() || Natives::AFortGameModeAthena_IsRespawningAllowedIndex >= 0)
+        && FDeathInfo::HasInitialized() && Natives::AFortPlayerStateAthena_ToDeathCause)
     {
         const ptrdiff_t DeathInfoOffset = AFortPlayerStateAthena::DeathInfoOffset();
         const ptrdiff_t DeathCircumstanceOffset = FDeathInfo::DeathCircumstanceOffset();
@@ -643,18 +715,39 @@ float AFortPlayerPawnAthena::GetDeathInfoDistance(AFortPawn* Victim, APawn* Fini
     return Distance;
 }
 
+// Whether a teammate without a pawn comes back: in a mode that brings some of its players back (the playlist's respawn except
+// in the storm, a mutator's lives), one who died to respawn stays among the alive players until they do.
+static bool IsWaitingToRespawn(AFortPlayerControllerAthena* PlayerController, AFortPlayerStateAthena* Member)
+{
+    AFortPlayerControllerAthena* const Controller = Member ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(Member->GetOwner())) : nullptr;
+    AFortGameModeAthena* const GameMode = Controller && Controller != PlayerController ? AFortGameModeAthena::GetCurrent(PlayerController) : nullptr;
+    return GameMode && AFortGameModeAthena::HasAlivePlayers() && static_cast<const TArray<AFortPlayerControllerAthena*>&>(GameMode->AlivePlayers).Contains(Controller)
+        && GameMode->IsRespawningAllowed(Member);
+}
+
 static bool IsTeamOut(AFortPlayerControllerAthena* PlayerController)
 {
-    // 1.9 0x42A310: not before the aircraft has gone, then once none of TeamMembers has a pawn that is still in play (a
+    // 1.9 0x42A310: not before the aircraft has gone (below), then once none of TeamMembers has a pawn that is still in play (a
     // dead pawn is torn off before its controller hears of the death, 1.9.1 0x426B90). 1.11 moved only the HUD's list to
     // SquadMembers: TeamMembers is still the team the place and the wins are for (OnPawnDied fills it), and the team is
     // out as the game counts it, when no one on the team stands (2.1's count of the team's standing players, 0x43BC30,
     // reads TeamMembers; its DBNO handling, 0x48F2E0, looks for a teammate standing on the team, not the squad).
     UWorld* World = PlayerController->GetWorld();
     AFortGameStateAthena* GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
-    if (GameState && GameState->GamePhase <= EAthenaGamePhase::GetAircraft())
+    if (GameState && GameState->GamePhase <= EAthenaGamePhase::GetWarmup())
     {
         return false;
+    }
+    // While the bus flies a teammate still aboard has no pawn, so there the game mode's alive players and bots say who is
+    // in. Nothing places a team later, and one that was out by then had no place, results or XP (14.10: the phase lasts up
+    // to 39 s, the first players land after 25 s).
+    if (GameState && GameState->GamePhase == EAthenaGamePhase::GetAircraft())
+    {
+        AFortGameModeAthena* const GameMode = AFortGameModeAthena::GetCurrent(PlayerController);
+        if (!GameMode || GameMode->HasTeammateInMatch(PlayerController))
+        {
+            return false;
+        }
     }
     // Battle Royale's player bots in the team's empty places ("Fill players' teams with bots", CoreV2 #233) keep it in:
     // its place is the bots' manager's to give once the last of them is out (FCoreAthenaBotManager::RemoveFromAliveBots).
@@ -673,9 +766,15 @@ static bool IsTeamOut(AFortPlayerControllerAthena* PlayerController)
         for (int32_t MemberIndex = 0; Controllers && MemberIndex < Controllers->Num(); ++MemberIndex)
         {
             AController* Controller = (*Controllers)[MemberIndex];
+            // A Decoy Grenade's copy is on its thrower's team (JoinTeam): the team is out while it still stands.
+            // Only a player's own death asks this (OnPawnDied), so never for a team of Marauders or henchmen alone.
+            if (UFortServerBotManagerAthena::IsNonParticipant(reinterpret_cast<const UObject*>(Controller)))
+            {
+                continue;
+            }
             AFortPlayerStateAthena* Member = Controller ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState))) : nullptr;
             AFortPlayerPawn* MemberPawn = Member ? Member->GetCurrentPawn() : nullptr;
-            if (MemberPawn && !MemberPawn->bTearOff)
+            if ((MemberPawn && !MemberPawn->bTearOff) || IsWaitingToRespawn(PlayerController, Member))
             {
                 return false;
             }
@@ -687,12 +786,42 @@ static bool IsTeamOut(AFortPlayerControllerAthena* PlayerController)
     {
         AFortPlayerStateAthena* Member = Members[MemberIndex];
         AFortPlayerPawn* MemberPawn = Member ? Member->GetCurrentPawn() : nullptr;
-        if (MemberPawn && !MemberPawn->bTearOff)
+        if ((MemberPawn && !MemberPawn->bTearOff) || IsWaitingToRespawn(PlayerController, Member))
         {
             return false;
         }
     }
     return true;
+}
+
+void AFortPlayerControllerAthena::PlaceTeamOut(AFortGameStateAthena* GameState, int32_t Place)
+{
+    AFortPlayerStateAthena* AthenaState = AthenaStateOf(this);
+    if (!AthenaState || !GameState || !Natives::AFortPlayerControllerAthena_SetTeamPlace)
+    {
+        return;
+    }
+#if WITH_SERVER_CODE
+    // A Getaway team that escaped keeps its place 1: before 10.40 its player's pawn is killed as they leave.
+    if (AFortAthenaMutator_Heist::HasEscaped(AFortGameModeAthena::GetCurrent(this), AthenaState))
+    {
+        return;
+    }
+#endif
+    Natives::AFortPlayerControllerAthena_SetTeamPlace(this, Place);
+    // The team info's bTeamIsDead (CoreV2 #1022): from 11.00 the bots' win, the end once no player is left (12.00
+    // 0x17AF9C0, from the RemoveFromAlivePlayers that follows), places every AFortTeamInfoAthena with members that has neither
+    // TeamPlacement 1 nor bTeamIsDead, the first ones as winners: with it unset, the last players' own team (the
+    // lowest team index) won the Victory Royale after both were out. No 12.00 code sets it (its server writer is
+    // stripped: 12.00's writes at the member's offset are other classes', and 21.40's PDB names no setter); best
+    // guess at Epic's place, as the team goes out. Not for a deferred place, which the end of the
+    // match still gives (its placing, 12.00 0x17AF740, can skip teams with bTeamIsDead).
+    AFortTeamInfo* const PlayerTeam = AFortPlayerState::HasPlayerTeam() ? static_cast<AFortTeamInfo*>(AthenaState->PlayerTeam) : nullptr;
+    AFortTeamInfoAthena* const Team = PlayerTeam ? Cast<AFortTeamInfoAthena>(reinterpret_cast<UObject*>(PlayerTeam)) : nullptr;
+    if (Team && Team->SetTeamIsDead())
+    {
+        UE_LOG(LogFortDeath, Log, TEXT("PlaceTeamOut: %s's team %s is dead (bTeamIsDead)"), *GetName(), *Team->GetName());
+    }
 }
 
 void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Damage, const FGameplayTagContainer& DamageTags, const FVector& Momentum, AController* Instigator, AActor* DamageCauser, AController* Downer)
@@ -726,6 +855,8 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     {
         SendMinigameDeathStatEvent(this, Instigator && Instigator != this ? Instigator->GetPawn() : nullptr, DamageTags);
     }
+    // Best guess: the component's own tick only looks at a player who has a pawn (15.00 CL-14835335 0x9E8220).
+    UFortPlayerConversationComponent::ServerAbortConversation(this);
 #endif
     // 1.9 0x42DB20. Zone's handler first: the death report and ClientOnPawnDied, the inventory drop and where the
     // controller stands (Core's, PawnDiedInventoryDropCall).
@@ -737,6 +868,14 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     {
         Natives::AFortPlayerControllerZone_OnPawnDied(this, Damage, DamageTags, Momentum, Instigator, DamageCauser, Downer);
     }
+#if WITH_SERVER_CODE
+    // What the game's own code changed in the inventory without an update of Core's: from 15.00 it keeps the dead pawn
+    // possessed (AFortInventory::HandleInventoryLocalUpdate).
+    if (AFortInventory* const DeadInventory = WorldInventory; DeadInventory && AFortInventory::HasPendingLocalUpdate(DeadInventory))
+    {
+        DeadInventory->HandleInventoryLocalUpdate();
+    }
+#endif
     // 3.5 keeps this much of its own body (3.5.1 0xA27A00): the player's map marker goes on the server.
     if (Natives::AFortPlayerControllerAthena_RemoveMapCursor && Role == ROLE_Authority)
     {
@@ -768,7 +907,7 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     {
         // The death report the death screen shows (OnRep_DeathInfo): how the player died, and who downed them, else who
         // eliminated them, else themselves. The eliminator's client gets its kill feed line.
-        // From 6.01 it is stored as the game stores one (HasSetDeathInfo): built apart, as the pawn's DBNO handling
+        // From 5.41 it is stored as the game stores one (HasSetDeathInfo): built apart, as the pawn's DBNO handling
         // builds a knock's on its stack (6.02 0xC5BE12), and handed whole to the player state's own store (0xC4A090),
         // which sets bInitialized. The stripped handler was that store's other caller: its kill feed line prints bDBNO
         // as true or false, and the knock, the one caller left, only ever stores true. Without bInitialized the death is
@@ -866,6 +1005,16 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
                 // state's; this raw copy only points at them for that copy and is never destroyed.
                 FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(DeathInfo.DeathTags), &DamageTags, sizeof(FGameplayTagContainer));
             }
+            FGameplayTagContainer FinisherTags;
+            FGameplayTagContainer VictimTags;
+            if (FDeathInfo::HasPawnTags())
+            {
+                AController* const Finisher = Downer ? Downer : Instigator;
+                FDeathInfo::GetPawnTags(Finisher && Finisher != this ? Cast<AFortPawn>(reinterpret_cast<UObject*>(Finisher->GetPawn())) : nullptr, FinisherTags);
+                FDeathInfo::GetPawnTags(DeadPawn, VictimTags);
+                FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(DeathInfo.FinisherOrDownerTags), &FinisherTags, sizeof(FGameplayTagContainer));
+                FMemory::Memcpy(&static_cast<FGameplayTagContainer&>(DeathInfo.VictimTags), &VictimTags, sizeof(FGameplayTagContainer));
+            }
             AthenaState->SetDeathInfo(DeathInfo);
             const FVector DeathLocation = FDeathInfo::HasDeathLocation() ? static_cast<FVector>(DeathInfo.DeathLocation) : FVector(0.0f, 0.0f, 0.0f);
             UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s's death is stored by the player state's own store (cause %d, at (%.0f, %.0f, %.0f), circumstance %d)"), *GetName(),
@@ -905,6 +1054,11 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     // RespawnPlayerAfterDeath run once the death penalty's respawn countdown is over. The player stays in the match.
     const bool bRespawning = GameMode && AthenaState && GameMode->IsRespawningAllowed(AthenaState);
     APawn* KillerPawn = Instigator ? Instigator->GetPawn() : nullptr;
+    // Who the player spectates: a Guided Missile's shooter, not the missile. It does its damage the tick after it is
+    // triggered (5.41 0x12584F0, 7.40 0x14E2220), while its shooter still possesses it, gives them their pawn back a second
+    // later and is gone after two, so SpectateOnDeath, five seconds after the death, found its eliminator dead and took
+    // any pawn alive.
+    APawn* const PawnToSpectate = AFortRemoteControlledPawnAthena::ToPlayersOwnPawn(KillerPawn);
     // A player who will respawn spectates meanwhile too, as one who is out does (#426: on Epic's 4.5 Playground the
     // camera went to another player until the respawn). The game's respawn is built for it: before its timer the pawn's
     // death handler (4.5 0xA9B930) sets the controller's bPlayerIsWaiting (+0x510 bit 0x10; the engine's "waiting to
@@ -912,21 +1066,36 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     // 0xAA8410 calls slot 0x7E0, APlayerController's 0x23A7400) restart a controller SpectateOnDeath has put in the
     // Spectating state; without it that restart only takes an Inactive one. So the first spectate comes five seconds
     // after the death, before a 10 s countdown (5.0's Anthem_DeathPenalty, AthenaRespawnDelayOverTime) is over, and not
-    // at all where the countdown is shorter (6.01 and later, 3 s): the respawn stops it (StopSpectatingOnDeath).
+    // at all where the countdown is shorter (6.01 and later, 3 s): the respawn stops it (StopSpectatingOnDeath). From 8.x
+    // the zone's own OnPawnDied starts the game's timer instead (AFortGameModeZone::StartsSpectateAfterDeathTimer).
     if (GameMode && GameMode->bAllowSpectateAfterDeath)
     {
         if (Instigator)
         {
-            PlayerToSpectateOnDeath = KillerPawn;
+            PlayerToSpectateOnDeath = PawnToSpectate;
         }
-        // 1.9: GetWorldTimerManager().SetTimer(Handle, this, &AFortPlayerControllerAthena::SpectateOnDeath, 2, true, 5).
-        // Bound to the controller, so the timer manager drops it with the controller.
-        World->GetTimerManager().SetTimer(SpectateOnDeathTimerHandleOf(this), FTimerDelegate::CreateUObject(this, &AFortPlayerControllerAthena::SpectateOnDeath),
-            SpectateRate, true, SpectateFirstDelay);
+        if (AFortGameModeZone::StartsSpectateAfterDeathTimer())
+        {
+            // The zone's OnPawnDied above started the game's own timer (or left it off: IsSpectatingAllowedAfterDeath said
+            // no, or a respawning player comes back within 5 s of the first spectate, 12.50 0x23B0DE0's "respawn time -
+            // DelayFirst >= 5"). A second timer here asked SpectateOnDeath (and SpectateBeforeRespawn's hide, 12.50
+            // 0x1AF2980) every 2 s after the game's own clear of its handle (0x1B028A0), and spectated players Epic
+            // doesn't.
+            UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s spectates on the game's own timer (first after %.1f s, then every %.1f s)"), *GetName(),
+                AFortGameModeZone::HasSpectateAfterDeathDelays() ? GameMode->GetSpectateAfterDeath_DelayFirst() : -1.0f,
+                AFortGameModeZone::HasSpectateAfterDeathDelays() ? static_cast<float>(GameMode->SpectateAfterDeath_DelayRepeating) : -1.0f);
+        }
+        else
+        {
+            // 1.9: GetWorldTimerManager().SetTimer(Handle, this, &AFortPlayerControllerAthena::SpectateOnDeath, 2, true, 5).
+            // Bound to the controller, so the timer manager drops it with the controller.
+            World->GetTimerManager().SetTimer(SpectateOnDeathTimerHandleOf(this), FTimerDelegate::CreateUObject(this, &AFortPlayerControllerAthena::SpectateOnDeath),
+                SpectateRate, true, SpectateFirstDelay);
+        }
     }
     if (AFortPlayerPawnAthena* AthenaPawn = Cast<AFortPlayerPawnAthena>(reinterpret_cast<UObject*>(DeadPawn)); AthenaPawn && Instigator)
     {
-        AthenaPawn->KillerForSpectatorRotation = KillerPawn;
+        AthenaPawn->KillerForSpectatorRotation = PawnToSpectate;
     }
 
     // Out of the match, once the aircraft is under way, if the player was in it.
@@ -949,7 +1118,9 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
         UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s switches to spectating the island's game, still in the match"), *GetName());
         return;
     }
+    GameMode->NoteEliminatedAgain(AthenaState);
     SendDeathStatEvent(DeadPawn, KillerPawn, DamageTags);
+    GameMode->NoteDeathSourceTags(this, AthenaState, DeadPawn);
     // The elimination is the eliminator's earned kill when they are of another team (the eliminator the death stored,
     // FinisherOrDowner). The game state's mutators hear of it (21.40's FortGameStateAthena_OnPostEarnedKill), which is how
     // 6.31's Team Rumble scores its teams. Its HUD and the game mode's own Tick (the team placements, the win at 100)
@@ -964,7 +1135,15 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
         AFortAthenaAIBotController::AddPlayerBotKill(GameMode, KillerState);
         GameState->OnPostEarnedKill(KillerState);
         SendEarnedEliminationEvent(KillerState, DeadPawn);
+        UFortControllerComponent_InventoryService::GenerateCurrencyOnPawnDeath(Cast<AFortPlayerPawn>(reinterpret_cast<UObject*>(DeadPawn)));
     }
+    AthenaState->BroadcastPawnDied(DeadPawn, KillerState, DamageCauser, Damage);
+    // The death took the bounty's ability, whose end would have forgotten the target: one who comes back may hunt again.
+    if (UFortControllerComponent_TransientQuests* const TransientQuests = UFortControllerComponent_TransientQuests::Get(this))
+    {
+        TransientQuests->TrackedHunterBountyTarget = nullptr;
+    }
+    AFortAthenaMutator_Payback::NotifyDeadStateChanged(GameState, AthenaState, true);
     if (bRespawning)
     {
         // From 8.40 the respawn starts TimeOfPawnCreation over, so this life's time is added now.
@@ -1000,6 +1179,26 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
         UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s is out of %s's spawns and spectates its game, still in the match"), *GetName(), *Minigame->GetName());
         return;
     }
+    // From 4.4 the finisher's pawn, weapon and the death cause go on to the win (ClientNotifyWon's parameters).
+    APawn* FinisherPawn = Instigator && Instigator != this ? KillerPawn : nullptr;
+    AFortPawn* FinisherFortPawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(FinisherPawn));
+    AFortWeapon* FinishingWeapon = FinisherFortPawn ? static_cast<AFortWeapon*>(FinisherFortPawn->CurrentWeapon) : nullptr;
+    UFortWeaponItemDefinition* FinishingWeaponData = FinishingWeapon ? static_cast<UFortWeaponItemDefinition*>(FinishingWeapon->WeaponData) : nullptr;
+    // A mode's mutator that keeps the player among the alive players though they don't respawn (12.50+: 12.61's
+    // Operation: Payload, AFortAthenaMutator_Uranium, outside a round; Spy Games, AFortAthenaMutator_Infiltration, before
+    // the end game): RemoveFromAlivePlayers asks it first and then leaves the player in, with no team out and no place
+    // (21.40 0x148FD7980, 12.61 0xFFFF80099A97DB77). No elimination: Core's place, stats and end-of-match screen
+    // followed for a player the mode brings back itself. The game's own call still runs, for its win check.
+    if (!GameMode->ShouldRemoveFromAlivePlayers(DeathCause))
+    {
+        Natives::AFortGameModeAthena_RemoveFromAlivePlayers(GameMode, this, Instigator ? static_cast<APlayerState*>(Instigator->PlayerState) : nullptr, FinisherPawn,
+            FinishingWeaponData, DeathCause, false);
+        UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s doesn't respawn, but the match's mutators keep them among the alive players (ShouldRemoveFromAlivePlayers): still in the match"),
+            *GetName());
+        return;
+    }
+    // Logout's own kill of a leaver hurt just before: the counts are the match's again before the place reads them.
+    GameMode->NoteKilledLeaving(this);
     AthenaState->SecondsAlive = AthenaState->GetSecondsAlive();
     if (Natives::AFortPlayerControllerAthena_CountTeammatesOut)
     {
@@ -1013,7 +1212,7 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     UE_LOG(LogFortDeath, Log, TEXT("FortGameModeAthena: Player [%s] killed after %d seconds.  Removing from alive players list."), *AthenaState->GetPlayerName(), static_cast<int32_t>(AthenaState->SecondsAlive));
 
     // The team's place is the teams left when its last player is out (before this one is taken off the count).
-    const bool bSquadPlay = IsSquadPlay(GameMode, GameState);
+    const bool bSquadPlay = GameMode->IsSquadPlay(GameState);
     if (bSquadPlay && Natives::AFortPlayerControllerAthena_UpdateTeamMembersIndex >= 0)
     {
         CallVirtual<void>(this, Natives::AFortPlayerControllerAthena_UpdateTeamMembersIndex);
@@ -1029,41 +1228,13 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
     }
     else if (bTeamOut)
     {
-        Natives::AFortPlayerControllerAthena_SetTeamPlace(this, GameState->TeamsLeft);
-        // The team info's bTeamIsDead (CoreV2 #1022): from 11.00 the bots' win, the end once no player is left (12.00
-        // 0x17AF9C0, from RemoveFromAlivePlayers below), places every AFortTeamInfoAthena with members that has neither
-        // TeamPlacement 1 nor bTeamIsDead, the first ones as winners: with it unset, the last players' own team (the
-        // lowest team index) won the Victory Royale after both were out. No 12.00 code sets it (its server writer is
-        // stripped: 12.00's writes at the member's offset are other classes', and 21.40's PDB names no setter); best
-        // guess at Epic's place, as the team goes out. Not for a deferred place, which the end of the
-        // match still gives (its placing, 12.00 0x17AF740, can skip teams with bTeamIsDead).
-        AFortTeamInfo* const PlayerTeam = Finder::ResolveTeamIsDeadLive() && AFortPlayerState::HasPlayerTeam() ? static_cast<AFortTeamInfo*>(AthenaState->PlayerTeam) : nullptr;
-        if (AFortTeamInfoAthena* const Team = PlayerTeam ? Cast<AFortTeamInfoAthena>(reinterpret_cast<UObject*>(PlayerTeam)) : nullptr)
-        {
-            *(reinterpret_cast<uint8_t*>(Team) + Natives::AFortTeamInfoAthena_bTeamIsDead) = 1;
-            UE_LOG(LogFortDeath, Log, TEXT("OnPawnDied: %s was the last of %s, which is dead (bTeamIsDead)"), *GetName(), *Team->GetName());
-        }
+        PlaceTeamOut(GameState, GameState->TeamsLeft);
     }
-    // Battle Royale's player bots (CoreV2 #233) are in the match's counts but not among its alive players: while any is
-    // left, the game's solo win (the last of the alive players, once the count it had was more than 1) mustn't run, so
-    // its count before is held at 0; the bots' manager puts the counts right and checks the win after.
-    // Its team win too (with bSquadPlay: TeamsLeft at 1 or fewer once the team this player leaves without players is
-    // taken off it, 3.5.2 0x9FA050, 3.3 0x9FD930), whose count has the bots' teams in it: in 50v50 a player's death took
-    // it from 2 to 1 and ended the match with both sides' bots still in. It is held above 1 the same way.
     FCoreAthenaBotManager* BotManager = FCoreAthenaBotManager::Get();
-    if (BotManager && BotManager->ShouldHoldNativeWinCheck())
+    if (BotManager)
     {
-        GameState->PlayersLeft = 0;
-        if (bSquadPlay)
-        {
-            GameState->TeamsLeft = FMath::Max(static_cast<int32_t>(GameState->TeamsLeft), 1) + 2;
-        }
+        BotManager->HoldNativeWinCheck(GameState, bSquadPlay);
     }
-    // From 4.4 the finisher's pawn, weapon and the death cause go on to the win (ClientNotifyWon's parameters).
-    APawn* FinisherPawn = Instigator && Instigator != this ? KillerPawn : nullptr;
-    AFortPawn* FinisherFortPawn = Cast<AFortPawn>(reinterpret_cast<UObject*>(FinisherPawn));
-    AFortWeapon* FinishingWeapon = FinisherFortPawn ? static_cast<AFortWeapon*>(FinisherFortPawn->CurrentWeapon) : nullptr;
-    UFortWeaponItemDefinition* FinishingWeaponData = FinishingWeapon ? static_cast<UFortWeaponItemDefinition*>(FinishingWeapon->WeaponData) : nullptr;
     {
         // Endgame's win, which RemoveFromAlivePlayers asks the mutator for, counts the bots on each side (CoreV2 #653).
         const FCoreAthenaBotManager::FScopedTeamAliveBots TeamAliveBots(BotManager && BotManager->IsMutatorControlledMatch() ? BotManager : nullptr);
@@ -1083,16 +1254,20 @@ void AFortPlayerControllerAthena::OnPawnDied(AFortPlayerPawn* DiedPawn, float Da
         MatchXPComponent->SendEndOfMatchQuests(PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr);
     }
     // The team is out: the game mode queues it for removal from the server (AFortGameModeAthena::QueueTeamForServerRemoval,
-    // 6.10 on). No build shows its caller (the call went with the server-only function). Core's: the moment a team is out
-    // in the game's code is RemoveFromAlivePlayers taking its last player off the team's alive count (7.20 0xD14D3A,
-    // which takes the team off TeamsLeft), which is intact code Core doesn't hook, so the restored handler that just
-    // called it makes the call.
+    // 6.10 on). Epic most likely binds it to the event itself: 21.40's OnTeamWipedOutEvent, which the intact
+    // RemoveFromAlivePlayers broadcasts with the team as its alive count runs out (8.51 0xFAE8C0, the game mode's +0x1198;
+    // 13.00 0x1D54720, +0x1480), and 8.51 has no listener left. The delegate isn't reflected, so Core makes the call where
+    // the game broadcasts it: here for a death, in K2_OnLogout for a player who leaves alive.
     if (bTeamOut && AFortGameModeAthena::HasForceKickAfterDeath())
     {
         GameMode->QueueTeamForServerRemoval(static_cast<uint8_t>(AthenaState->TeamIndex));
     }
     GameMode->SendOutliveStatEvents(DeadPawn);
     GameMode->SendPlacementUpdateStatEvents();
+    if (bTeamOut)
+    {
+        GameMode->SendTeamEndOfMatchMedals(AthenaState);
+    }
     // The player's own end-of-match stats, their team still in or not: the screen shows them under "Team Still Alive"
     // until the team's place and the rewards come with the match's results (#403). The tick after, as the game mode's
     // results are looked at, once the death's handling is over.

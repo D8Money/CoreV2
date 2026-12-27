@@ -7,9 +7,13 @@
 #include <utility>
 #include <vector>
 
+class ABuildingSMActor;
+class UBuildingStructuralSupportSystem;
 class UClass;
+class FOutputDeviceRedirector;
 class UFunction;
 class UObject;
+struct FVector;
 
 namespace Finder
 {
@@ -19,6 +23,14 @@ namespace Finder
         uint8_t* ScoreCall = nullptr;
         uint8_t* GrowCall = nullptr;
         uint8_t* ContextCall = nullptr;
+    };
+
+    struct FContestedBuildingSites
+    {
+        uint8_t* CreateCalls[3] = {};
+        ptrdiff_t RequestsOffset = -1;
+        // (support system, building default, location): the piece the grid's slot there last held, a destroyed one too.
+        ABuildingSMActor* (*GetBuildingInGrid)(UBuildingStructuralSupportSystem* This, const ABuildingSMActor* BuildingDefault, const FVector& Location) = nullptr;
     };
 
     struct FConditionalFoundationQuotaSites
@@ -61,6 +73,27 @@ namespace Finder
         // The game state's AI mutator (unreflected) and UFortMovementComp_Character::ManagedTickIndex (unreflected).
         ptrdiff_t AIMutatorOffset = -1;
         ptrdiff_t ManagedTickIndexOffset = -1;
+    };
+
+    // What AFortGameStateAthena::OnServerPlaylistTimerLooped needs (from 12.50, where it is stripped; 12.61's to 13.30's
+    // offsets count from PlaylistEndTime).
+    struct FPlaylistTimerSites
+    {
+        // StartPlaylistTimer's lea of the stripped callback.
+        uint8_t* TimerLea = nullptr;
+        // AFortGameStateAthena::StartPlaylistInducedLastSafeZone and the unreflected flags it sets: the last zone has begun,
+        // the storm's clock is the playlist's, and it began within the final countdown.
+        void* StartPlaylistInducedLastSafeZone = nullptr;
+        ptrdiff_t LastSafeZoneStartedOffset = -1;
+        ptrdiff_t PlaylistTimerShownOffset = -1;
+        ptrdiff_t FinalCountdownShownOffset = -1;
+        // int32 PlaylistSecondsRemainingCount (unreflected).
+        ptrdiff_t SecondsRemainingCountOffset = -1;
+        // AFortGameModeAthena's CheckWinConditionScoringBased and GrantVictoryToAllRemainingTeams.
+        void* CheckWinConditionScoringBased = nullptr;
+        void* GrantVictoryToAllRemainingTeams = nullptr;
+        // AFortAthenaMutator's FortGameStateAthena_OnMutatorControlledWinConditionTimeExpired slot.
+        int32_t WinConditionTimeExpiredIndex = -1;
     };
 
     // 8.40's Air Royale mutator (AFortAthenaMutator_Goose): the stripped SpawnPlane, the build's calls to it, and the
@@ -140,7 +173,8 @@ namespace Finder
     uintptr_t TraceFind(uintptr_t From, size_t MaxInstructions, const std::function<bool(uintptr_t Instruction)>& Match);
     // The fewest instructions from From to Goal over every path the code can take (both sides of each branch, and
     // moved code's branches through the stack), looking at up to MaxInstructions of them; -1 if Goal isn't reached.
-    int32_t RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions);
+    // bWholeImage: also through code the packer put in the unused end of a section that isn't an executable one (14.60).
+    int32_t RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions, bool bWholeImage = false);
 
     uintptr_t ImageBase();
     uintptr_t TextBegin();
@@ -236,11 +270,16 @@ namespace Finder
     // TWeakObjectPtr's Get or IsValid among them. Also add r64, imm32 (Displacement), the object pointer moved onto it.
     bool TakesMemberAddressAt(uintptr_t Function, int32_t Displacement);
     std::vector<uintptr_t> CallsTo(uintptr_t Target, bool bIncludeJumps);
+    // The first place in [Begin, End) with these bytes, -1 for any byte, or 0.
+    uintptr_t FindBytes(uintptr_t Begin, uintptr_t End, const int32_t* Pattern, size_t Length);
 
     int32_t VTableIndex(void** VTable, void* Function, int32_t MaxSlots);
     void** VTableContaining(uintptr_t Function, int32_t Slot, int32_t Slots);
     // Every .rdata slot that holds Function: its entries in vtables.
     std::vector<void**> ReadOnlySlotsHolding(uintptr_t Function);
+    // Every .rdata table that holds at least MinShared of VTable's functions First to First + Count - 1 at their own slots:
+    // VTable itself, and those of its class's relatives, which inherit most of them. A function VTable holds twice doesn't count.
+    std::vector<void**> VTablesSharing(void** VTable, int32_t First, int32_t Count, int32_t MinShared);
     uintptr_t ImportSlot(const char* Module, const char* Symbol);
     bool IsReadable(const void* Pointer, size_t Size);
     uintptr_t LogCategory(const wchar_t* CategoryName);
@@ -259,6 +298,9 @@ namespace Finder
     bool ResolveTextLocalizationManager();
     bool ResolvePlayerControllerConsole();
     bool ResolvePlayerControllerCheats();
+    // Natives::UCheatManager_InitCheatManagerIndex: the last call through a register's memory in APlayerController::AddCheats,
+    // the new cheat manager's InitCheatManager. Game thread; false (logged) where it isn't found.
+    bool ResolveInitCheatManager();
     bool ResolveVoiceConfig();
     // IModularFeatures::Get (Natives::IModularFeatures_Get), from AFortGameModeZone's own lookups of its "VoiceChatToken"
     // feature: the call right before both GetModularFeatureImplementationCount (slot 1) and GetModularFeatureImplementation
@@ -272,6 +314,13 @@ namespace Finder
     bool ResolveMalloc();
     // GConfig, GEngineIni, FConfigCacheIni::Find and FConfigFile::CombineFromBuffer (the online hotfix's ini merge).
     bool ResolveConfigCombine();
+    // GConfig, GGameIni, FConfigCacheIni::GetString and Find, from the purchase flow's read of [EpicPurchaseFlow]; GEngineIni
+    // from FConfigCacheIni::InitializeConfigSystem; FConfigFile::CombineFromBuffer as ResolveConfigCombine finds it. Needs
+    // no voice or online finders, so CoreRedirect can use it at its pak-signing takeover. False where any is missing.
+    bool ResolvePurchaseFlowConfig();
+    // FCoreDelegates::ConfigReadyForUse and FConfigCacheIni::bIsReadyForUse, from the end of InitializeConfigSystem, and the
+    // delegate instance layout from that broadcast. Needs ResolvePurchaseFlowConfig's GConfig. Checked on 12.50 to 14.20.
+    bool ResolveConfigReadyForUse();
     // 5.21+: UFortHotfixManager's after-hotfix handler's FConfigCacheIni::GetArray, GConfig and GGameIni, and its call
     // that hashes the keychain it built from [HotfixedEncryptionKeys] (Sites::FortHotfixManagerKeyChainHashCall).
     bool ResolveHotfixedEncryptionKeys();
@@ -280,10 +329,20 @@ namespace Finder
     // The same, setting Natives::FOnlineSubsystemImpl_IsDedicated and bForceDedicated, for use before ResolveServer.
     bool ResolveOnlineSubsystemIsDedicated();
     bool ResolvePushToTalk();
+    /// <summary>
+    /// The building edit's input: where AFortPlayerController::SetupInputComponent binds the edit mode component's select,
+    /// reset and exit actions. Needs AFortPlayerController's vtable (its default object's). Fills the EditMode natives.
+    /// </summary>
+    bool ResolveEditActions(void** PlayerControllerVTable);
     bool ResolveOnlineVoice();
+    bool ResolveVoiceEngineSubsystem();
     // FPlatformFileManager::Get and FindPlatformFile, from the game's own FindPlatformFile(TEXT("PakFile")) lookups, and
     // FPakPlatformFile::Mount with the offset of bSigned it reads. False (logged once) where they aren't found.
     bool ResolvePakPlatformFileMount();
+    // 14.40+ (IoStore): FCompression::UncompressMemory.
+    bool ResolveUncompressMemory();
+    // 14.40+ (IoStore): FCoreDelegates::GetPakSigningKeysDelegate, which decides whether a container has to be signed.
+    bool ResolvePakSigningKeysDelegate();
     // 8.40+: FPakPlatformFile's vtable and the InitializeAfterSetActive slot, from GetName's lea rax, [L"PakFile"]; ret
     // (its own .rdata slot is slot 14). For CoreRedirect's pak-signing takeover. False (logged once) where not found.
     bool ResolvePakPlatformFileVTable();
@@ -296,9 +355,14 @@ namespace Finder
     bool ResolveEngineInit();
     // FBaseServiceMcp::GetBasicAuth, which every MCP service's vtable holds (packed builds, FFortMcpConfig).
     bool ResolveMcpBasicAuth();
+    // Online::GetSubsystem, from the matchmaking service plugin's ObtainTicket (12.41+ packed builds, FFortMcpConfig).
+    bool ResolveOnlineGetSubsystem();
     bool ResolveVoiceHandshake();
     // 8.30+: UFortAssetManager's StartInitialLoading slot and its game feature state setter.
     bool ResolveFortAssetManagerGameFeatures();
+    // UFortAssetManager::InitializeItemToSchematicMaps and InitializeItemToParentItemMaps, where its PostInitialAssetScan
+    // still calls them (13.20, 13.30). False (logged once) where it doesn't.
+    bool ResolveFortAssetManagerItemMapsLive();
     // 10.10+: UFortAssetManager's game data getters (Natives::UFortAssetManager_GetGameData...), each the function that
     // reads its member at the given offset (GameDataCommon, GameDataCosmetics, GameDataBR, GameDataSTW) and loads it
     // when null. False (logged once) where they aren't found.
@@ -312,6 +376,9 @@ namespace Finder
     bool ResolveAbilitySystemLive();
     // Natives::UAbilitySystemComponent_AbilityCommittedCallbacks, once (game thread, after the engine's start; logged).
     bool ResolveAbilityCommittedCallbacksLive();
+    // AFortGameplayEffectDeliveryActor::OnExplodedDelegate, on the first call (game thread, the class loaded). False where
+    // the build has none that is found.
+    bool ResolveOnExplodedDelegateLive();
     // That and UAbilitySystemComponent's AbilityTargetDataMap, once (game thread; logged), on builds
     // whose AFortPlayerController has ClientConfirmTargetData (8.30 on), the only user.
     bool ResolveReplicatedTargetDataLive();
@@ -340,9 +407,35 @@ namespace Finder
     // pawn moved out of in a seat change (10.00 and 10.20: 51), read from a vehicle class that keeps the interface's own
     // (AFortCharacterVehicle).
     // -1 when not found or not unique.
-    int32_t VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t ExitSlot);
+    // With bNeedsPawnCheck, a lone match counts only when it starts with its pawn's null check (test rdx, rdx).
+    int32_t VehicleHandleSeatChangeSlot(void** InterfaceVTable, int32_t ExitSlot, bool bNeedsPawnCheck = false);
+    // From 10.00: the B.R.U.T.E.'s AttemptSharePickupWithAllSeats and AttemptShareInventoryWithAllSeats in its
+    // IFortVehicleInterface vtable (Natives). Needs ResolvePickupGiveLive's slot.
+    bool ResolveVehicleShareLive(void** InterfaceVTable);
     // AFortAthenaVehicle::ForceSeatSinglePawn(AFortPlayerPawn*, int32)'s slot, two after ForceSeatPawns. -1 when not found.
     int32_t VehicleForceSeatSinglePawnSlot();
+    // 13.00+: the vehicle's damageable parts (Natives::AFortAthenaVehicle_OnRep_DamageableParts, SetupToggleableShapeCollision's
+    // and HandleDamaged's fuel leak check's slots, GetVehicleConfigs), from the reflected offset of DamageableParts.
+    bool ResolveVehicleDamageableParts(ptrdiff_t DamageablePartsOffset);
+    // The last call of AFortAthenaVehicle::HandleVehiclePawnImpact, (vehicle, pawn), before it puts the pawn in
+    // PawnsToIgnoreForCollision, from the reflected offsets of its two lists. bOutDamageStripped: the function no longer
+    // reads PawnsToIgnoreForDamge, so its damage is gone (14.60). Null when not found (before 13.40).
+    uint8_t* VehiclePawnImpactCall(ptrdiff_t IgnoredForDamageOffset, ptrdiff_t IgnoredForCollisionOffset, bool& bOutDamageStripped);
+    // AFortAthenaVehicle::GetImpactDamagePerImpulse's slot, from the reflected offset of the config's ImpactDamagePerImpulse.
+    // -1 when not found.
+    int32_t VehicleGetImpactDamagePerImpulseSlot(ptrdiff_t ImpactDamagePerImpulseOffset);
+    // AFortAthenaVehicle::ApplyImpactDamage's slot, from the vtable of a vehicle class that overrides it (the Choppa). -1
+    // when the class doesn't.
+    int32_t VehicleApplyImpactDamageSlot(void** ClassVTable);
+    // AFortAthenaVehicle::PreviousLinearVelocity's offset (unreflected), from the vehicle's PutToSleep, which zeroes it. -1 when
+    // not found.
+    int32_t VehiclePreviousLinearVelocityOffset();
+    // The FHitResult's offset in FVehicleSpringInfo (unreflected), from the traces AFortAthenaVehicle::ComputeShocks runs for
+    // the Springs at SpringsOffset. -1 when not found.
+    int32_t VehicleSpringHitResultOffset(int32_t SpringsOffset);
+    // UFortVehicleMovementSet::PreAttributeChange's slot where its server part is stripped: it only jumps to its parent's. -1
+    // when no slot does.
+    int32_t VehicleMovementSetPreAttributeChangeSlot(void** SetVTable, void** ParentVTable);
     // ABuildingActor::GetStructuralGridWorldLocation's slot in the building actor's vtable, from the bRotateInPlaceGame bit
     // (its byte offset and mask) and BaseLocToPivotOffset. -1 when not found.
     int32_t BuildingActorGetStructuralGridWorldLocationSlot(int32_t RotateInPlaceByteOffset, uint8_t RotateInPlaceMask, int32_t BaseLocToPivotOffset);
@@ -355,6 +448,8 @@ namespace Finder
     int32_t DeployToVehicleOnOpenParachuteSlot(ptrdiff_t RoleOffset, ptrdiff_t SkydiveFlagsOffset, ptrdiff_t VehicleClassOffset, bool& bOutStripped);
     // Whether the function, or one it calls or jumps to directly, calls virtual slot Slot ([reg+Slot*8]).
     bool ReachesVirtualSlot(uintptr_t Function, int32_t Slot);
+    // Whether the build's FOutputDevice has its virtuals where Core's has them (Misc/OutputDevice.h), from GLog's own.
+    bool HasOutputDeviceLayout(const FOutputDeviceRedirector* Log);
     // 9.10+: AFortPlayerController::ForceEquipValidWeapon's slot, the one after SetFirstPersonCamera's (21.40 slots 724
     // and 725; 9.10 0x2C1 and 0x2C2, 9.20 0x2C4 and 0x2C5). -1 without the UFunction.
     int32_t ForceEquipValidWeaponSlot();
@@ -387,9 +482,82 @@ namespace Finder
     // From 6.x: UAthenaAIPerceptionManager::OnAISettingsUpdated, the call UAthenaAISystem::StartPlay makes with the game
     // mode's AISettings (Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated). False (quietly) without UAthenaAISystem.
     bool ResolveAthenaAIPerceptionLive();
+    // 13.00+ (the fire system): the fire propagation manager's calls of UFortCurieSpatialManager's members the build
+    // compiles out, all to the shared "return false" stub. False (quietly) on builds without the class, and with an error
+    // when a call isn't where 13.00 (CL-13649278) has it.
+    struct FFortCurieSpatialManagerCalls
+    {
+        uint8_t* GetActorBounds = nullptr;
+        uint8_t* GetActorsInBoundsAttached = nullptr;
+        uint8_t* GetActorsInBoundsTick = nullptr;
+        uint8_t* CanPropagateBetweenActors = nullptr;
+        // 13.20 (CL-13777676) inlines the stubs away, so none of the four above is left. What still marks their place in
+        // NotifyElementAttached: the player-built test whose answer nothing reads (the neighbour look-up it chose is gone)
+        // and the move of the neighbours it found into the new fire's entry; in Tick: the copy of a newly burning
+        // building's attached actors.
+        uint8_t* IsPlayerBuiltAttached = nullptr;
+        uint8_t* MoveNeighborsAttached = nullptr;
+        // Where NotifyElementAttached puts an actor into a fire that already burns instead (it has that fire's fuel):
+        // the fire's set of actors takes a new element. The fire's list of neighbours is PendingFromActors bytes after it.
+        uint8_t* AddToFireAttached = nullptr;
+        ptrdiff_t PendingFromActors = 0;
+        uint8_t* GetAttachedActorsTick = nullptr;
+        // What NotifyElementAttached did with each neighbour that passed is gone with the stubs too. NotifyElementDetached
+        // still undoes it: the player-built test's function, the function that counts a burning actor in or out of its
+        // neighbour's entry, and the manager's two maps (burning actor to neighbours, neighbour to its entry).
+        void* IsPlayerBuilt = nullptr;
+        void* UpdateNeighbor = nullptr;
+        ptrdiff_t NeighborsOffset = 0;
+        ptrdiff_t NeighborEntriesOffset = 0;
+        // The size of an entry in that second map: 0x10 up to 14.10, 0x14 on 14.20.
+        int32_t NeighborEntrySize = 0;
+    };
+    bool ResolveFortCurieSpatialManagerLive(FFortCurieSpatialManagerCalls& OutCalls);
+    // 13.00+: what the build keeps around the two stripped links between burning grass and burning buildings
+    // (FortCurieSpatialManager.cpp's FFortCurieGrassGrid::NotifyActorIgnited and ProcessLocationToIgnite's end). False
+    // (quietly) on builds without the class, and with an error when a part isn't found once.
+    struct FFortCurieLandscapeFire
+    {
+        // NotifyActorIgnited's one call, and the call its checks lead to, all that is left of its body.
+        uint8_t* NotifyActorIgnitedCall = nullptr;
+        uint8_t* ShouldIgniteLandscapeCall = nullptr;
+        void* IgniteGrassInBounds = nullptr;
+        // ProcessLocationToIgnite: the new burning area, then the test its stripped block starts with.
+        uint8_t* AddElementEffectAreaCall = nullptr;
+        uint8_t* IsFireAreaCall = nullptr;
+        // Burnt out and extinguished grass, before it gives its area up: the look-up of the area, whose answer nothing
+        // uses any more. It is what the build kept of the stripped block that ends the buildings' part.
+        uint8_t* FindElementEffectAreaCalls[2] = {};
+        // How the spatial manager's Tick starts burning grass's interaction with an actor.
+        int32_t CreateInteractParamsIndex = -1;
+        void* InitializeLandscapeInteractParams = nullptr;
+        void* BeginInteract = nullptr;
+    };
+    bool ResolveFortCurieLandscapeFireLive(FFortCurieLandscapeFire& Out);
+    // From 13.20: every call the build left of AFortSafeZoneIndicator's three stripped members, all of the shared empty
+    // function (13.20: 16 sites in 6 functions). Both offsets are the members holding the indicator (the game mode's and
+    // the game state's SafeZoneIndicator). False, with an error, when either of the two setters has no call.
+    struct FFortSafeZoneIndicatorCalls
+    {
+        std::vector<uint8_t*> OffsetShrinkTimesFromServerTime;
+        std::vector<uint8_t*> SetShrinkDuration;
+        std::vector<uint8_t*> OnSafeZoneTimerPauseChanged;
+        // From 14.40 (CL-14550713), a fourth stripped member, without an argument.
+        std::vector<uint8_t*> RequestFutureReplication;
+    };
+    // The NextNext offsets are the indicator's own members, -1 on a build without RequestFutureReplication.
+    bool ResolveFortSafeZoneIndicatorLive(ptrdiff_t GameModeIndicatorOffset, ptrdiff_t GameStateIndicatorOffset, ptrdiff_t NextNextCenterOffset, ptrdiff_t NextNextRadiusOffset,
+        FFortSafeZoneIndicatorCalls& OutCalls);
     // From 5.40: UAthenaAISense_Hearing::Update's AFortAIDirector::GetCurrent call (its one call of the shared return-0
     // stub right after a GetWorld call, in a slot it overrides from UAISense_Hearing). Null (quietly) without the class.
     uint8_t* AthenaHearingDirectorGetCurrentCall();
+    // From 13.00: the stripped AFortAIDirector::GetCurrent calls of UFortAthenaAILODComponent's BeginPlay and EndPlay
+    // (neighbouring slots; 13.00 0x1C7EF29 and 0x1C845D3). False without the class or without both.
+    bool AILODComponentGetCurrentCalls(uint8_t*& OutBeginPlayCall, uint8_t*& OutEndPlayCall);
+    // AFortAIDirector's unreflected PlayerLODViewConeSettings (Natives), from its UpdateAILOD.
+    bool ResolvePlayerLODViewConeSettings();
+    // The stripped AI manager GetCurrent a UFortQueryTest's RunTest starts with, or null.
+    uint8_t* FortQueryTestGetCurrentCall(const wchar_t* QueryTestClassPath);
     // UAthenaAISystem::UnregisterManagedController (Natives), from AAthenaAIController's UnPossess slot: its one direct
     // call that reads the system's AIControllers array and count (AIControllersOffset and +8); else the one call of
     // AAthenaAIController's own overrides (the slots that differ from ParentVTable's) that reads all three of the system's
@@ -403,16 +571,27 @@ namespace Finder
     // (Natives::UFortGameplayAbility_SpyTech_GrantItem_ActivateAbilityIndex), the one override whose first call is the
     // parent's same slot.
     bool ResolveSpyTechGrantItemLive(void** GrantItemVTable, void** ParentVTable);
+    // UFortGameplayAbility_SpyTech_GrantItemMulti::GrantItems (13.40 0x1B547F0): the body its exec jumps to, the calls and
+    // jumps to it (the exec's, ActivateAbility's 0x1B47140), and the leas of its address there (the repeating timer's) and in
+    // itself (the asset load's callback). False unless the body drops the count it evaluates: `lea rcx, [row+CountOffset];
+    // xor edx, edx; call; lea rcx, [row+ItemOffset]`, nothing reading xmm0 in between.
+    bool ResolveSpyTechGrantItemsSites(const UFunction* GrantItems, ptrdiff_t ItemOffset, ptrdiff_t CountOffset, uintptr_t& Body, std::vector<uintptr_t>& Calls, std::vector<uintptr_t>& Leas);
     // FCoreUObjectDelegates::GetPreGarbageCollectDelegate()'s delegate (Natives::FCoreUObjectDelegates_PreGarbageCollect):
     // the getter CollectGarbageInternal calls and broadcasts right after its "is flushing async loading" log. Checked on
     // UE 4.21 and 4.22 (6.21 to 7.40); false (logged once) where that shape isn't there.
     bool ResolvePreGarbageCollectLive();
+    // FCoreUObjectDelegates::PreLoadMap and PostLoadMapWithWorld (Natives::FCoreUObjectDelegates_*), from UEngine::LoadMap's
+    // broadcasts of them. Both or neither; false (logged once) where LoadMap hasn't that shape. Checked on 12.61 to 14.10.
+    bool ResolveLoadMapDelegatesLive();
     // FCoreDelegates::OnFEngineLoopInitComplete (Natives::FCoreDelegates_OnFEngineLoopInitComplete), from FEngineLoop::
     // Init's broadcast of it. Where this DLL hasn't read the delegate instance layout (the redirect), it is read from that
     // broadcast's ExecuteIfSafe call, on the heap invocation list builds only. Builds without the boot-timing string
     // (4.1, 4.2) are read from the broadcast after FThreadHeartBeat::Start. False (logged once) where the broadcast isn't
     // found.
     bool ResolveEngineLoopInitComplete();
+    // FCoreDelegates::OnExit (Natives::FCoreDelegates_OnExit), from FEngineLoop::AppPreExit's broadcasts. UE 4.21+'s heap
+    // invocation list. False (logged once) where they aren't found.
+    bool ResolveCoreDelegatesOnExit();
     bool ResolveLoginLive();
     bool ResolveMissionGenerationLive();
     bool ResolveMissionObjectivesLive();
@@ -425,11 +604,15 @@ namespace Finder
     bool ResolveObjectiveActivationLive(ptrdiff_t MissionActiveObjectivesOffset);
     bool ResolveCraftingLive();
     uint8_t* NullGetCurrentCall(UFunction* Function);
-    bool ResolveWorldItemLive(void** InventoryOwnerVTable);
+    // bHasPhantomReserveAmmo: the item entry has the member (13.20+), so SetPhantomReserveAmmo's slot is looked for too.
+    bool ResolveWorldItemLive(void** InventoryOwnerVTable, bool bHasPhantomReserveAmmo);
     bool ResolveMcpProfileWorldLive(void** ProfileVTable);
     // AFortGameSession::OnVerifyAuthComplete's slot in SessionVTable (AFortGameSession's), and whether it tests
     // bWasSuccessful before the kick.
     bool ResolveGameSessionVerifyAuthLive(void** SessionVTable);
+    // 13.40: the timer handle AFortGameSessionDedicated::BeginPlay fills after it reads ReservationAbandonmentTime (at
+    // TimeOffset), in SessionVTable (AFortGameSessionDedicated's).
+    bool ResolveReservationAbandonmentLive(void** SessionVTable, ptrdiff_t TimeOffset);
     bool ResolveGoalManagerLive();
     bool ResolveGoalDiscouragementLive();
     // 5.0+: the build's own AFortAIGoalManager::SetFrustrationDiscouragement, from UFortBTTask_SetFrustrationDiscouragement's
@@ -488,13 +671,27 @@ namespace Finder
     // dtNavMesh::addTile and the native recast members around it (Natives::dtNavMesh_addTile and the offsets after it),
     // from FRecastNavMeshGenerator::AddGeneratedTiles, for Battle Royale's navmesh tile cache.
     bool ResolveRecastNavMeshLive();
+    // Only what counting a navmesh's tiles needs, where the one above fails (13.00): the Detour mesh, the generator and its
+    // ActiveTiles from ARecastNavMesh::UpdateActiveTiles, and dtMeshTile::next.
+    bool ResolveRecastNavMeshTilesLive();
+    // After it: dtNavMesh::addTile and NumActiveTiles where ResolveRecastNavMeshLive fails (13.00 to 13.40), for the island's saved tiles.
+    bool ResolveDetourAddTileLive();
+    // After ResolveRecastNavMeshTilesLive: the size of a PendingDirtyTiles element. False where the code isn't as on 12.61 to 14.20.
+    bool ResolvePendingTileSizeLive();
     bool ResolveOutpostOwnerLive();
     bool ResolveBadgeScoresLive();
+    // 10.40+: AFortGameMode::ProcessContestedBuildingRequests' three stripped create calls, its request map's offset in the
+    // game mode, and the grid lookup AFortPlayerControllerAthena::CanPlaceBuildableClassInStructuralGrid reads
+    // DestroyedTime (its offset in ABuildingSMActor) of.
+    bool ResolveContestedBuildingLive(ptrdiff_t DestroyedTimeOffset, FContestedBuildingSites& OutSites);
     bool ResolveEarnScoreLive(ptrdiff_t CriticalMatchBonusOffset, FEarnScoreCallSites& OutSites, int32_t TotalScoreStat = 0x1B);
     // 5.21 (EndMatch): AFortGameMode::SendEarnScore's score builder and grant; OutSites gets the gate and score calls.
     bool ResolveMatchEndScoresLive(FEarnScoreCallSites& OutSites, int32_t TotalScoreStat = 0x1B);
     bool ResolveLeaveOutpostLive();
     bool ResolveOutpostMcpRequestLive();
+    // Natives::UFortRegisteredPlayerInfo_AccountInventoryChangedDelegate, from the player info's binding of
+    // OnAccountInventoryChanged.
+    bool ResolveAccountInventoryChangedLive();
     bool ResolveResetGameplayAttributesLive();
     bool ResolveLootTierRedirectLive();
     bool ResolvePlaylistDataTablesLive();
@@ -532,7 +729,15 @@ namespace Finder
     // both reads the game mode's GameplayMutators and tests the game state's bAllowRespawning. GameplayMutatorsOffset:
     // AFortGameModeAthena's GameplayMutators; AllowRespawningOffset and AllowRespawningMask: the byte and the bit of
     // AFortGameStateAthena's bAllowRespawning. False where there is none, or more than one.
-    bool ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, ptrdiff_t AllowRespawningOffset, uint8_t AllowRespawningMask);
+    // 6.00 (no reflected bAllowRespawning: AllowRespawningOffset -1): the one function that reads GameplayMutators and
+    // compares the playlist's RespawnType (RespawnTypeOffset) with 2 and the player state's DeathInfo.bInitialized
+    // (DeathInitializedOffset, from the player state) with 0.
+    bool ResolveIsRespawningAllowedLive(ptrdiff_t GameplayMutatorsOffset, ptrdiff_t AllowRespawningOffset, uint8_t AllowRespawningMask, ptrdiff_t RespawnTypeOffset = -1,
+        ptrdiff_t DeathInitializedOffset = -1);
+    // From 11.31 (11.00-11.21 not read): AFortAthenaAIBotController's unreflected
+    // RespawnAfterDeathTimerHandle (Natives), the handle SetRespawnAfterDeathTimer ("Waiting to respawn..") sets.
+    // SuperSize and ClassSize: the controller's parent's and its own properties size. False where it isn't found.
+    bool ResolveBotRespawnAfterDeathTimerLive(int32_t SuperSize, int32_t ClassSize);
     // The game mode's DBNO check for a player (Natives::AFortGameModeAthena_GetDBNOEnabled): the one function that compares
     // the playlist's DBNOType (at PlaylistDBNOTypeOffset) with NotWhenRespawning (2) and Off (1) and reads the game mode's
     // GameplayMutators (at GameplayMutatorsOffset). False where there is none, or more than one.
@@ -574,6 +779,10 @@ namespace Finder
     // last write to edx before the call): 11.00's 20 load Kill, KillContribution, Visit, Land, Interact, Heal, PlaceTrap,
     // DownOrElim, StormPhase, WaveComplete, DistanceTraveled, the vehicle events and ComplexCustom, and no Damage.
     bool StrippedQuestStatEventCallsSend(uint8_t Type);
+    // 15.00: AFortPoiManager::ProcessTagDeltaForController's call to the shared empty function in place of the visit's mark on
+    // the controller's UFortControllerComponent_MapDiscoverability (component, tag), with
+    // Natives::AFortPoiManager_CanControllerVisitPOI. Null where the build still has the mark (logged once).
+    uint8_t* StrippedPoiVisitCall(uint8_t VisitDiscoverPOIType);
     // Natives::AFortPlayerController_FlushDamageDone, once (logged): the function holding the stripped calls that send Damage
     // with empty target tags of its own. False where the build has none of them (10.30 on).
     bool ResolveFlushDamageDoneLive(uint8_t DamageType);
@@ -583,6 +792,8 @@ namespace Finder
     // 7.10 on, with the stat events stripped: UFortQuestManager::SendComplexCustomStatEvent's native (the target of its
     // exec's call), whose first call is GetSourceAndContextTags' native and which sends nothing. Null when not found.
     uint8_t* StrippedComplexCustomStatEvent(UFunction* SendComplexCustomStatEvent);
+    // Natives::UFortQuestManager_InitializeXPEventTable and UFortQuestManager_XPEventTable, once (logged). 12.00 on.
+    void ResolveQuestXPEventTable();
     // Natives::UFortQuestManager_StatEventQuestsOffset, from the listener check that logs "SendStatEvent(Check)". False
     // where the build has no such check (before 7.40) or its shape isn't known. NumLists: the lists' count (Max_None).
     bool ResolveQuestStatEventListenersLive(int32_t NumLists);
@@ -596,6 +807,9 @@ namespace Finder
     bool ResolveAthenaHeroLive();
     // Natives::AFortPlayerController_GetAthenaLoadoutWithOverridesInternal, once (logged).
     bool ResolveAthenaLoadoutWithOverridesLive();
+    // The offset of the hero weak pointer AFortPlayerControllerAthena::GetOrInitializeHero returns while it holds a hero
+    // (12.50 +0x1A24; no reflected member), or -1. Logged once.
+    ptrdiff_t AthenaControllerHeroOffset();
     uint8_t* AircraftPhasePlayerCleanupCall(ptrdiff_t QuickBarsOffset);
     // AFortAthenaMutator_Bots::BeginPlay's stripped call that has the game mode make its server bot manager (8.20+).
     uint8_t* BotMutatorCreateServerBotManagerCall(int32_t ServerBotManagerClassOffset, int32_t ServerBotManagerOffset, bool* bOutReturnsManager = nullptr);
@@ -614,18 +828,34 @@ namespace Finder
     // 11.00+: AFortAthenaMutator_Bots::InitializeMMRInfos (Natives::AFortAthenaMutator_Bots_InitializeMMRInfos), for the
     // bots-only test match (-CoreBotMatch). False on a build without it.
     bool ResolvePhoebeInitializeMMRInfosLive();
+    // 13.00+: Natives::AFortAthenaAIBotController_OverrideSkill, which stores the controller's Skill at SkillOffset.
+    bool ResolveBotOverrideSkillLive(int32_t SkillOffset);
+    // Natives::AFortAthenaAIBotController_InitializeSkills, which stores a given skill at SkillOffset.
+    bool ResolveBotInitializeSkillsLive(int32_t SkillOffset);
     // 11.50+: Natives::UFortServerBotManagerAthena_CacheBusDropPOILocations. False on a build without it.
     bool ResolveBusDropPOILocationsLive();
+    // 12.00+: Natives::UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs and the member's offset, from that setup.
+    bool ResolveRemainingSquadsToUseAllPOIsLive();
+    // 13.00+: Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset, off the function's own log line. False
+    // where it isn't found.
+    bool ResolveCachePointsOnNavMeshTimerLive();
     bool ResolveAthenaMenuHero();
     bool ResolveAthenaHUDPawnBinding();
     bool ResolveMcpProfileQuery();
     bool ResolveDBNOReviveLive(ptrdiff_t IsDBNOOffset, ptrdiff_t QuickBarsOffset);
     // AFortPlayerPawn::StartDBNO's slot in AFortPlayerPawnAthena's vtable (the function that sets bIsDBNO), or -1.
     int32_t StartDBNOIndex(ptrdiff_t IsDBNOOffset);
+    // AActor::PreReplication's slot, checked on AFortPlayerPawnAthena (whose own fills AttributeReplicationProxy), or -1.
+    int32_t PreReplicationIndex(ptrdiff_t AttributeReplicationProxyOffset);
+    // Natives::FMinimalGameplayCueReplicationProxy_PreReplication, off AFortAIPawn::PreReplication. False where it isn't found.
+    bool ResolveGameplayCueProxy(int32_t PreReplicationIndex, ptrdiff_t MinimalReplicationGameplayCuesOffset);
+    // Whether the function, its separated pieces included, holds the displacement: a member it reads, writes or passes.
+    bool FunctionUsesDisplacement(uintptr_t Function, ptrdiff_t Displacement);
     // The slot of AFortPawn::HandleDeath(float, const FGameplayTagContainer&, effect, AController*, AActor*), which knocks
     // a player's pawn down, or -1. bOutTakesSpec: the effect is the whole const FGameplayEffectSpec& (4.5 to 11.01), not
-    // its const FGameplayEffectContextHandle&. SpecContextOffset: FGameplayEffectSpec::EffectContext's. Searched once.
-    int32_t HandleDeathIndex(ptrdiff_t IsDBNOOffset, ptrdiff_t SpecContextOffset, bool& bOutTakesSpec);
+    // its const FGameplayEffectContextHandle&. bOutTakesSpecAndHandle (12.60): the spec, then the handle on its own, then
+    // AController*, AActor*. SpecContextOffset: FGameplayEffectSpec::EffectContext's. Searched once.
+    int32_t HandleDeathIndex(ptrdiff_t IsDBNOOffset, ptrdiff_t SpecContextOffset, bool& bOutTakesSpec, bool& bOutTakesSpecAndHandle);
     // UStatManager::GetStatValue, which the end-of-match screen's stats are read with (Natives::UStatManager_GetStatValue).
     bool ResolveMatchStatsLive();
     // From 5.30: Score Royale's scoring of a tagged event on the player state (Natives::
@@ -647,6 +877,9 @@ namespace Finder
     // AFortPlayerControllerAthena overrides both overloads with the empty function (9.20 to 9.30), else -1; the item
     // overload is the next slot. DelayedQuickBarActionsOffset: AFortPlayerController's DelayedQuickBarActions.
     int32_t StrippedAthenaAddDelayedQuickBarActionIndex(ptrdiff_t DelayedQuickBarActionsOffset);
+    // Natives::AFortPlayerController_AddDelayedQuickBarAction, once (game thread; logged): the item overload, from the
+    // direct call in AFortPlayerController::AddItemToQuickBars (7.40). False where that call is virtual or missing.
+    bool ResolveAddDelayedQuickBarActionLive(ptrdiff_t DelayedQuickBarActionsOffset);
     // The slot of AFortGameModeAthena::ReadyToStartMatch_Implementation when 11.00's remnant holds it (it tests
     // bWorldIsReady and MatchState, counts the ready players and returns false), else -1. Resolves the count, the game
     // state's AreAllAdditionalPlaylistLevelsVisible and the AdditonalPlaylistLevels offset (Natives); -1 when any is missing.
@@ -670,6 +903,19 @@ namespace Finder
     // From 11.00: the stripped server bot manager getter a bot evaluator's own slots call right before storing its result at
     // CachedServerManagerOffset (UFortAthenaAIBotEvaluator_Loot from 11.00, UFortAthenaAIBotEvaluator_ReachBeacon from 11.40).
     uint8_t* EvaluatorServerBotManagerCall(const wchar_t* EvaluatorName, void** EvaluatorVTable, void** ParentVTable, int32_t Slots, int32_t CachedServerManagerOffset);
+    // From 13.00: the stripped server bot manager getter a spawner data component's own slots call and test right away
+    // (UFortAthenaAISpawnerDataComponent_AIBotAffiliation::OnSpawned). Null unless exactly one such call is found.
+    uint8_t* SpawnerComponentServerBotManagerCall(const wchar_t* ComponentName, void** ComponentVTable, void** ParentVTable, int32_t Slots);
+    // From 13.20: the stripped server bot manager getter UAthenaAISpawner::ProcessPendingSpawnRequests calls and tests once
+    // a requested pawn has spawned. Null on builds without the class, and unless exactly one such call is found.
+    uint8_t* AISpawnerServerBotManagerCall();
+    // From 13.00: the stripped server bot manager getter UFortQueryGenerator_LootGoalsAthena::GenerateItems calls on its
+    // query owner (FEnvQueryInstance at QueryOwnerOffset) right after reading it.
+    uint8_t* LootGoalsServerBotManagerCall(uintptr_t GenerateItems, int32_t QueryOwnerOffset);
+    // From 11.00: the bot controller's own evaluator of a class, made at its first use (21.40
+    // UFortAthenaAIEvaluatorComponent::GetOrCreateAIEvaluator), through UFortAthenaBTService_AIEvaluator's own (not
+    // ParentVTable's) slots: the function called two calls down that reads AIEvaluators at AIEvaluatorsOffset.
+    bool ResolveGetOrCreateAIEvaluatorLive(void** ServiceVTable, void** ParentVTable, int32_t Slots, int32_t AIEvaluatorsOffset);
     // From 11.00: UFortAthenaAIBotEvaluator_Loot::BeginDestroy's removals of its handles from the delegates of the bot
     // controller at CachedBotControllerOffset (Natives::UFortAthenaAIBotEvaluator_Loot_ControllerDelegates and
     // TMulticastDelegate_RemoveDelegateInstance), read off the first of LootVTable's own (not ParentVTable's) slots that
@@ -687,6 +933,12 @@ namespace Finder
     // UAthenaNavSystem_ReleaseInitialBuildingLockIndex). False when the log or the function isn't found.
     bool ResolveAthenaNavSystemRemoveNavigationLocks();
     bool ResolvePhoebeLootLive(void** PickUpLootVTable, void** ServiceVTable, int32_t Slots, int32_t PlayerBotPawnOffset, int32_t InventoryOffset);
+    // 13.40+: UAthenaAIServiceLoot's register functions and octree (Natives::UAthenaAIServiceLoot_*), after
+    // ResolvePhoebeLootLive. False on a build without the class.
+    bool ResolveAthenaAIServiceLootLive();
+    // 13.40+: the two steps UAthenaAIServiceManager runs as the playlist's data loads (Natives::UAthenaAIServiceManager_*).
+    // False on a build without the class.
+    bool ResolveAthenaAIServiceManagerLive();
     // From 11.00: the offset on the bot's pawn of the multicast delegate UFortAthenaBTService_ManageWeapon's
     // OnBecomeRelevant (BecomeRelevant) adds its targeting handler to: mov r15, [rsi+PlayerBotPawn]; ...; add r15, imm32
     // (CL-9562734 0x12442C3/0x12442EC, CL-9603448 0x1244983/0x12449AC). Zero where not found.
@@ -707,6 +959,9 @@ namespace Finder
     // AFortGameModeAthena::StartEndGamePhase (Natives) where the pawn-death handler is intact (1.8), by its "%s won the
     // match!" log; kept as ResolveAthenaPawnDiedLive found it where that ran.
     bool ResolveStartEndGamePhaseLive();
+    // AFortGameModeAthena::StartEndGamePhaseTeam (Natives), by the log line that names its parameters. Builds without that
+    // line (up to 12.40) aren't searched: their parameters weren't checked.
+    bool ResolveStartEndGamePhaseTeamLive();
     // From 6.01: the player state's own store of a death and FDeathInfo::DeathCircumstance's value for a pawn (Natives),
     // the two calls the pawn's DBNO handling makes for the FDeathInfo it builds on the stack, after ToDeathCause (which
     // ResolveAthenaPawnDiedLive found). The offsets are the player state's: its DeathInfo, and DeathInfo's DeathCause,
@@ -716,6 +971,8 @@ namespace Finder
     // AFortPlayerController::PawnPendingDestroy's stripped DropItemsOnPawnDestruction(Logout, ...) call (12.21 0x225202C), for a
     // disconnecting player's pawn. Needs the drop's slot from PawnDiedInventoryDropCall (2.5+ builds where it is a virtual call).
     uint8_t* PawnPendingDestroyLogoutDropCall();
+    // The same drop in AFortGameStateZone::OnNetCleanupForPlayer, as the player's connection closes.
+    uint8_t* OnNetCleanupForPlayerLogoutDropCall();
     // From 6.00 (Shadow Stones): AFortPlayerControllerGameplay::StartGhostMode's call to the stripped
     // UFortKismetLibrary::GiveItemToInventoryOwner, which gives the controller the ghost mode item. Null on builds without
     // StartGhostMode.
@@ -724,6 +981,9 @@ namespace Finder
     // SpawnBot's call to the stripped fill of the bot's loadout from its BotData, gated on bOverrideCharacterCustomization
     // (OverrideMask, the reflected bit). Null where the build has no such call.
     uint8_t* SpawnBotCosmeticLoadoutCall(uint8_t OverrideMask);
+    // The same call in UFortServerBotManagerAthena::SpawnAI (12.61). Null where the build has no SpawnAI (12.00) or no
+    // stub call in it (13.00).
+    uint8_t* SpawnAICosmeticLoadoutCall(uint8_t OverrideMask);
     // From 6.01 (Disco Domination): the call to the stripped UFortKismetLibrary::K2_SpawnPickupInWorld in
     // AFortAthenaMutator_Disco's AFortGameModeAthena_OnPawnDeathBeforeRespawning, which drops a share of a dead player's
     // ammo while the mode respawns its players. SpawnPickupInWorld: the UFunction, still with the game's exec. Null on
@@ -735,9 +995,19 @@ namespace Finder
     // state-change handler's "cmp dl, Frontend" (then "cmp r8b, Loaded"). Null where the build has no such manager.
     uint8_t* GameFeaturePluginManagerLoadFeatureSite(uint8_t Frontend, uint8_t Loaded);
     uint8_t* GameFeaturePluginManagerStateChangedFeatureSite(uint8_t Frontend, uint8_t Loaded);
+    // The member (a byte, unreflected) that handler reads and clears before it runs the pass of the plugins that aren't
+    // hotfixable, from its feature site before that is patched; and LoadBuiltInGameFeaturePlugins(this, bHotfixable). 0 where not found.
+    ptrdiff_t GameFeaturePluginManagerWaitingPass(const uint8_t* StateChangedSite);
+    void* GameFeaturePluginManagerLoadBuiltIn();
     // AFortPlayerControllerAthena::PawnPendingDestroy's call that takes a player whose pawn is destroyed without dying out of the
-    // match, where it is stripped (10.40, 11.11). Null on a build that keeps it (9.00).
+    // match (AFortGameModeAthena::CleanupLatePlayerRespawnAttempt), where it is stripped (9.41 to 12.61). Null on a build that
+    // keeps it (9.00).
     uint8_t* PawnPendingDestroyRemovalCall();
+    // The same stripped call in AFortPlayerControllerAthena::FixupInvalidRespawnStats, which the respawn invalidation
+    // watcher reaches once a waiting player's respawn is no longer allowed: read through the watcher's start that
+    // StrippedAthenaPawnDiedIndex resolved (its first lea is the watcher, whose last branch is FixupInvalidRespawnStats).
+    // Null where that start wasn't found or the call isn't a stub (before 9.41).
+    uint8_t* FixupInvalidRespawnStatsRemovalCall();
     // The calls to the stripped AFortGameModeAthena::ClearArea: where AFortAthenaMutator_Disco puts a dance floor down, in
     // AAthenaCapturePoint's Tick and where AFortAthenaMutator_DeimosSurvival puts its objective down. Empty on a build that
     // keeps the function (9.00) or has no dance floors.
@@ -760,6 +1030,9 @@ namespace Finder
     // AFortAthenaMutator_ButterflyEvent's pawn gathering, made for a downed pawn (its bIsDBNO at IsDBNOOffset). Null on
     // builds without the mutator, without ForceReviveFromDBNO, or that keep it.
     uint8_t* ButterflyEventForceReviveCall(ptrdiff_t IsDBNOOffset);
+    // From 8.x: the same call in AFortAthenaMutator_SpecialEvent's own gathering (RequestSanitizedPlayers). From 12.00
+    // the two mutators share the function, and this is the Butterfly's call.
+    uint8_t* SpecialEventForceReviveCall(ptrdiff_t IsDBNOOffset);
     // The win's revive: AFortGameModeAthena::EndGamePhaseShared's call to the stripped ForceReviveFromDBNO for each
     // downed player still alive (11.30 0x15199D5), found through StartEndGamePhase (Natives). Null on builds without it.
     uint8_t* EndGamePhaseForceReviveCall(ptrdiff_t IsDBNOOffset);
@@ -773,6 +1046,9 @@ namespace Finder
         uint8_t* PopAnim = nullptr;
         uint8_t* PopFootstep = nullptr;
     };
+    // UFortGadgetItemDefinition::ApplyGadgetData's stripped call of AFortPlayerController::DropAllItems, for a gadget with
+    // bDropAllOnEquip (its byte's offset and mask). Null where the build doesn't have it in that shape.
+    uint8_t* GadgetDropAllItemsCall(int32_t DropAllOnEquipOffset, uint8_t DropAllOnEquipMask);
     FGadgetOverrideCalls GadgetOverrideCalls(ptrdiff_t GadgetPriorityOffset, ptrdiff_t AnimBPOverrideOffset, ptrdiff_t FootstepBankOverrideOffset);
     // Where UFortGadgetItemDefinition::ApplyGadgetData's AFortPlayerControllerZone::ApplyGadgetItemAttributeSet (7.20
     // 0x13F3910, called from 0x111B68E) binds the controller's handler of a tracked attribute's change into the attribute's
@@ -791,8 +1067,13 @@ namespace Finder
         // 11.00: the bound handler is a stub of its own that only destroys the FGameplayAttribute payload the delegate
         // passes it by value (4th argument), not the shared empty function.
         bool bAttributePayload = false;
+        // ApplyGadgetItemAttributeSet, only where it binds no stripped handler itself.
+        uintptr_t Function = 0;
     };
     FGadgetTrackedAttributeBind GadgetTrackedAttributeBind(ptrdiff_t TrackedAttributesOffset, bool bSingleItemGuid);
+    // The same for 14.30 on, where the inventory owner binds it: InventoryOwnerVTable is the controller's table of
+    // IFortInventoryOwnerInterface, and ItemInstanceIds counts from the interface. False, with Lea null, where it doesn't.
+    bool GadgetTrackedAttributeBindOfInterface(FGadgetTrackedAttributeBind& Bind, void** InventoryOwnerVTable);
     // AFortPlayerPawnAthena::BeginSkydiving (Natives::AFortPlayerPawnAthena_BeginSkydiving), for Battle Royale's player
     // bots. IsSkydivingOffset: AFortPlayerPawnAthena's bIsSkydiving, which it checks first.
     bool ResolveBotSkydiveLive(ptrdiff_t IsSkydivingOffset);
@@ -846,6 +1127,9 @@ namespace Finder
     // Natives::AFortGameStateAthena_ApplyMutatorHealthAndShield: the last call of the Athena game mode's RestartPlayer
     // (the slot GameModeBase's execRestartPlayer calls), made as (GameState, Controller).
     bool ResolveRestartHealthAndShieldLive();
+    // Natives::AFortGameStateAthena_GetGravityDataForPawn: the call before AFortPawn::SetGravityJumpMultipliers in its
+    // callers, whose function walks the mutator iterator. False on builds without the iterator.
+    bool ResolveGravityDataForPawnLive();
     bool ResolveReplicationDriverLive();
     // The replication graph's per-connection actor infos (Natives::UNetReplicationGraphConnection_ActorMapOffset and
     // FPerConnectionActorInfoMap_RemoveByKey), for UReplicationGraph::RemoveActorInfoFromConnections (CoreV2 #411).
@@ -865,9 +1149,41 @@ namespace Finder
     // and 9.01 (CL-6428087, plain TArray) have it. 8.51 and earlier keep one LastPawn instead (8.51 +0x278) and are
     // left as they are.
     bool ResolveAlwaysRelevantPastActorsLive();
+    // Natives::AFortSafeZoneIndicatorFuture_WhitelistedPlayers, which the same GatherActorListsForConnection walks after it
+    // loads the storm circle's FutureReplicator (14.40, CL-14550713: 0x2A3BAC6, the array at 0x2A3BB2E).
+    bool ResolveSafeZoneWhitelistedPlayersLive(ptrdiff_t FutureReplicatorOffset);
     bool ResolveDecoSpawnedLive();
     bool ResolveCreateBuildingAndSpawnDecoLive();
     bool ResolveOctopusTowhookLive();
+    // 8.10+: what AFortOctopusVehicle::DispatchPhysicsCollisionHit still calls round the building damage the builds cut out
+    // of it. A function is virtual (an index) or direct (an address), by build. False (with an error) where they aren't found.
+    struct FOctopusCollisionCalls
+    {
+        // The call of the Blueprint event OnHit, and the event's function.
+        uint8_t* OnHit = nullptr;
+        void* OnHitFunction = nullptr;
+        // On the vehicle: whether it may do damage at all.
+        void* CanDealDamage = nullptr;
+        int32_t CanDealDamageIndex = -1;
+        // On the member at BoostOffset (the boost's action up to 9.41, the vehicle interface from 10.40): whether it boosts.
+        void* IsBoosting = nullptr;
+        int32_t IsBoostingIndex = -1;
+        int32_t BoostOffset = 0;
+    };
+    bool ResolveOctopusCollisionLive(FOctopusCollisionCalls& OutCalls);
+    // 7.00+: the calls AFortAthenaFerretVehicle makes for a building piece it went through. False (with an error) where they
+    // aren't found.
+    struct FFerretSmashedThroughCalls
+    {
+        // The call of the empty AFortAthenaVehicle::AddImpact; null where the compiler dropped it.
+        uint8_t* AddImpact = nullptr;
+        // Up to 11.31: the call of the Blueprint event SmashedThroughBuildingPiece, and the event's function.
+        uint8_t* SmashedThroughBuildingPiece = nullptr;
+        void* SmashedThroughBuildingPieceFunction = nullptr;
+        // 12.00+: the slot of HandleSmashedThroughBuildingPiece.
+        int32_t HandleSmashedThroughBuildingPieceIndex = -1;
+    };
+    bool ResolveFerretSmashedThroughLive(FFerretSmashedThroughCalls& OutCalls);
     bool ResolveScoreBuildingConstructionLive();
     bool ResolveGetPoiTagsForLive();
     bool ResolveBuildingRestorationLive(ptrdiff_t EditingPlayerOffset);
@@ -885,6 +1201,9 @@ namespace Finder
     bool ResolveWorldItemSetNumInStackLive(ptrdiff_t RegenCooldownOffset, ptrdiff_t ItemEntryOffset);
     // UFortWorldItem::GetMaxStackRegen's slot, from UpdateRegenCooldownTimer. Needs SetNumInStack's slot.
     bool ResolveWorldItemMaxStackRegenLive();
+    // UFortWorldItem's virtual that says whether the item can be dropped now (Natives), the one of its slots that reads
+    // the definition's bCanBeDropped. CanBeDroppedOffset: that flag's byte in UFortWorldItemDefinition.
+    bool ResolveWorldItemCanBeDroppedLive(ptrdiff_t CanBeDroppedOffset);
     bool ResolveItemEntryStateLive();
     bool ResolveNeverPersistItemDefinitionLive();
     bool ResolveDisassemblyLive(UFunction* ServerDisassembleInventoryItem, UObject* PlayerControllerDefault);
@@ -900,6 +1219,14 @@ namespace Finder
     ptrdiff_t InventoryChangedEventsOffset(UObject* PlayerControllerDefault, ptrdiff_t WorldInventoryOffset);
     uint8_t* QuickBarChangedWorldManagerCall();
     uint8_t* ExplorationActorFinderCall(ptrdiff_t DistanceRangeMinOffset, ptrdiff_t DistanceRangeMaxOffset);
+    // AFortAIDirector::BuildInfluenceMap's calls to UFortTaggedActorsManager, whose members are stripped.
+    struct FInfluenceMapPlacementSites
+    {
+        uint8_t* GetCurrentCall = nullptr;
+        uint8_t* FindPlacementActorsCalls[2] = {};
+        void* FindPlacementActors = nullptr;
+    };
+    bool ResolveInfluenceMapPlacementLive(FInfluenceMapPlacementSites& OutSites);
     uint8_t* AbilityEndCleanupCall(ptrdiff_t AbilityGrantedWeaponItemOffset);
     bool ResolveConditionalFoundationQuotaLive(ptrdiff_t QuotaOffset, FConditionalFoundationQuotaSites& OutSites);
     bool ResolvePlayerSpawnQueriesLive(FPlayerSpawnQuerySites& OutSites);
@@ -921,23 +1248,45 @@ namespace Finder
     bool ResolveAshtonTeamTagLive(ptrdiff_t VillainTeamTagOffset, ptrdiff_t HeroTeamTagOffset);
     // The game mode's mutators' FortGameModeAthena_CheckWinConditionOnPlayerRemoval: the vtable slot
     // (Natives::AFortAthenaMutator_CheckWinConditionOnPlayerRemovalIndex), off RemoveFromAlivePlayers' call to it. Needs
-    // the pawn-death handler's finder first; false where it isn't found.
+    // the pawn-death handler's finder first; false where it isn't found. Where RemoveFromAlivePlayers asks the mutators
+    // another question itself (12.50+), also Natives::AFortAthenaMutator_ShouldRemoveFromAlivePlayersIndex.
     bool ResolveCheckWinConditionOnPlayerRemovalLive();
     // The slot right after it (21.40 has the two next to each other), FortGameModeAthena_ShouldDeferPlayerTeamPlacementOnPawnDied
     // (Natives::AFortAthenaMutator_ShouldDeferPlayerTeamPlacementOnPawnDiedIndex), where the Storm King's mutator
     // answers it. False on a build without that mutator.
     bool ResolveShouldDeferPlayerTeamPlacementOnPawnDiedLive();
+    // AFortAthenaMutator's FortGameStateAthena_OnMutatorAdded (Natives::AFortAthenaMutator_OnMutatorAddedIndex), off
+    // AFortAthenaMutator_GameDifficulty's vtable. False on builds without that class.
+    bool ResolveMutatorOnMutatorAddedLive();
+    // AFortGameplayMutator's OnGameModeMutatorRegistered (Natives::AFortGameplayMutator_OnGameModeMutatorRegisteredIndex), off
+    // AFortAthenaMutator_EnvironmentalDamage's vtable. False on builds without that class.
+    bool ResolveMutatorOnGameModeMutatorRegisteredLive(ptrdiff_t DamageMultiplierOffset);
+    // AFortAthenaMutator's FortGameStateAthena_IsBlockingXP (Natives::AFortAthenaMutator_IsBlockingXPIndex), off
+    // AFortAthenaMutator_SpecialEvent's vtable. False before 11.31 (11.21's has no such override).
+    bool ResolveMutatorIsBlockingXPLive();
+    // AFortGameStateAthena::ShouldBlockBuilding (Natives::AFortGameStateAthena_ShouldBlockBuildingIndex), the game state's loop over
+    // FortGameStateAthena_ShouldBlockBuilding, off AFortAthenaMutator_BlockBuilding's vtable. False on builds without either.
+    bool ResolveShouldBlockBuildingLive(ptrdiff_t AllowBuildingOffset);
     // AFortAthenaMutator's FortGameModeAthena_InitializeSafeZoneLocations and BeginPlay slots and the game mode's
     // AFortGameModeAthena_CenterSafeZoneLocations, off AFortAthenaMutator_Storm, which keeps both.
     bool ResolveStormMutatorLive(ptrdiff_t SafeZoneLocationsInitializedOffset);
+    // The vtable slot of the one virtual Function both calls itself and binds to a delegate (AFortAthenaMutator::BeginPlay's
+    // OnAllAdditionalPlaylistLevelsVisible, 14.20 0x21505B0: slot 0xD8), -1 if there isn't exactly one.
+    int32_t BoundVirtualIndex(uintptr_t Function);
     // The game's loop over an actor's mutators (Natives::FFortMutatorIterator_StartContext and _Next) and
     // AFortAthenaMutator's ApplyContextActor slot.
     bool ResolveMutatorIteratorLive();
     // AFortAthenaMutator's FortGameStateAthena_AdjustResourcesEarned slot, and whether it takes the pawn, off
     // AFortAthenaMutator_ResourcesEarned's override.
     bool ResolveAdjustResourcesEarnedLive(ptrdiff_t ResourcesEarnedMultiplierOffset);
-    // Natives::AFortAthenaMapInfo_InitializeFlightPathWithCenter, off the game mode's OnPlaylistDataLoaded (11.00+).
+    // AFortAthenaMutator's FortGameStateAthena_GetRespawnTimeOverride slot (Natives::AFortAthenaMutator_GetRespawnTimeOverrideIndex),
+    // off AFortAthenaMutator_CreativeRespawnWave's override (12.40+). False on builds without that class.
+    bool ResolveGetRespawnTimeOverrideLive();
+    // Natives::AFortAthenaMapInfo_InitializeFlightPathWithCenter, off the game mode's OnPlaylistDataLoaded (9.41+).
     bool ResolveFlightPathWithCenterLive(ptrdiff_t FlightPathInitializedOffset);
+    // The mutator's unreflected flag for the match's first elimination, off 12.21's AFortAthenaMutator_Cobalt kill handler, which
+    // lost its accolade call. AwardedOffset: the fight entry's bAwardedFirstEliminationOfRound. -1 where the handler differs.
+    ptrdiff_t CobaltFirstEliminationOffset(uintptr_t Handler, ptrdiff_t AwardedOffset);
     bool ResolvePickupGivenLive();
     // AFortGameModeZone::GetStartingItems' slot (Natives::AFortGameModeZone_GetStartingItemsIndex): Battle Royale's game mode's
     // override, the one virtual that copies StartingItems.
@@ -951,11 +1300,44 @@ namespace Finder
     // AFortPlayerState's home actor setter (Natives::AFortPlayerState_SetHomeActor), the call in
     // AFortGameMode::SpawnDefaultPawnFor_Implementation that both reads and writes the player state's HomeActor.
     bool ResolveSetHomeActorLive(ptrdiff_t HomeActorOffset);
+    // False (and nothing to hook) where StartPlaylistTimer's callback is the build's own (12.00 and older) or any part is
+    // missing.
+    bool ResolvePlaylistTimerLive(uintptr_t StartPlaylistTimer, ptrdiff_t PlaylistEndTimeOffset, ptrdiff_t CurrentHighScoreTeamOffset, FPlaylistTimerSites& OutSites);
+    // The lea of the stripped function AFortConstructorBASE::InitializeBuildingActor binds into its traps' timer
+    // (UpdateAffectedTraps); null where there is none or it isn't the only candidate.
+    uint8_t* ResolveConstructorBASETrapTimerLive();
     bool ResolveAbilityWeaponLive(ptrdiff_t CurrentWeaponListOffset, ptrdiff_t LastEquippedWeaponGuidOffset);
+    bool ResolveWeaponEquipEndLive(ptrdiff_t CurrentWeaponOffset, ptrdiff_t EquipAnimationOffset);
     bool ResolveWeaponAmmoLive(ptrdiff_t AmmoCountOffset, ptrdiff_t ItemEntryGuidOffset);
+    bool ResolveTryReloadAmmo(UFunction* Reload, ptrdiff_t AmmoCountOffset);
     bool IsStubFunction(uintptr_t Function);
+    // The stub a stripped native that returns a TArray is left with (12.21 0x...5DDDC700, 340 callers): the empty array.
+    bool IsEmptyArrayReturn(uintptr_t Function);
+    // A stripped body IsStubFunction doesn't know: one that takes a struct, an array or a string by value still destroys
+    // it, so FMemory::Free for each of its arrays, then ret or return null, is all that is left of it. No other call, no
+    // write but the frame's.
+    bool FreesArgumentsOnly(uintptr_t Function);
+    // AFortPlayerController::ServerDropAllItems_Implementation with its DropAllItems call stripped: it still asks the item
+    // for Weapon.KeepsMaterialsOnDropAll, then returns.
+    bool IsStrippedServerDropAllItems(uintptr_t Function);
     // The function's one direct call whose target Stripped accepts; null with none or several.
     uint8_t* StrippedCallIn(uintptr_t Function, bool (*Stripped)(uintptr_t));
+    // UFortControllerComponent_TransientQuests::GrantTransientQuest (from 15.00, not reflected); null when it isn't there.
+    void* GrantTransientQuest();
+    // The component's EquipQuestAbility and FailQuest, not reflected either.
+    void* EquipTransientQuestAbility();
+    void* FailTransientQuest();
+    // UFortConversationTaskNode_Service::FindServicePrice (from 15.00, not reflected); null when it isn't there.
+    void* FindServicePrice();
+    // UFortPawnComponent_Convert::InternalConvertPawn (from 15.00, not reflected); null when it isn't there.
+    void* InternalConvertPawn();
+    // Its stripped call of UAthenaSpecialActorComponent::UnregisterSpecialActor on the pawn it takes; null when it isn't there.
+    uint8_t* InternalConvertPawnUnregisterSpecialActorCall();
+    // Its call on a knocked pawn, before the pawn gets its full health; null when it isn't there or the build has the body.
+    uint8_t* InternalConvertPawnForceReviveCall();
+    // UFortConversationTaskNode_FindActorByClass::GetFoundActors, which the node's IsRequirementSatisfied_Implementation and
+    // GatherStaticExtraData_Implementation call (from 15.00); null when it isn't there.
+    void* FindActorByClassGetFoundActors(uintptr_t IsRequirementSatisfied, uintptr_t GatherStaticExtraData);
     // StrippedCallIn for an exec: its call of the native's stripped body.
     uint8_t* StrippedBodyCall(UFunction* Function, bool (*Stripped)(uintptr_t));
     // The multicast delegate UFortControllerComponent_Ghost::HandleAbilityEnded unbinds itself from, in the component's
@@ -974,6 +1356,9 @@ namespace Finder
     // 12.40+: the step that gives a MarkerStream entry its UFortWorldMarker (UAthenaMarkerComponent* this, FFortWorldMarkerData*
     // entry, returns the marker); 0 when the build has none.
     uintptr_t AthenaMarkerComponentCreateMarkerInstance(ptrdiff_t MarkerInstanceOffset);
+    // 12.40+: IFortMarkableActorInterface::SetupMarkerFor's slot (Natives::IFortMarkableActorInterface_SetupMarkerForIndex),
+    // also UObject::GetInterfaceAddress when no other finder set it; -1 when not found.
+    int32_t FortMarkableActorInterfaceSetupMarkerForIndex(UClass* MarkableActorInterface, ptrdiff_t MarkerTypeOffset);
     // True from 10.10, whose ABuildingContainer::OnDeathServer calls SpawnLoot once a container is destroyed (the
     // Athena.ForceOpenChestOnDestruction console variable registers with it).
     bool ContainerOpensOnDestruction();
@@ -984,7 +1369,8 @@ namespace Finder
     bool ResolveLootQuotaLive(ptrdiff_t MaximumQuotaLevelBoundOffset);
     bool ResolveWorldLootLive(ptrdiff_t DefaultLootQuotaCategoryOffset, ptrdiff_t LootDataOffset, ptrdiff_t ConstructTileWorldOffset, uint8_t ConstructTileWorldMask, FWorldLootSites& OutSites);
     bool ResolveSpawnGroupUpgradeLive(ptrdiff_t AvailableUpgradesOffset, ptrdiff_t ActiveSpawnGroupsOffset, ptrdiff_t TotalGroupCostOffset, ptrdiff_t PawnUpgradesOffset, ptrdiff_t ModifiersForAllPawnsOffset, FSpawnGroupUpgradeSites& OutSites);
-    bool ResolveDurabilityLive(UFunction* ServerModDurability, UObject* PlayerControllerDefault, ptrdiff_t EntryDurabilityOffset, ptrdiff_t PendingDestroyDueToDurabilityOffset, uint8_t PendingDestroyDueToDurabilityMask);
+    bool ResolveDurabilityLive(UFunction* ServerModDurability, UObject* PlayerControllerDefault, ptrdiff_t EntryDurabilityOffset, ptrdiff_t PendingDestroyDueToDurabilityOffset, uint8_t PendingDestroyDueToDurabilityMask,
+        ptrdiff_t WeaponItemEntryGuidOffset);
     bool ResolveWeaponPendingDestroyLive(ptrdiff_t PendingDestroyOffset, uint8_t PendingDestroyMask);
     bool ResolvePickupCanInteractLive(ptrdiff_t PickedUpOffset);
     // AFortPickup::IsAllowedToAutoPickUpItemOnServer's slot, by the runtime option it reads (bAthenaAutoPickupStackables, 11.10+).
@@ -993,12 +1379,18 @@ namespace Finder
     bool PickupCanInteractAllowsNoPawn();
     // IFortInteractInterface::ServerOnAttemptInteract's interface slot and UObject::GetInterfaceAddress.
     bool ResolveServerOnAttemptInteractLive();
+    // IFortInteractInterface::ServerNotifyStartLongUse and ServerNotifyEndLongUse's interface slots, by
+    // AFortAthenaSupplyDrop's overrides: the two authority-only ones that count NumPlayersInteracting up and down.
+    bool ResolveServerNotifyLongUseLive(UObject* SupplyDrop, ptrdiff_t RoleOffset, ptrdiff_t NumPlayersInteractingOffset);
     // From 11.00: ABuildingWall's door open/close (Natives::ABuildingWall_SetDoorOpen), the direct call in Wall's
     // IFortInteractInterface::ServerOnAttemptInteract whose opening checks DoorComponent (DoorComponentOffset).
     bool ResolveSetDoorOpenLive(UObject* Wall, ptrdiff_t DoorComponentOffset);
     // From 3.5: the delegate instance vtable of ABuildingItemCollectorActor::CheckDepositGoalReached's output timer
     // (Natives::ABuildingItemCollectorActor_GrantOutputDelegateVTable), from CollectorDefault's interact.
     bool ResolveItemCollectorGrantOutputLive(UObject* CollectorDefault, UClass* InteractInterface);
+    // Before 11.00: CheckDepositGoalReached's call of the OnReachedDepositGoal event, the last thing it does before it compares
+    // DespensingDelayTime. Null when not found. Needs ResolveItemCollectorGrantOutputLive first.
+    uint8_t* FindItemCollectorReachedDepositGoalCall(int32_t DespensingDelayTimeOffset);
     // 11.00+: ABuildingItemWeaponUpgradeActor::ConsumeItems' four calls of K2_RemoveItemFromPlayer, inlined to the
     // stripped stub: the wood, stone and metal cost, then the weapon. Empty unless all four are found.
     std::vector<uint8_t*> WeaponUpgradeConsumeItemsRemoveCalls(void** UpgradeActorVTable);

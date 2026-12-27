@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Athena/FortPlayerPawnAthena.h"
+#include "Abilities/FortAbilitySystemComponent.h"
 #include "AbilitySystemComponent.h"
 #include "Athena/FortAthenaMapInfo.h"
 #include "Athena/FortGameStateAthena.h"
@@ -25,16 +26,34 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectIterator.h"
 
+#if WITH_SERVER_CODE
+#include "FortPlayerConversationComponent.h"
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogFortPlayerPawnAthena, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogFortPlayerPawnAthena)
 
 DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
 
-UFunction* AFortPlayerPawnAthena::FindCosmeticLoadoutOnRep()
+static UFunction* FindCosmeticLoadoutOnRep()
 {
     // 8.20 (CL-5625478) has it on AFortPlayerPawn, with the member it replicates.
     UFunction* OnRep = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerPawnAthena:OnRep_CustomizationLoadout");
-    return OnRep ? OnRep : FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerPawn:OnRep_CosmeticLoadout");
+    if (!OnRep)
+    {
+        OnRep = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerPawn:OnRep_CosmeticLoadout");
+    }
+    // 14.00 (CL-14211474), with BaseCosmeticLoadout.
+    return OnRep ? OnRep : FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerPawn:OnRep_BaseCosmeticLoadout");
+}
+
+void AFortPlayerPawnAthena::CallCosmeticLoadoutOnRep()
+{
+    if (UFunction* const OnRep = FindCosmeticLoadoutOnRep())
+    {
+        Reflection::FParams Params(OnRep);
+        Params.Call(this);
+    }
 }
 
 void AFortPlayerPawnAthena::BeginSkydiving(bool bFromBus)
@@ -148,6 +167,11 @@ void AFortPlayerPawnAthena::StartDBNO()
     // 21.40 names nothing else for it (its only drops are AFortPlayerController's DropItemsOnPawnDestruction, for
     // EPawnDestructionReason Death and Logout). The items go as a death's do: whole stacks, each its own pickup tossed
     // around the pawn (AFortPlayerControllerAthena::DropInventoryOnDeath).
+    if (Role == ROLE_Authority && bIsDBNO)
+    {
+        // Best guess, 15.00+: a knocked player's talk ends as a dead one's.
+        UFortPlayerConversationComponent::ServerAbortConversation(Controller);
+    }
     if (Role != ROLE_Authority || !bIsDBNO || !UFortWorldItemDefinition::HasDropOnDBNO())
     {
         return;
@@ -165,7 +189,7 @@ void AFortPlayerPawnAthena::StartDBNO()
     {
         FFortItemEntry* ItemEntry = Instances[Index] ? &static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
         const UFortWorldItemDefinition* ItemDefinition = ItemEntry ? Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(ItemEntry->ItemDefinition)) : nullptr;
-        if (ItemDefinition && ItemDefinition->ShouldDropOnDBNO() && ItemEntry->Count > 0)
+        if (ItemDefinition && ItemDefinition->ShouldDropOnDBNO() && ItemDefinition->CanBePickupWithCount(ItemEntry->Count))
         {
             Drops.Add(ItemEntry->ItemGuid);
         }
@@ -382,8 +406,89 @@ void AFortPlayerPawnAthena::StartDBNOHK(AFortPlayerPawnAthena* This)
     This->StartDBNO();
 }
 
+void AFortPlayerPawnAthena::PreReplication(IRepChangedPropertyTracker& ChangedPropertyTracker)
+{
+#if WITH_SERVER_CODE
+    // The build's own up to 13.40 (0x1F88AD0, while Net.PlayerPawnAthena.FastRep.ReplicateGrantedTags is on, its default)
+    // and AFortAIPawn::PreReplication's still (14.00 0x291D9A0). Without it no other client learns a tag of the pawn's:
+    // 14.00's henchmen walked their patrol in the run pose, because bIsAIPatrolling of their UFortPatrolAnimLayer is the
+    // tag Phoebe.AIState.Patrolling. Epic copies the map every time; the MapID says whether it changed.
+    UAbilitySystemComponent* const AbilitySystem = AbilitySystemComponent;
+    if (!AbilitySystem || !AbilitySystem->IsA(UFortAbilitySystemComponent::StaticClass()))
+    {
+        return;
+    }
+    if (bCopyReplicationTags)
+    {
+        const FMinimalReplicationTagCountMap& MinimalReplicationTags = AbilitySystem->MinimalReplicationTags;
+        FMinimalReplicationTagCountMap& ReplicatedTags = FastReplicationMinimalReplicationTags;
+        if (ReplicatedTags.GetMapID() != MinimalReplicationTags.GetMapID() || ReplicatedTags.Owner != MinimalReplicationTags.Owner)
+        {
+            FMinimalReplicationTagCountMap::StaticStruct()->CopyScriptStruct(&ReplicatedTags, &MinimalReplicationTags);
+        }
+    }
+    // The lasting cues: a charge shotgun's charge, healing, a bush's rustling, the storm's effect. As 13.40's copy of the one map (0x1F88BF5),
+    // and AFortAIPawn's of both (14.00 0x291DAA6, 0x291DB55).
+    if (bCopyReplicationCues)
+    {
+        SimulatedProxyActiveGameplayCues.PreReplication(AbilitySystem->ActiveGameplayCues);
+        SimulatedProxyMinimalReplicationGameplayCues.PreReplication(AbilitySystem->MinimalReplicationGameplayCues);
+    }
+#endif
+}
+
+void AFortPlayerPawnAthena::PreReplicationHK(AFortPlayerPawnAthena* This, IRepChangedPropertyTracker& ChangedPropertyTracker)
+{
+    PreReplicationOG(This, ChangedPropertyTracker);
+    This->PreReplication(ChangedPropertyTracker);
+}
+
+void AFortPlayerPawnAthena::HookPreReplication()
+{
+    // The movement attributes the build's own PreReplication fills on every build that has the tag map.
+    const UProperty* const AttributeProxy = StaticClass() ? StaticClass()->FindPropertyByName(FName(L"AttributeReplicationProxy", FNAME_Find)) : nullptr;
+    const bool bHasTags = Member_FastReplicationMinimalReplicationTags.IsAvailable() && UAbilitySystemComponent::HasMinimalReplicationTags();
+    const bool bHasCues = Member_SimulatedProxyActiveGameplayCues.IsAvailable() && Member_SimulatedProxyMinimalReplicationGameplayCues.IsAvailable()
+        && UAbilitySystemComponent::HasActiveGameplayCues() && UAbilitySystemComponent::HasMinimalReplicationGameplayCues();
+    if (!AttributeProxy || (!bHasTags && !bHasCues))
+    {
+        return;
+    }
+    const int32_t Index = Finder::PreReplicationIndex(AttributeProxy->GetOffset_ForInternal());
+    UObject* const PawnDefault = Index >= 0 ? StaticClass()->GetDefaultObject(false) : nullptr;
+    void* const Original = PawnDefault ? (*reinterpret_cast<void***>(PawnDefault))[Index] : nullptr;
+    if (!Original)
+    {
+        UE_LOG(LogFortPlayerPawnAthena, Error, TEXT("AFortPlayerPawnAthena::PreReplication not found, other players may not get a pawn's gameplay tags and cues"));
+        return;
+    }
+    const uintptr_t Function = reinterpret_cast<uintptr_t>(Original);
+    bCopyReplicationTags = bHasTags && !Finder::FunctionUsesDisplacement(Function, Member_FastReplicationMinimalReplicationTags.GetOffsetChecked());
+    bCopyReplicationCues = bHasCues && !Finder::FunctionUsesDisplacement(Function, Member_SimulatedProxyActiveGameplayCues.GetOffsetChecked())
+        && !Finder::FunctionUsesDisplacement(Function, Member_SimulatedProxyMinimalReplicationGameplayCues.GetOffsetChecked())
+        && Finder::ResolveGameplayCueProxy(Index, UAbilitySystemComponent::MinimalReplicationGameplayCuesOffset());
+    UE_LOG(LogFortPlayerPawnAthena, Log, TEXT("AFortPlayerPawnAthena::PreReplication: Core copies the pawn's gameplay tags: %s, its lasting gameplay cues: %s"), bCopyReplicationTags ? TEXT("yes") : TEXT("no"), bCopyReplicationCues ? TEXT("yes") : TEXT("no"));
+    if (!bCopyReplicationTags && !bCopyReplicationCues)
+    {
+        return;
+    }
+    PreReplicationOG = reinterpret_cast<decltype(PreReplicationOG)>(Original);
+    for (TObjectIterator<UClass> It; It; ++It)
+    {
+        UClass* Class = *It;
+        UObject* ClassDefault = Class->IsChildOf(StaticClass()) ? Class->GetDefaultObject(false) : nullptr;
+        void** VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
+        if (VTable && VTable[Index] == Original)
+        {
+            Hooks::SwapVTable(L"AFortPlayerPawnAthena::PreReplication", VTable, Index, reinterpret_cast<void*>(&PreReplicationHK));
+        }
+    }
+}
+
 void AFortPlayerPawnAthena::HookVTables()
 {
+    HookPreReplication();
+
     // Only the builds whose items can drop on DBNO (5.40 on); before, StartDBNO has no server part Core restores.
     if (!UFortWorldItemDefinition::HasDropOnDBNO())
     {
@@ -393,9 +498,7 @@ void AFortPlayerPawnAthena::HookVTables()
     // The build's StartDBNO broadcasts the pawn's OnPlayerStartDBNO (ProcessMulticastDelegate, 5.40 0x2ECA90), which
     // calls each bound UFunction through ProcessEvent: Core's HandlePlayerStartDBNO, on the pawn's class, runs the server
     // part from there. Each player's pawn binds it as the player gets it (BindPlayerStartDBNO).
-    const UProperty* Property = HasOnPlayerStartDBNO() ? StaticClass()->FindPropertyByName(FName(L"OnPlayerStartDBNO")) : nullptr;
-    const UFunction* Signature = Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-        ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
+    const UFunction* Signature = HasOnPlayerStartDBNO() ? StaticClass()->FindDelegateSignature(L"OnPlayerStartDBNO") : nullptr;
     HandlePlayerStartDBNOFunction = Signature ? StaticClass()->AddNativeFunction(L"HandlePlayerStartDBNO", &execHandlePlayerStartDBNO, Signature) : nullptr;
     if (HandlePlayerStartDBNOFunction)
     {
@@ -478,8 +581,9 @@ void AFortPlayerPawnAthena::HookNatives()
 {
     // ForceReviveFromDBNO (6.21 on). Its exec steps the frame (no parameters) and tail-jumps to the native: the shared
     // empty function where the build strips it. Core's exec takes the UFunction (BlueprintAuthorityOnly callers), and
-    // the Butterfly mutator's direct call (Finder::ButterflyEventForceReviveCall) and the win's
-    // (Finder::EndGamePhaseForceReviveCall) go to Core's body, when they go to the same stub the exec ends in.
+    // the direct calls of the Butterfly's mutator, the live events', the win and the hire (Finder::ButterflyEventForceReviveCall,
+    // SpecialEventForceReviveCall, EndGamePhaseForceReviveCall, InternalConvertPawnForceReviveCall) go to Core's body, when they
+    // go to the stub the exec ends in.
     // Builds without it (1.1 to 6.20) and builds that keep it are left alone.
     if (UFunction* ForceRevive = FindStaticFunction_ForceReviveFromDBNO())
     {
@@ -503,28 +607,39 @@ void AFortPlayerPawnAthena::HookNatives()
             ForceRevive->SetNativeFunc(&execForceReviveFromDBNO);
             UE_LOG(LogFortPlayerPawnAthena, Log, TEXT("Hook AFortPlayerPawnAthena::ForceReviveFromDBNO: native (the build's exec +0x%llX ends in the stub +0x%llX)"), Exec - Finder::ImageBase(),
                 ExecNative - Finder::ImageBase());
-            uint8_t* ReviveCall = Finder::ButterflyEventForceReviveCall(IsDBNOOffset());
-            if (ReviveCall && Finder::RelativeTarget(reinterpret_cast<uintptr_t>(ReviveCall), 1, 5) == ExecNative)
+            // A knocked character can be taken on from 15.00. 14.40 to 14.60 have the convert component without this setting (and
+            // the characters' component class too), and keep their call as it is.
+            const UClass* const ConvertClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortPawnComponent_Convert");
+            const bool bConvertsKnockedPawns = ConvertClass && ConvertClass->FindPropertyByName(FName(L"CanBeConvertedFromDBNO", FNAME_Find));
+            // All found before the first is patched: from 12.00 the two mutators' call is the same one.
+            const struct
             {
-                Hooks::RedirectCall(L"AFortAthenaMutator_ButterflyEvent::UpdatePawnBroadcasting -> AFortPlayerPawnAthena::ForceReviveFromDBNO", ReviveCall,
-                    reinterpret_cast<void*>(&ForceReviveFromDBNOHK));
-            }
-            else if (ReviveCall)
+                const wchar_t* Name;
+                uint8_t* Call;
+            } ReviveCalls[] = {
+                { L"AFortAthenaMutator_ButterflyEvent::UpdatePawnBroadcasting -> AFortPlayerPawnAthena::ForceReviveFromDBNO", Finder::ButterflyEventForceReviveCall(IsDBNOOffset()) },
+                { L"AFortAthenaMutator_SpecialEvent::Tick -> AFortPlayerPawnAthena::ForceReviveFromDBNO", Finder::SpecialEventForceReviveCall(IsDBNOOffset()) },
+                { L"AFortGameModeAthena::EndGamePhaseShared -> AFortPlayerPawnAthena::ForceReviveFromDBNO", Finder::EndGamePhaseForceReviveCall(IsDBNOOffset()) },
+                // 15.00: a knocked character that is taken on. 21.40's name for it is ForceSelfReviveFromDBNO.
+                { L"UFortPawnComponent_Convert::InternalConvertPawn -> AFortPlayerPawnAthena::ForceReviveFromDBNO",
+                    bConvertsKnockedPawns ? Finder::InternalConvertPawnForceReviveCall() : nullptr },
+            };
+            TArray<uint8_t*> Redirected;
+            for (const auto& [Name, Call] : ReviveCalls)
             {
-                UE_LOG(LogFortPlayerPawnAthena, Error, TEXT("Finder: AFortAthenaMutator_ButterflyEvent's revive call (+0x%llX) goes to +0x%llX, not ForceReviveFromDBNO's stub, so it is left as it is"),
-                    reinterpret_cast<uintptr_t>(ReviveCall) - Finder::ImageBase(), Finder::RelativeTarget(reinterpret_cast<uintptr_t>(ReviveCall), 1, 5) - Finder::ImageBase());
-            }
-            // The win: AFortGameModeAthena::EndGamePhaseShared revives the alive players' downed pawns (11.30 0x15199D5).
-            uint8_t* WinReviveCall = Finder::EndGamePhaseForceReviveCall(IsDBNOOffset());
-            if (WinReviveCall && Finder::RelativeTarget(reinterpret_cast<uintptr_t>(WinReviveCall), 1, 5) == ExecNative)
-            {
-                Hooks::RedirectCall(L"AFortGameModeAthena::EndGamePhaseShared -> AFortPlayerPawnAthena::ForceReviveFromDBNO", WinReviveCall,
-                    reinterpret_cast<void*>(&ForceReviveFromDBNOHK));
-            }
-            else if (WinReviveCall)
-            {
-                UE_LOG(LogFortPlayerPawnAthena, Error, TEXT("Finder: EndGamePhaseShared's revive call (+0x%llX) goes to +0x%llX, not ForceReviveFromDBNO's stub, so it is left as it is"),
-                    reinterpret_cast<uintptr_t>(WinReviveCall) - Finder::ImageBase(), Finder::RelativeTarget(reinterpret_cast<uintptr_t>(WinReviveCall), 1, 5) - Finder::ImageBase());
+                if (!Call || Redirected.Contains(Call))
+                {
+                    continue;
+                }
+                const uintptr_t Target = Finder::RelativeTarget(reinterpret_cast<uintptr_t>(Call), 1, 5);
+                if (Target != ExecNative)
+                {
+                    UE_LOG(LogFortPlayerPawnAthena, Error, TEXT("Finder: %s: the call (+0x%llX) goes to +0x%llX, not ForceReviveFromDBNO's stub, so it is left as it is"), Name,
+                        reinterpret_cast<uintptr_t>(Call) - Finder::ImageBase(), Target - Finder::ImageBase());
+                    continue;
+                }
+                Hooks::RedirectCall(Name, Call, reinterpret_cast<void*>(&ForceReviveFromDBNOHK));
+                Redirected.Add(Call);
             }
         }
     }

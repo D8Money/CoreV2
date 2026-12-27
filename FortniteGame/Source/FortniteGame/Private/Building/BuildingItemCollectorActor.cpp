@@ -84,7 +84,8 @@ const FItemCollectorRow* ABuildingItemCollectorActor::GetItemCollectorRow() cons
     return reinterpret_cast<const FItemCollectorRow*>(Table->FindRowUnchecked(RowName));
 }
 
-bool ABuildingItemCollectorActor::ApplyOverrideItems(const FItemCollectorRow& Row)
+// Its OverrideItemsTable's items for the inputs, in row order. False when the row doesn't override the loot.
+static bool ApplyOverrideItems(ABuildingItemCollectorActor* Collector, const FItemCollectorRow& Row)
 {
     // The row's items in its table's row order (Item.01, Item.02, Item.03): the first for the first input (wood), and so
     // on. Its OverrideGoal is the price, which the game's own GetDepositGoal reads from the row (6.21 0xD5D9D0).
@@ -104,7 +105,7 @@ bool ABuildingItemCollectorActor::ApplyOverrideItems(const FItemCollectorRow& Ro
         return FCString::Strcmp(*Left.Key, *Right.Key) < 0;
     });
 
-    TStructArray<FCollectorUnitInfo>& Collections = ItemCollections;
+    TStructArray<FCollectorUnitInfo>& Collections = Collector->ItemCollections;
     for (int32_t Index = 0; Index < Collections.Num(); ++Index)
     {
         FCollectorUnitInfo& Collection = Collections[Index];
@@ -120,21 +121,22 @@ bool ABuildingItemCollectorActor::ApplyOverrideItems(const FItemCollectorRow& Ro
             Output[EntryIndex].LoadFullClip();
         }
         UFortWorldItemDefinition* Input = Collection.InputItem;
-        UE_LOG(LogFortBuilding, Log, TEXT("Vending machine: %s sells %s x%d (%s of %s) for %s"), *GetName(), *(Item ? Item->GetName() : FString(L"nothing")), Quantity,
+        UE_LOG(LogFortBuilding, Log, TEXT("Vending machine: %s sells %s x%d (%s of %s) for %s"), *Collector->GetName(), *(Item ? Item->GetName() : FString(L"nothing")), Quantity,
             ItemRow ? *Rows[Index].Key : L"no row", *Table->GetName(), *(Input ? Input->GetName() : FString(L"nothing")));
     }
     return true;
 }
 
-bool ABuildingItemCollectorActor::ApplyInstanceOverrideItems()
+// Its OverrideOutputItems for the inputs, in order. False when the collector doesn't use its instance overrides.
+static bool ApplyInstanceOverrideItems(ABuildingItemCollectorActor* Collector)
 {
-    if (!Member_bUseInstanceLootValueOverrides.IsAvailable() || !Member_OverrideOutputItems.IsAvailable() || !bUseInstanceLootValueOverrides)
+    if (!ABuildingItemCollectorActor::HasInstanceOverrideItems() || !Collector->bUseInstanceLootValueOverrides)
     {
         return false;
     }
     // Input N sells OverrideOutputItems[N], as GetDepositGoal pairs the same collector's OverrideGoal with every input.
-    TStructArray<FFortItemQuantityPair>& Items = OverrideOutputItems;
-    TStructArray<FCollectorUnitInfo>& Collections = ItemCollections;
+    TStructArray<FFortItemQuantityPair>& Items = Collector->OverrideOutputItems;
+    TStructArray<FCollectorUnitInfo>& Collections = Collector->ItemCollections;
     for (int32_t Index = 0; Index < Collections.Num(); ++Index)
     {
         FCollectorUnitInfo& Collection = Collections[Index];
@@ -150,7 +152,7 @@ bool ABuildingItemCollectorActor::ApplyInstanceOverrideItems()
             Output[EntryIndex].LoadFullClip();
         }
         UFortWorldItemDefinition* Input = Collection.InputItem;
-        UE_LOG(LogFortBuilding, Log, TEXT("Vending machine: %s sells %s x%d (its override %d of %d) for %s"), *GetName(), Item ? *Item->GetName() : L"nothing", Quantity,
+        UE_LOG(LogFortBuilding, Log, TEXT("Vending machine: %s sells %s x%d (its override %d of %d) for %s"), *Collector->GetName(), Item ? *Item->GetName() : L"nothing", Quantity,
             Index, Items.Num(), Input ? *Input->GetName() : L"nothing");
     }
     return true;
@@ -176,14 +178,14 @@ void ABuildingItemCollectorActor::FinishItemSelectionSetup()
         {
             StartingGoalLevel = FMath::Min<int32_t>(Row->OverrideRarity, 4);
         }
-        if (ApplyOverrideItems(*Row))
+        if (ApplyOverrideItems(this, *Row))
         {
             return;
         }
     }
     // A placed collector's own items (bUseInstanceLootValueOverrides: the Playground's shooting gallery machines, one
     // weapon kind per machine) were rolled from the vending loot tiers like any machine's (CoreV2 #947).
-    if (ApplyInstanceOverrideItems())
+    if (ApplyInstanceOverrideItems(this))
     {
         return;
     }
@@ -291,6 +293,24 @@ bool ABuildingItemCollectorActor::SpawnVehicleOutput(UFortVehicleItemDefinition*
 #endif
 }
 
+AFortPickup* ABuildingItemCollectorActor::SpawnAmmoOutput(UFortItemDefinition* ItemDefinition, const FVector& Location, AFortPawn* Pawn)
+{
+#if WITH_SERVER_CODE
+    // The build's own function counts the ammo (FortWeaponPickupSpawnAmmoData, whose multiplier for a
+    // Building.Type.ItemContainer.VendingMachine source, the machine's StaticGameplayTags, is 2) and tosses it.
+    UFortWeaponItemDefinition* WeaponDefinition = UFortKismetLibrary::ShouldTossAmmoForWeaponPickup() ? Cast<UFortWeaponItemDefinition>(ItemDefinition) : nullptr;
+    const uint8_t Container = AFortPickup::HasPickupSourceTypeFlags() ? static_cast<uint8_t>(EFortPickupSourceTypeFlag::GetContainer()) : 0;
+    AFortPickup* Pickup = WeaponDefinition ? UFortKismetLibrary::CreateTossAmmoPickupForWeaponItemDefinitionAtLocation(this, WeaponDefinition, StaticGameplayTags, Location, Container, 0) : nullptr;
+    if (Pickup && Pawn && !bTossOnGround)
+    {
+        Pickup->SetPickupTarget(Pawn, -1.0f, FVector(0.0f, 0.0f, 1.0f), true);
+    }
+    return Pickup;
+#else
+    return nullptr;
+#endif
+}
+
 void ABuildingItemCollectorActor::GrantOutput(AFortPlayerController* PlayerController, UFortWorldItemDefinition* InputItem)
 {
 #if WITH_SERVER_CODE
@@ -298,6 +318,28 @@ void ABuildingItemCollectorActor::GrantOutput(AFortPlayerController* PlayerContr
     if (Role != ROLE_Authority || !PlayerController || !World || !HasOutputItems())
     {
         return;
+    }
+
+    // A Blueprint that gives the output itself binds this: Save the World's B_BluGloPylon_Diff (the vote for a higher
+    // difficulty) and B_BluGloPylon_DUDEBRO (the storm shield's growth). ConsumeItems (13.30 0x20C3E90) takes the deposit
+    // when a collection has an OutputItem, an OutputItemEntry or an OutputGameplayEffect, or this delegate is bound; no code
+    // left in the build broadcasts it, so the stripped body did. That it replaces the pickups is a best guess from its name.
+    // OutputGameplayEffect isn't applied here: the pylons that set one give the same effect through the ability set their
+    // Blueprint enables (EnableAbilityDeliveryInfo, intact).
+    if (Member_ManualOutputOverride.IsAvailable())
+    {
+        const FMulticastScriptDelegate& ManualOutputOverrideDelegate = ManualOutputOverride;
+        if (ManualOutputOverrideDelegate.IsBound())
+        {
+            struct
+            {
+                AFortPlayerController* InteractingController;
+                UFortWorldItemDefinition* InputItem;
+            } Params{ PlayerController, InputItem };
+            UE_LOG(LogFortBuilding, Log, TEXT("Item collector: %s reached its goal for %s, its Blueprint gives the output"), *GetName(), *PlayerController->GetName());
+            ManualOutputOverrideDelegate.ProcessMulticastDelegate(&Params);
+            return;
+        }
     }
 
     TStructArray<FCollectorUnitInfo>& Collections = ItemCollections;
@@ -397,6 +439,24 @@ void ABuildingItemCollectorActor::GrantOutput(AFortPlayerController* PlayerContr
             Spawned += SpawnVehicleOutput(VehicleItem, SpawnOverride ? *SpawnOverride : VehicleTransform) ? 1 : 0;
             continue;
         }
+        // Party Royale's machines: best guess at Epic's stripped GrantOutput, from the flag's name and the ammo data's vending
+        // machine row. Their rows name a bow or a paint launcher without ammo, and players came away with a second copy each
+        // time (CoreV2 #1219). A weapon the player carries is given again only when it has no ammo to give.
+        if (HasSpawnAmmoOnlyWhenCarryingWeapon() && bSpawnAmmoOnlyWhenCarryingWeapon)
+        {
+            UFortItemDefinition* const ItemDefinition = Entry->ItemDefinition;
+            const bool bCarried = PlayerController->GetItemQuantity(ItemDefinition) > 0;
+            if (SpawnAmmoOutput(ItemDefinition, SpawnLocation, Pawn) && bCarried)
+            {
+                ++Spawned;
+                if (Member_PickupSpawned.IsAvailable())
+                {
+                    const FMulticastScriptDelegate& PickupSpawnedDelegate = PickupSpawned;
+                    PickupSpawnedDelegate.ProcessMulticastDelegate(nullptr);
+                }
+                continue;
+            }
+        }
         // The machine is the pickup's spawn owner, as in 12.30's Battle Lab vending spawn (0xFFFF8009200EB690).
         AFortPickup* Pickup = AFortPickup::CreatePickup(World, *Entry, &SpawnLocation, &SpawnRotation, nullptr, nullptr, -1, 0, false, this);
         if (!Pickup)
@@ -483,6 +543,14 @@ static void ExecuteGrantOutput(void* DelegateInstance)
     }
 }
 
+void ABuildingItemCollectorActor::HookGrantOutputTimer()
+{
+    void** VTable = Natives::ABuildingItemCollectorActor_GrantOutputDelegateVTable;
+    const int32_t Index = Natives::ABuildingItemCollectorActor_GrantOutputDelegateExecuteIndex;
+    Hooks::SwapVTable(L"ABuildingItemCollectorActor output timer Execute", VTable, Index, reinterpret_cast<void*>(&GrantOutputDelegateExecuteHK));
+    Hooks::SwapVTable(L"ABuildingItemCollectorActor output timer ExecuteIfSafe", VTable, Index + 1, reinterpret_cast<void*>(&GrantOutputDelegateExecuteIfSafeHK));
+}
+
 void ABuildingItemCollectorActor::HookVTables()
 {
 #if WITH_SERVER_CODE
@@ -515,25 +583,20 @@ void ABuildingItemCollectorActor::HookVTables()
     }
     else
     {
-        void** VTable = Natives::ABuildingItemCollectorActor_GrantOutputDelegateVTable;
-        const int32_t Index = Natives::ABuildingItemCollectorActor_GrantOutputDelegateExecuteIndex;
-        Hooks::SwapVTable(L"ABuildingItemCollectorActor output timer Execute", VTable, Index, reinterpret_cast<void*>(&GrantOutputDelegateExecuteHK));
-        Hooks::SwapVTable(L"ABuildingItemCollectorActor output timer ExecuteIfSafe", VTable, Index + 1, reinterpret_cast<void*>(&GrantOutputDelegateExecuteIfSafeHK));
+        HookGrantOutputTimer();
     }
 
     // From 6.20 (ItemCollectorHandle; the Playground's playsets bring vending machines with their streamed levels, the
     // Spiky Stadium's among them): the machines that begin play after the match's machines were set up
-    // (AFortAthenaMapInfo::SpawnVendingMachines, at the match's playlist) were never set up, so they sold nothing
+    // (AFortAthenaMapInfo::UpdateVendingMachines, at the match's playlist) were never set up, so they sold nothing
     // (CoreV2 #440). The game's own moment is FinishItemSelectionSetup, which BeginPlay calls at once when the playlist's
-    // tables are applied (else binds it to their delegate, the machines SpawnVendingMachines then does): the builds keep
+    // tables are applied (else binds it to their delegate, the machines UpdateVendingMachines then does): the builds keep
     // its client half (the first active input) and strip the server's selection of what each input sells.
-    if (!Member_ItemCollectorHandle.IsAvailable() || !Member_ItemCollectorBehavior.IsAvailable())
+    if (ItemSelectionHandleOffset() < 0)
     {
         return;
     }
-    // ItemSelectionHandle (21.40's name, unreflected): the FDelegateHandle that leads the collector's members, 0x20 before
-    // ItemCollectorBehavior (6.21 +0x740).
-    uint8_t* SetupCall = Finder::ResolveItemCollectorSelectionSetupLive(*reinterpret_cast<void***>(CollectorDefault), Member_ItemCollectorBehavior.GetOffsetChecked() - 0x20);
+    uint8_t* SetupCall = Finder::ResolveItemCollectorSelectionSetupLive(*reinterpret_cast<void***>(CollectorDefault), ItemSelectionHandleOffset());
     if (SetupCall)
     {
         Hooks::RedirectCall(L"ABuildingItemCollectorActor::BeginPlay -> FinishItemSelectionSetup", SetupCall, reinterpret_cast<void*>(&FinishItemSelectionSetupHK));
@@ -542,6 +605,40 @@ void ABuildingItemCollectorActor::HookVTables()
     {
         // 11.00+: the virtual's slot in the collector's own vtable (a vending machine's; the upgrade bench overrides it).
         Hooks::SwapVTable(L"ABuildingItemCollectorActor::FinishItemSelectionSetup", *reinterpret_cast<void***>(CollectorDefault), SetupIndex, reinterpret_cast<void*>(&FinishItemSelectionSetupHK));
+        ABuildingItemWeaponUpgradeActor::HookSelectionSetup(SetupIndex);
+    }
+#endif
+}
+
+void ABuildingItemCollectorActor::HookCampaignVTables()
+{
+#if WITH_SERVER_CODE
+    UClass* Class = StaticClass();
+    UObject* CollectorDefault = Class ? Class->GetDefaultObject(false) : nullptr;
+    if (!CollectorDefault || !HasOutputItems() || !Member_ManualOutputOverride.IsAvailable())
+    {
+        return;
+    }
+    const bool bResolved = Finder::ResolveItemCollectorGrantOutputLive(CollectorDefault, FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortInteractInterface"));
+    const int32_t GrantOutputIndex = Natives::ABuildingItemCollectorActor_GrantOutputIndex;
+    void** CollectorVTable = *reinterpret_cast<void***>(CollectorDefault);
+    if (GrantOutputIndex >= 0 && Finder::IsStubFunction(reinterpret_cast<uintptr_t>(CollectorVTable[GrantOutputIndex])))
+    {
+        Hooks::SwapVTable(L"ABuildingItemCollectorActor::GrantOutput", CollectorVTable, GrantOutputIndex, reinterpret_cast<void*>(&GrantOutputHK));
+    }
+    // Before 11.00 GrantOutput isn't virtual, so there is no slot to restore. CheckDepositGoalReached (7.40 0xE632C0) sends
+    // OnReachedDepositGoal and then gives the output, at once or by its timer; both calls were compiled out (the timer's
+    // Execute only reads its weak pointers). Of the undelayed one nothing is left in 10.40 and only a read of the
+    // controller's pawn in 5.41 and 7.40, so the event's call right before it stands in for it.
+    if (bResolved && GrantOutputIndex < 0 && Member_DespensingDelayTime.IsAvailable())
+    {
+        HookGrantOutputTimer();
+        uint8_t* const EventCall = Finder::FindItemCollectorReachedDepositGoalCall(Member_DespensingDelayTime.GetOffsetChecked());
+        if (EventCall)
+        {
+            OnReachedDepositGoalOG = reinterpret_cast<decltype(OnReachedDepositGoalOG)>(Finder::RelativeTarget(reinterpret_cast<uintptr_t>(EventCall), 1, 5));
+            Hooks::RedirectCall(L"ABuildingItemCollectorActor::CheckDepositGoalReached -> OnReachedDepositGoal, GrantOutput", EventCall, reinterpret_cast<void*>(&OnReachedDepositGoalCall));
+        }
     }
 #endif
 }
@@ -557,6 +654,15 @@ void ABuildingItemCollectorActor::FinishItemSelectionSetupHK(ABuildingItemCollec
 void ABuildingItemCollectorActor::GrantOutputHK(ABuildingItemCollectorActor* This, AFortPlayerController* PlayerController, UFortWorldItemDefinition* InputItem)
 {
     This->GrantOutput(PlayerController, InputItem);
+}
+
+void ABuildingItemCollectorActor::OnReachedDepositGoalCall(ABuildingItemCollectorActor* This, AFortPlayerController* PlayerController, UFortWorldItemDefinition* InputItem)
+{
+    OnReachedDepositGoalOG(This, PlayerController, InputItem);
+    if (This->DespensingDelayTime <= 0.0f)
+    {
+        This->GrantOutput(PlayerController, InputItem);
+    }
 }
 
 void ABuildingItemCollectorActor::GrantOutputDelegateExecuteHK(void* DelegateInstance)

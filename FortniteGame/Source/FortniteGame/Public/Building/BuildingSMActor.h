@@ -3,10 +3,15 @@
 #include "Building/BuildingActor.h"
 #include "Items/FortLootPackage.h"
 #include "StructArray.h"
+#include "UObject/Stack.h"
 
+class AFortConstructorBASE;
 class AFortPawn;
+class AFortPlayerController;
 class AFortPlayerStateZone;
 class AFortWorldManager;
+class UFortResourceItemDefinition;
+class UFortWorldItemDefinition;
 class UMaterialInstanceDynamic;
 class UStaticMeshComponent;
 
@@ -72,6 +77,9 @@ public:
     DefineUProperty(FName, DestructionLootTierKey)
     DefineUProperty(int32_t, MaxResourcesToSpawn)
     DefineBitfieldUProperty(bAllowResourceDrop)
+    DefineBitfieldUProperty(bAllowWeakSpots)
+    // What a pickaxe hit can make a weak spot on (ShouldGenerateWeakSpots); false where the build lacks the flag.
+    bool AllowsWeakSpots() const { return Member_bAllowWeakSpots.IsAvailable() && bAllowWeakSpots; }
     DefineBitfieldUProperty(bClearMIDWhenReturningToUndamagedState)
     // Set while a newly placed piece builds up (InitializeBuildingActor sets it when the piece has a BuildTime and animating
     // materials, 4.1 0xAFE680; Tick clears it at full health, 0xB11BF0).
@@ -83,11 +91,21 @@ public:
     DefineBitfieldUProperty(bRegisterWithStructuralGrid)
     DefineBitfieldUProperty(bIsForPreviewing)
     DefineUProperty(uint8_t, SavedDirectlySupportedStatus)
+    // The actors attached to this piece (not reflected in every build).
+    DefineOptionalUProperty(TArray<ABuildingActor*>, AttachedBuildingActors)
+    TArray<ABuildingActor*> GetAttachedBuildingActors() const { return Member_AttachedBuildingActors.IsAvailable() ? AttachedBuildingActors : TArray<ABuildingActor*>(); }
+    // The B.A.S.E. whose effects the piece has (SetRelevantBASE).
+    DefineOptionalUProperty(AFortConstructorBASE*, RelevantBASE)
+    static bool HasRelevantBASE() { return Member_RelevantBASE.IsAvailable(); }
     // 12.21+ reflect it (12.30 execAddToGrid 0x2660A50 -> 0x1B31020); older builds may not.
     DefineUFunction(AddToGrid)
+    DefineUFunction(FindDestructionLootTier)
     DefineUProperty(uint8_t, BuildingAnimation)
     static ptrdiff_t BuildingAnimationOffset() { return Member_BuildingAnimation.IsAvailable() ? Member_BuildingAnimation.GetOffsetChecked() : -1; }
     static ptrdiff_t SavedDirectlySupportedStatusOffset() { return Member_SavedDirectlySupportedStatus.IsAvailable() ? Member_SavedDirectlySupportedStatus.GetOffsetChecked() : -1; }
+    // The world's time when the piece was destroyed (its death handler sets it, 13.00 0x2012BC0).
+    DefineOptionalUProperty(float, DestroyedTime)
+    static ptrdiff_t DestroyedTimeOffset() { return Member_DestroyedTime.IsAvailable() ? Member_DestroyedTime.GetOffsetChecked() : -1; }
     DefineUProperty(AFortPlayerStateZone*, EditingPlayer)
     // UBuildingTextureData* TextureData[4]: the textures painted on the piece (11.00's Bob-faced shipping containers carry
     // TD_Athena_Container_Bob*).
@@ -100,6 +118,11 @@ public:
     void SelectMeshSet(FName LootTierKey);
     void SetMeshSet(const FMeshSet& MeshSet);
     void AttemptSpawnResources(AFortPawn* InstigatorPawn, float Damage, bool bJustHitWeakspot);
+    // Core's name (not found in 21.40): Battle Royale's harvest goes straight into PlayerController's inventory, with its stat
+    // and its report. The B.R.U.T.E.'s share calls the build's own, stripped, for each rider (10.40 0x11B5C7B), with the three
+    // flags AttemptShareInventoryWithAllSeats was given, the resource and its type, the entry's count and -1.
+    void GiveResourcesToPlayer(AFortPlayerController* PlayerController, UFortWorldItemDefinition* ResourceItem, int32_t ResourceCount, bool bDestroyed, bool bJustHitWeakspot);
+    static void GiveResourcesToPlayerHK(ABuildingSMActor* This, AFortPlayerController* PlayerController, FFortItemEntry* ItemEntry, bool bDestroyed, bool bJustHitWeakspot, bool, UFortResourceItemDefinition* ResourceItemDefinition, uint8_t, int32_t ResourceCount, int32_t);
     float DetermineMaxResourcesToSpawn(bool bRandomize);
     const FName& GetQuotaLootTierGroup();
     bool CanSpawnAtLowerQuotaLevels();
@@ -110,6 +133,8 @@ public:
     void PostLevelSaveSpawnCleanup_Implementation();
     void DelayedRetestSupportedByWorld();
     void AddToGrid();
+    int32_t FindDestructionLootTier();
+    DECLARE_FUNCTION(execFindDestructionLootTier);
 
     static bool ResolveLootQuota();
     static ptrdiff_t EditingPlayerOffset() { return Member_EditingPlayer.GetOffsetChecked(); }
@@ -122,9 +147,7 @@ protected:
     void UpdateActorRecord(AFortWorldManager* WorldManager, EFortBuildingPersistentState State, bool bForce);
 
 private:
-    float& ResourceRemainder();
     static bool ResolveHarvest();
-    void* GetQuotaFunction(int32_t SlotFromBound);
     static void PostUpdateHK(ABuildingSMActor* This, uint8_t State, FFortBuildingRandomList* RandomList);
     static void AttemptSpawnResourcesHK(ABuildingSMActor* This, AFortPawn* InstigatorPawn, float Damage, bool bJustHitWeakspot);
     static void ClearAnimatingMIDsHK(ABuildingSMActor* This);

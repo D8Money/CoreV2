@@ -6,6 +6,7 @@
 
 class AActor;
 class AAthenaAIController;
+class UAthenaAIServiceManager;
 class UFortServerBotManagerAthena;
 class UNavigationSystem;
 class UWorld;
@@ -28,6 +29,12 @@ public:
         {
             Natives::UAthenaAIPerceptionManager_OnAISettingsUpdated(this, Settings);
         }
+        else if (Natives::UAthenaAISystem_StartPlayPerceptionSettings)
+        {
+            // 13.00 inlines it into StartPlay's step, which reads the world's game mode's AISettings: Core's one caller
+            // (AFortGameModeAthena::OverrideAISettings) has stored Settings there first.
+            Natives::UAthenaAISystem_StartPlayPerceptionSettings(this);
+        }
     }
 };
 
@@ -48,6 +55,15 @@ public:
     const TArray<AAthenaAIController*>& GetManagedControllers() const { return AIControllers; }
     bool IsManagedController(const AAthenaAIController* Controller) const;
     int32_t NumManagedControllers() const { return GetManagedControllers().Num(); }
+
+    // 13.40+.
+    DefineUProperty(UAthenaAIServiceManager*, AIServiceManager)
+    static bool HasAIServiceManager() { return StaticClass() && Member_AIServiceManager.IsAvailable(); }
+
+    // 14.30+: the match's bots (its PlayerBots and NoneAthenaParticipantBots, which the server bot manager kept before).
+    // The constructor makes it.
+    DefineUProperty(UObject*, AIPopulationTracker)
+    static bool HasAIPopulationTracker() { return StaticClass() && Member_AIPopulationTracker.IsAvailable(); }
 
     // The world's AI system when it is a UAthenaAISystem, else null (builds before 6.x, Save the World's worlds).
     static UAthenaAISystem* Get(const UWorld* World);

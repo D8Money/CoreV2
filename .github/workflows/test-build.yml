@@ -1,0 +1,46 @@
+name: Test build
+run-name: Test build ${{ inputs.sha }}
+
+# Builds one unfinished change for a test server, away from the owner's PC. The commit is pushed to refs/test/<sha>, which is no
+# branch, and this is started on the branch test-builds, which stays where it is: no push message, and main's checks aren't
+# touched. Nothing is released.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The commit to build (it is on refs/test/<sha>)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The same runner image as build.yml.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/test/${{ inputs.sha }}
+          submodules: true
+          persist-credentials: false
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build
+        shell: pwsh
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          $env:CL = "/DCORE_BUILD_NUMBER=0 /DCORE_COMMIT=0x$($env:SHA.Substring(0, 7))"
+          msbuild Core.sln /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ inputs.sha }}
+          path: |
+            x64/Release/Core.dll
+            x64/Release/Core.pdb
+            x64/Release/CoreRedirect.dll
+          if-no-files-found: error
+          retention-days: 1

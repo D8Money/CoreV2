@@ -14,6 +14,9 @@
 #include <cstdint>
 
 class ABuildingContainer;
+class AAthenaBarrierObjective;
+class AAthenaCapturePoint;
+class AFortAthenaSupplyDrop;
 class AController;
 class FCoreAthenaBotManager;
 class AFortAthenaAircraft;
@@ -71,14 +74,39 @@ struct FCoreAthenaBotContainer
     bool bChest = false;
 };
 
+// A supply drop (or llama) not opened yet; bLanded once it hasn't moved between two looks.
+struct FCoreAthenaBotSupplyDrop
+{
+    TWeakObjectPtr<AFortAthenaSupplyDrop> SupplyDrop;
+    FVector Location;
+    bool bLanded = false;
+};
+
+// Food Fight's mascot of a team, once it can be damaged (its barrier is down).
+struct FCoreAthenaBotMascot
+{
+    TWeakObjectPtr<AAthenaBarrierObjective> Mascot;
+    FVector Location;
+    uint8_t TeamNum = 0;
+};
+
+// One of Disco Domination's dance floors that is up.
+struct FCoreAthenaBotCapturePoint
+{
+    TWeakObjectPtr<AAthenaCapturePoint> CapturePoint;
+    FVector Location;
+};
+
 // A place bots land at (21.40's _SelectNextPOI): a named location (an AFortPoiVolume tagged Athena.Location.POI.*) or a
-// cluster of chests, with its loot (chests, and a share of the floor weapons) and the bots sent there.
+// cluster of chests, with its loot (chests, and a share of the floor weapons), its room (one bot for each gun it has:
+// its floor weapons and its chests) and the bots sent there.
 struct FCoreAthenaBotLandingSpot
 {
     FVector Location;
     float Radius = 6000.0f;
     FString Name;
     float Loot = 0.0f;
+    int32_t Room = 0;
     int32_t Bots = 0;
 };
 
@@ -130,6 +158,9 @@ public:
     // for the game mode, whose translation unit can't include the controller's header (its AAIController is
     // AI/FortAIGoalManager.h's).
     static void BindNativeBotPawnDied(AController* Controller, AFortPawn* Pawn);
+    // The same for a new pawn the game mode spawns the bot (its respawn, 13.00 0x1A98410, calls RestartPlayer): it hears of it
+    // the tick after, once it has possessed it (AFortAthenaAIBotController::NotifyPawnLoaded).
+    static void NotifyNativeBotRestarted(AController* Controller);
 
     // The server process's reads from files and page faults so far (FCoreProcessIo), for the slow-frame lines (#427).
     using FProcessIo = FCoreProcessIo;
@@ -188,10 +219,15 @@ public:
     // A bot's teammates who are players (a bot on a player's team, "Fill players' teams with bots"; in a large team game,
     // in a player's squad): their pawns, of the ones still in the match.
     TArray<AFortPlayerPawnAthena*> PlayerTeammatesOf(const FCoreAthenaBotController* Bot) const;
-    // The map marker a player teammate of the bot placed (AFortPlayerStateAthena::MapIndicatorPos, the squad's marker on
-    // the map and compass: in a large team game, a player of the bot's squad), the one nearest the bot when several
+    // The eliminated ones of them who are still connected (a Reboot Van brings them back, 8.30+).
+    TArray<AFortPlayerControllerAthena*> EliminatedPlayerTeammatesOf(const FCoreAthenaBotController* Bot) const;
+    // The map marker a player teammate of the bot placed (AFortPlayerStateAthena::MapIndicatorPos or, from 8.20, one
+    // OnSquadMarkerAdded was told of; the squad's marker on the map and compass: in a large team game, a player of the bot's squad), the one nearest the bot when several
     // have one: its world X and Y, and the player's name. False when none has one.
     bool GetSquadMapMarker(const FCoreAthenaBotController* Bot, const FVector& From, FVector& OutLocation, FString& OutPlayer) const;
+    // 8.20+: a player placed or took back a marker of type Location (UAthenaMarkerComponent's server functions).
+    void OnSquadMarkerAdded(AFortPlayerStateAthena* MarkerOwner, int32_t InstanceID, const FVector& Location);
+    void OnSquadMarkerRemoved(const AFortPlayerStateAthena* MarkerOwner, int32_t InstanceID);
     // A teammate standing, as the game counts one for DBNO: any pawn on the bot's team (not just its squad), a bot's or a
     // player's, neither down nor dead.
     bool HasStandingTeammate(const FCoreAthenaBotController* Bot) const;
@@ -227,6 +263,14 @@ public:
     // Core's death handler took a player out (AFortPlayerControllerAthena::OnPawnDied): whether the game's own win check
     // must be kept from running (bots still in the match), and the bots' recount and win check after it.
     bool ShouldHoldNativeWinCheck() const;
+    // Keeps the win check of the RemoveFromAlivePlayers call that follows from running while bots are in the match; the
+    // next recount (OnPlayerRemoved, or ReleaseNativeWinCheck without a win check) puts the counts right.
+    void HoldNativeWinCheck(AFortGameStateAthena* GameState, bool bSquadPlay);
+    void ReleaseNativeWinCheck();
+    // The team win, where the build's own pawn-death handler reads the team's place from TeamsLeft just before the removal
+    // (up to 1.9): each team's bots are counted into TeamAlivePlayers until the next recount, so the removal takes a team
+    // off TeamsLeft only once its bots are out too.
+    void HoldNativeTeamWinCheck();
     // An Endgame match (8.50's AFortAthenaMutator_Ashton): its mutator decides the win, so the bots' check stands aside.
     bool IsMutatorControlledMatch() const;
     // 21.40's game mode counts its AliveBots into TeamAlivePlayers (it keeps no other count per team); Core's stays the
@@ -242,7 +286,7 @@ public:
         FScopedTeamAliveBots& operator=(const FScopedTeamAliveBots&) = delete;
 
     private:
-        AFortGameModeAthena* GameMode = nullptr;
+        TWeakObjectPtr<AFortGameModeAthena> GameMode;
         TArray<int32_t> Added;
     };
     // The finisher's pawn, its weapon and the death cause are the elimination's, for the win it may end the match with.
@@ -267,15 +311,37 @@ public:
     // The game's own attitude (UFortKismetLibrary::GetTeamAffiliation) of a bot's pawn towards Other is Hostile.
     static bool IsHostileTo(const AFortPawn* BotPawn, const AFortPawn* Other);
     const TArray<FCoreAthenaBotLoot>& GetLoot() const { return Loot; }
+    // What a bot's look for enemies or loot took, for the summary.
+    void AddPerceptionTime(double Seconds) { PerceptionMsSum += Seconds * 1000.0; }
+    void AddLootSearchTime(double Seconds) { LootSearchMsSum += Seconds * 1000.0; }
+    void AddMovementTime(double Seconds) { MovementMsSum += Seconds * 1000.0; }
+    double GetMovementSeconds() const { return MovementMsSum / 1000.0; }
+    void AddFightTime(double Seconds) { FightMsSum += Seconds * 1000.0; }
     void ForgetLoot(AFortPickup* Pickup);
     // The island's unsearched chests and ammo boxes, and a container a bot searched (its loot is looked for next tick).
     const TArray<FCoreAthenaBotContainer>& GetContainers() const { return Containers; }
     void OnContainerSearched(ABuildingContainer* Container);
+    const TArray<FCoreAthenaBotSupplyDrop>& GetSupplyDrops() const { return SupplyDrops; }
+    void OnSupplyDropOpened(AFortAthenaSupplyDrop* SupplyDrop);
+    // The bots on their way to a supply drop.
+    int32_t CountBotsGoingFor(const AFortAthenaSupplyDrop* SupplyDrop) const;
+    // Food Fight's two mascots while they can be damaged; empty before the barrier is down and in every other mode.
+    const TArray<FCoreAthenaBotMascot>& GetMascots() const { return Mascots; }
+    // Disco Domination's floors that are up, and a team's bots on one or on their way to it.
+    const TArray<FCoreAthenaBotCapturePoint>& GetCapturePoints() const { return CapturePoints; }
+    int32_t CountBotsAtCapturePoint(const AAthenaCapturePoint* CapturePoint, uint8_t TeamNum) const;
+    // The Getaway's players who carry a jewel (a bot can't, see UpdateJewelCarriers), and the bots after one of them.
+    const TArray<TWeakObjectPtr<AFortPawn>>& GetJewelCarriers() const { return JewelCarriers; }
+    int32_t CountBotsAfterCarrier(const AFortPawn* Carrier) const;
     // Navigation for the bots (Core's UAthenaNavSystem): whether the invoker navmesh is up.
     bool HasNavigation() const { return bHasNavigation; }
     AFortGameModeAthena* GetGameMode() const;
-    // The next safe zone (its centre and radius), when there is one.
+    // The next safe zone (its centre and radius, 0 for the last circle), when there is one.
     bool GetSafeZone(FVector& OutCenter, float& OutRadius) const;
+    // Food Fight's barrier stands between the two spots.
+    bool IsBehindBarrier(const FVector& From, const FVector& To) const;
+    // To, or while the barrier is in the way the spot on From's side of it across from To.
+    FVector KeepToSideOfBarrier(const FVector& From, const FVector& To) const;
     // The storm circle as it is now, when there is one.
     bool GetCurrentSafeZone(FVector& OutCenter, float& OutRadius) const;
     // When the storm finishes closing in on the next safe zone (the indicator's SafeZoneFinishShrinkTime, world
@@ -297,6 +363,17 @@ public:
     const FCoreAthenaBotLandingSpot* GetPOI(int32_t Index) const;
     // How many bots are heading for Target (FCoreAthenaBotController::Investigate), other than Except.
     int32_t CountHuntersOf(const AFortPawn* Target, const FCoreAthenaBotController* Except) const;
+    // The bots that fight Target, look for it or head for it.
+    int32_t CountBotsAfter(const AFortPawn* Target, const FCoreAthenaBotController* Except) const;
+    // The game's MakeNoiseEventAtLocation, to Core's bots on other teams than the noise maker's within MaxRange.
+    void ReportNoise(ECoreAthenaBotNoise Noise, AFortPawn* NoiseMaker, float MaxRange, const FVector& NoiseLocation, float Now);
+    // UFortGameplayAbility_RangedWeapon's MakeNoiseEvent for a shot of Weapon.
+    void ReportFiringNoise(AFortPawn* NoiseMaker, UFortWeaponItemDefinition* Weapon, float Now);
+    // AFortGameplayEffectDeliveryActor::DoExplosion's noise, as OnExplodedDelegate tells that Actor exploded.
+    void ReportExplosionNoise(AActor* Actor);
+    // The grenades and the like thrown and not long gone, and whether one can still go off.
+    const TArray<TWeakObjectPtr<AActor>>& GetThrownExplosives() const { return ThrownExplosives; }
+    static bool IsLiveExplosive(AActor* Projectile);
     // The battle bus while it flies (found when the aircraft phase starts).
     AActor* GetAircraft() const { return reinterpret_cast<AActor*>(CurrentAircraft.Get()); }
     // The aircraft a team's bots ride (AFortGameStateAthena::GetAircraftIndex's), DefaultAircraft where there is one bus.
@@ -312,6 +389,8 @@ public:
     // island, a dead pawn), the god cheat's bIsInvulnerable, or its player's "unlimitedhealth" cheat (the cheat
     // manager's bUnlimitedHealth).
     static bool IsInvulnerable(AFortPawn* Victim);
+    // Whether a player was hurt by someone in the last few seconds (RefreshEnemies; the storm's damage doesn't count).
+    bool WasPlayerHurt(const AFortPawn* Player, float Now) const;
     // A bot hit Victim (LastBotAttackerOf).
     void NoteBotHit(FCoreAthenaBotController* Attacker, AFortPawn* Victim);
     // The player state of the bot that last hit Pawn, in the last few seconds, or null.
@@ -402,6 +481,11 @@ private:
     // Where a bot that follows its player's drop lands (CoreV2 #446): in the player's area, at another building's loot,
     // apart from the spots in Taken (the player's and its squadmate bots').
     FVector SquadDropSpot(const FVector& PlayerLocation, const TArray<FVector>& Taken, int32_t BotIndex) const;
+public:
+    // Of the guns (floor weapons and chests) where a bot jumping from the bus may land, its own: by its squadmates', and
+    // apart from everyone else's.
+    FVector PickLandingGun(const FCoreAthenaBotController* Bot, const TArray<FVector>& Guns) const;
+private:
     // AFortGameModeZone::ReplicateHealthAndShield for the players' teams' bots: their pawns' health and shield on their
     // player states, for their squadmates' squad bar. The game's own pass (every game mode tick) gives a controller
     // that isn't a player's 0 health, so this runs after it, as the frame's actors replicate.
@@ -437,16 +521,36 @@ private:
     // Only as someone is taken out (OnPlayerRemoved, RemoveFromAliveBots), as the game runs its own.
     void CheckWinConditionLastManStanding(APawn* FinisherPawn, const UFortWeaponItemDefinition* FinishingWeapon, uint8_t DeathCause);
     void RefreshEnemies(float Now);
+    void WatchPlayer(AFortPawn* Pawn, float Now);
     void RefreshLoot(float Now);
+    void UpdateBarrier();
+    void RefreshSupplyDrops();
+    void RefreshCapturePoints();
+    void UpdateJewelCarriers();
     void GatherContainers();
     // The landing spots (at the bus), the bus's path (its location sampled while it flies), and each bot's spot and
-    // jump: spread over the reachable spots by their loot, or all at the best one with -CoreBotHotDrop.
+    // jump: spread over the reachable spots by their room, or all at the best one with -CoreBotHotDrop.
     void GatherLandingSpots();
+    // The guns around a spot: its floor weapons and its chests.
+    int32_t GunsAround(const FVector& Center, float Radius) const;
     // The loot left around a spot: its unsearched chests and ammo boxes, and the floor weapons.
     float LootAround(const FVector& Center, float Radius) const;
+    // A bus's straight flight, from two looks at where it is. Each team has its own bus in 50v50 (AircraftOfTeam).
+    struct FAircraftFlight
+    {
+        FWeakObjectPtr Aircraft;
+        FVector Sample;
+        float SampleTime = 0.0f;
+        FVector Direction;
+        float Speed = 0.0f;
+        bool bKnown = false;
+    };
     void UpdateFlightPath(float Now);
-    void AssignLandingSpots(float Now);
+    void AssignLandingSpots(float Now, const FAircraftFlight& Flight);
     void InitializeNavigation();
+    // From here on, what the match spawns and explodes is heard (ReportExplosionNoise), and its grenades are known
+    // (GetThrownExplosives).
+    void ListenForExplosions();
     void LogSummary(float Now);
     // The teams, each once and in ascending order.
     TArray<uint8_t> HumanTeams() const;
@@ -481,6 +585,11 @@ private:
     uint8_t LastPhase = 0xFF;
     bool bAircraftStarted = false;
     bool bMatchEnded = false;
+    // The bots' update goes on until then for the winners' dance (FCoreAthenaBotController::TickVictoryEmote).
+    float VictoryEmotesUntil = 0.0f;
+    TArray<TWeakObjectPtr<AActor>> ThrownExplosives;
+    bool bNativeWinCheckHeld = false;
+    TUniquePtr<FScopedTeamAliveBots> HeldTeamAliveBots;
     bool bLoggedKillTags = false;
     bool bWarnedNative = false;
     bool bWarnedUnsupported = false;
@@ -526,15 +635,18 @@ private:
     float NextMonsterRefresh = 0.0f;
     TArray<FCoreAthenaBotLoot> Loot;
     TArray<FCoreAthenaBotContainer> Containers;
+    TArray<FCoreAthenaBotSupplyDrop> SupplyDrops;
     TArray<FCoreAthenaBotLandingSpot> LandingSpots;
     bool bLandingAssigned = false;
-    bool bHasFlightSample = false;
-    FVector FlightSample;
-    float FlightSampleTime = 0.0f;
-    FVector FlightDirection;
-    float FlightSpeed = 0.0f;
+    TArray<FAircraftFlight> Flights;
     float DropStartTime = 0.0f;
     float DropEndTime = 0.0f;
+    bool bBarrierUp = false;
+    FVector BarrierLocation;
+    FVector BarrierRight;
+    TArray<FCoreAthenaBotMascot> Mascots;
+    TArray<FCoreAthenaBotCapturePoint> CapturePoints;
+    TArray<TWeakObjectPtr<AFortPawn>> JewelCarriers;
     bool bHasNavigation = false;
     bool bNavigationTried = false;
     // FPlatformTime::Seconds; 0 before the first frame.
@@ -554,6 +666,16 @@ private:
     // The process's reads and page faults at the last summary (the summary gives the window's).
     FProcessIo SummaryIo;
     double BotsMsSum = 0.0;
+    // Their looks for enemies (UpdateCurrentTarget) and for loot (Loot) in it.
+    double PerceptionMsSum = 0.0;
+    double LootSearchMsSum = 0.0;
+    // Steering and paths (MoveTowards), fighting without the moving in it (RangeAttack), all of the bots' own updates, and
+    // outside those the loot list and the navmesh.
+    double MovementMsSum = 0.0;
+    double FightMsSum = 0.0;
+    double BotTicksMsSum = 0.0;
+    double LootRefreshMsSum = 0.0;
+    double NavigationMsSum = 0.0;
     int32_t FrameCount = 0;
     // Hitches in the summary's window: frames over 50 ms, the bots' worst frame, and what took longest in it.
     int32_t FrameSpikes = 0;
@@ -569,6 +691,14 @@ private:
         float Time = 0.0f;
     };
     TArray<FBotHit> BotHits;
+    // The last Location marker of each player (OnSquadMarkerAdded).
+    struct FSquadMarker
+    {
+        TWeakObjectPtr<AFortPlayerStateAthena> Owner;
+        int32_t InstanceID = -1;
+        FVector Location;
+    };
+    TArray<FSquadMarker> SquadMarkers;
     // When each currently downed pawn (player or bot) went DBNO, kept up to date in RefreshEnemies.
     struct FDBNODown
     {
@@ -576,6 +706,21 @@ private:
         float DownedAt = 0.0f;
     };
     TArray<FDBNODown> DBNODowned;
+    // Each alive player's health and shield at the last look, and when they were last hurt inside the circle; their gun and
+    // the rounds in it (fewer since is a shot), and when their next shot is reported.
+    struct FPlayerWatch
+    {
+        TWeakObjectPtr<AFortPawn> Pawn;
+        float HealthShield = 0.0f;
+        float HurtTime = -100.0f;
+        TWeakObjectPtr<AFortWeapon> Weapon;
+        int32_t Rounds = 0;
+        float NextNoiseTime = 0.0f;
+        float NextExplosionNoiseTime = 0.0f;
+        float NextFootstepNoiseTime = 0.0f;
+    };
+    TArray<FPlayerWatch> PlayerWatches;
+    void WatchPlayerFootsteps(AFortPawn* Pawn, FPlayerWatch& Watch, float Now);
     // Oldest first (a bot takes the front one).
     TArray<FBotLoadoutLoad> LoadoutLoads;
     TMap<int32_t, FAsyncLoadRequest> AsyncLoadRequests;

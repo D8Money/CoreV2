@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "AI/Navigation/NavigationSystem.h"
 #include "Natives.h"
+#include "ObjectLayout.h"
 #include "ReflectionParams.h"
 
 void UNavigationSystem::RemoveNavigationBuildLock(uint8_t Flags)
@@ -23,7 +24,12 @@ void UNavigationSystem::ReleaseInitialBuildingLock()
 
 void UNavigationSystem::RebuildAll(bool bIsLoadTime)
 {
-    if (Natives::UNavigationSystem_RebuildAll)
+    // Virtual from 10.40 (UNavigationSystemV1 slot 0x78 on 12.00 to 13.00); before that a plain function (Natives.h).
+    if (Natives::UNavigationSystemV1_RebuildAllIndex >= 0)
+    {
+        CallVirtual<void>(this, Natives::UNavigationSystemV1_RebuildAllIndex, bIsLoadTime);
+    }
+    else if (Natives::UNavigationSystem_RebuildAll)
     {
         Natives::UNavigationSystem_RebuildAll(this, bIsLoadTime);
     }
@@ -149,6 +155,30 @@ bool UNavigationSystem::K2_ProjectPointToNavigation(UObject* WorldContextObject,
     }
     ProjectedLocation = Params.Take<FVector>(L"ProjectedLocation");
     return true;
+}
+
+bool UNavigationSystem::HasCompletePath(UObject* WorldContextObject, const FVector& PathStart, const FVector& PathEnd, ANavigationData* NavData)
+{
+    UFunction* const Function = FindStaticFunction_FindPathToLocationSynchronously();
+    if (!Function || !NavData)
+    {
+        return false;
+    }
+    // PathfindingContext given as navigation data is what is searched, whatever the agent.
+    Reflection::FParams Params(Function, true);
+    if (!Params.Set(Params.Has(L"WorldContextObject") ? L"WorldContextObject" : L"WorldContext", WorldContextObject) || !Params.Set(L"PathStart", PathStart) || !Params.Set(L"PathEnd", PathEnd)
+        || !Params.Set(L"PathfindingContext", reinterpret_cast<UObject*>(NavData)) || !Params.Call(StaticClass()->GetDefaultObject()))
+    {
+        return false;
+    }
+    UObject* const Path = Params.Take<UObject*>(L"ReturnValue");
+    const auto Ask = [Path](const wchar_t* Name, bool bDefault)
+    {
+        UFunction* const Question = Path ? Path->FindFunction(FName(Name)) : nullptr;
+        Reflection::FParams Answer(Question, true);
+        return Question && Answer.Call(Path) ? Answer.Take<bool>(L"ReturnValue") : bDefault;
+    };
+    return Ask(L"IsValid", false) && !Ask(L"IsPartial", true);
 }
 
 FVector UNavigationSystem::ProjectPointToNavigation(UObject* WorldContextObject, const FVector& Point, ANavigationData* NavData, const FVector& QueryExtent)

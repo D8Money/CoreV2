@@ -17,9 +17,11 @@ class UFortResourceItemDefinition;
 struct FFortLootTierData;
 class UEnvQuery;
 class UFortAbilitySet;
+class UFortCollectionsDataTable;
 class UFortHomebaseManager;
 class UFortItemsForEventMapping;
 class UGameplayAbility;
+class UGameplayEffect;
 class UFortItemDefinition;
 class UFortWorldItemDefinition;
 
@@ -45,6 +47,23 @@ struct FConditionalFoundationQuota
     DefineUnrealStruct(FConditionalFoundationQuota, FortniteGame)
 };
 
+// A physical surface's gameplay tag (SurfaceTypeToSurfaceTypeTag), and whether an event for it may be sent again on it.
+struct FFortSurfaceTypeToSurfaceTypeTag
+{
+    DefineUnrealStruct(FFortSurfaceTypeToSurfaceTypeTag, FortniteGame)
+    // EPhysicalSurface
+    DefineUProperty(uint8_t, SurfaceType)
+    DefineUProperty(FGameplayTag, SurfaceTypeTag)
+};
+
+class UFortSurfaceTypeToSurfaceTypeTagMapping : public UObject
+{
+    DefineUnrealClass(UFortSurfaceTypeToSurfaceTypeTagMapping, FortniteGame)
+
+public:
+    DefineUStructArrayProperty(FFortSurfaceTypeToSurfaceTypeTag, TypeToTagMapping)
+};
+
 class UFortGameData : public UObject
 {
     DefineUnrealClass(UFortGameData, FortniteGame)
@@ -68,6 +87,9 @@ public:
     // 1.7.2 has none (its emotes are AFortPlayerController::ServerEmote's, with no UFortMontageItemDefinitionBase).
     DefineUProperty(TAssetSubclassOf<UGameplayAbility>, EmoteGameplayAbility)
     static bool HasEmoteGameplayAbility() { return Member_EmoteGameplayAbility.IsAvailable(); }
+    // The effect a vehicle's collisions deal their damage with (GET_DirectVehicleDamage, "EnvironmentDamage" set by the caller).
+    DefineUProperty(TAssetSubclassOf<UGameplayEffect>, VehicleImpactDamageTemplateGE)
+    static bool HasVehicleImpactDamageTemplateGE() { return StaticClass() && Member_VehicleImpactDamageTemplateGE.IsAvailable(); }
     // 4.0: the ability a spray plays through (GAB_Spray_Generic; the spray is the spec's source object).
     DefineUProperty(TAssetSubclassOf<UGameplayAbility>, SprayGameplayAbility)
     DefineUProperty(TAssetPtr<UFortWorldItemDefinition>, EditToolItem)
@@ -91,9 +113,24 @@ public:
     // 9.20 to 10.0: the calendar events' named loot weights (UGameDataBR's from 10.10).
     DefineUProperty(TAssetPtr<UFortItemsForEventMapping>, FortItemsForEventMapping)
     static bool HasFortItemsForEventMapping() { return StaticClass() && Member_FortItemsForEventMapping.IsAvailable(); }
+    // 14.00+: the collections there are to complete, the fish's the only one in 14.x.
+    DefineUProperty(TAssetPtr<UFortCollectionsDataTable>, CollectionsDataTable)
+    static bool HasCollectionsDataTable() { return StaticClass() && Member_CollectionsDataTable.IsAvailable(); }
+    DefineUProperty(TAssetPtr<UFortSurfaceTypeToSurfaceTypeTagMapping>, SurfaceTypeToSurfaceTypeTagMapping)
+    static bool HasSurfaceTypeToSurfaceTypeTagMapping() { return StaticClass() && Member_SurfaceTypeToSurfaceTypeTagMapping.IsAvailable(); }
     DefineUStructProperty(FConditionalFoundationQuota, ConditionalFoundationQuota)
     DefineUProperty(TArray<TAssetPtr<UDataTable>>, LootTierDataTables)
     DefineUProperty(TArray<TAssetPtr<UDataTable>>, LootPackageDataTables)
+    // Save the World's perk tables, until UGameDataSTW has them (FAlterationSlotsLoadout, FAlterationSlotDefinition,
+    // FAlterationGroup and FAlterationNamedExclusions rows).
+    DefineUProperty(TAssetPtr<UDataTable>, AlterationSlotsLoadouts)
+    DefineUProperty(TAssetPtr<UDataTable>, AlterationSlotDefinitions)
+    DefineUProperty(TAssetPtr<UDataTable>, AlterationGroups)
+    DefineUProperty(TAssetPtr<UDataTable>, AlterationNamedExclusions)
+    static bool HasAlterationTables()
+    {
+        return StaticClass() && Member_AlterationSlotsLoadouts.IsAvailable() && Member_AlterationSlotDefinitions.IsAvailable() && Member_AlterationGroups.IsAvailable() && Member_AlterationNamedExclusions.IsAvailable();
+    }
     DefineUProperty(UDataTable*, LootQuotaData)
     DefineUProperty(float, PickupSplineRandomMax)
     DefineUProperty(UCurveVector*, PickupSplineCurve)
@@ -119,6 +156,10 @@ private:
     static inline Reflection::FMemberInfo Member_PermaniteItemDefinitionPath{ &StaticReflectionOwner, TEXT("PermaniteItemDefinition"), sizeof(TAssetPtr<UFortWorldItemDefinition>), Reflection::EMemberKind::Value, nullptr, Reflection::SoftPathGrowth<TAssetPtr<UFortWorldItemDefinition>> };
     static inline Reflection::FMemberInfo Member_GoldCurrencyItemDefinitionPath{ &StaticReflectionOwner, TEXT("GoldCurrencyItemDefinition"), sizeof(TAssetPtr<UFortWorldItemDefinition>), Reflection::EMemberKind::Value, nullptr, Reflection::SoftPathGrowth<TAssetPtr<UFortWorldItemDefinition>> };
     static inline Reflection::FMemberInfo Member_BluGloItemDefinitionPath{ &StaticReflectionOwner, TEXT("BluGloItemDefinition"), sizeof(TAssetPtr<UFortWorldItemDefinition>), Reflection::EMemberKind::Value, nullptr, Reflection::SoftPathGrowth<TAssetPtr<UFortWorldItemDefinition>> };
+    // Before 10.10 the mission reward gift is the single game data's, in whichever form the build keeps (UGameDataSTW's
+    // after the split); neither member on a build without it.
+    static inline Reflection::FMemberInfo Member_MissionRewardPackItemDefinitionPath{ &StaticReflectionOwner, TEXT("MissionRewardPackItemDefinition"), sizeof(TAssetPtr<UFortWorldItemDefinition>), Reflection::EMemberKind::Value, nullptr, Reflection::SoftPathGrowth<TAssetPtr<UFortWorldItemDefinition>> };
+    static inline Reflection::FMemberInfo Member_MissionRewardPackItemDefinition{ &StaticReflectionOwner, TEXT("MissionRewardPackItemDefinition"), sizeof(UFortWorldItemDefinition*), Reflection::EMemberKind::Value };
 
     UFortWorldItemDefinition* GetItemDefinitionMember(Reflection::FMemberInfo& SoftMember, Reflection::FMemberInfo& ObjectMember) const;
 
@@ -130,7 +171,8 @@ public:
     UFortWorldItemDefinition* GetPermaniteItemDefinition() const { return GetItemDefinitionMember(Member_PermaniteItemDefinitionPath, Member_PermaniteItemDefinition); }
     UFortWorldItemDefinition* GetGoldCurrencyItemDefinition() const { return GetItemDefinitionMember(Member_GoldCurrencyItemDefinitionPath, Member_GoldCurrencyItemDefinition); }
     UFortWorldItemDefinition* GetBluGloItemDefinition() const { return GetItemDefinitionMember(Member_BluGloItemDefinitionPath, Member_BluGloItemDefinition); }
-    // The curve a tossed pickup flies along (AFortPickup::CalculateItemFlyTime), loaded from its path on 6.30+.
+    UFortWorldItemDefinition* GetMissionRewardPackItemDefinition() const { return GetItemDefinitionMember(Member_MissionRewardPackItemDefinitionPath, Member_MissionRewardPackItemDefinition); }
+    // The curve a tossed pickup flies along (AFortPickup::GetFlyTime), loaded from its path on 6.30+.
     UCurveVector* GetPickupSplineCurve() const;
     // LootQuotaData as the game data holds it (loaded from its path on 6.30+), without GetLootQuotaData's fallbacks.
     UDataTable* GetLootQuotaDataMember() const;

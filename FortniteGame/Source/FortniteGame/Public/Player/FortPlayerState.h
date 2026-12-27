@@ -9,6 +9,7 @@ class AFortTeamInfo;
 class AFortTeamPrivateInfo;
 class UAbilitySystemComponent;
 class UFortHero;
+class UFortHeroType;
 class UFortGadgetItemDefinition;
 class UFortItemDefinition;
 struct FVector;
@@ -133,7 +134,11 @@ public:
     DefineUProperty(UAbilitySystemComponent*, AbilitySystemComponent)
     DefineUProperty(uint8_t, CharacterGender)
     DefineUProperty(UCustomCharacterPart*, CharacterParts)
-    DefineUProperty(int32_t, WorldPlayerId)
+    // The hero of the outfit, null on a build whose player state has none.
+    DefineOptionalUProperty(UFortHeroType*, HeroType)
+    // An int32 before (12.00 +0x360), an int16 in 12.60 (CL-13315662 FPropertyParams 0x7FF61D50CDD8, +0x336; 21.40
+    // the same, +0x41E): the int32 read of 12.60's was the fatal "not available" as a Party Royale player logged in.
+    DefineNarrowedUProperty(int32_t, int16_t, WorldPlayerId)
     // The player's platform code (WIN, PSN, XBL, SWT, AND, IOS, ...), from 3.3.
     DefineOptionalUProperty(FString, Platform)
     DefineUProperty(bool, bIsFinalizingExperience)
@@ -179,6 +184,8 @@ public:
     void ApplyCharacterCustomization(AFortPlayerPawn* Pawn);
     // Whether the build has ApplyCharacterCustomization (1.9 on).
     static bool CanApplyCharacterCustomization();
+    // Core's: takes off the parts of a weapon (UFortWeaponItemDefinition::EquippedCharacterParts) the pawn no longer holds.
+    void RemoveStaleWeaponCharacterParts(AFortPlayerPawn* Pawn);
     // OnRep_CharacterParts, or 10.00's OnRep_CharacterData, which takes its place.
     void OnRep_CharacterParts();
     // The player pawn whose player state this is (1.9: AFortPlayerState::GetCurrentPawn), or null.
@@ -249,7 +256,18 @@ public:
     DefineUFunction(MulticastTriggerOnGadgetTrackedAttributeDestroyedFX)
     void MulticastTriggerOnGadgetTrackedAttributeDestroyedFX(const UFortGadgetItemDefinition* GadgetItemDefinition);
 
+    // Server RPC (12.61 and 21.40 on AFortPlayerStateZone, 10.40 on AFortPlayerStateAthena). The aircraft component's
+    // EnterAircraft (12.61 0x1CBFC70) calls it with true for each boarding player: on the server (where it runs at
+    // once) and again from the client's own EnterAircraft. Its _Implementation is a stub in the client exe (10.40's slot
+    // 259, 21.40's PDB); HookVTables restores it where the build's slot is one.
+    DefineUFunction(ServerSetInAircraft)
+    void ServerSetInAircraft_Implementation(bool bNewInAircraft);
+    static void HookVTables();
+
     void AddAccumulatedItem(UFortItemDefinition* ItemDefinition, int32_t Delta);
     void ModifyStat(EFortReplicatedStat StatType, int32_t StatDelta, int32_t ScoreDelta, const FVector& Location);
     void OnRep_AccumulatedItems();
+
+private:
+    static void ServerSetInAircraft_ImplementationHK(AFortPlayerStateZone* This, bool bNewInAircraft);
 };

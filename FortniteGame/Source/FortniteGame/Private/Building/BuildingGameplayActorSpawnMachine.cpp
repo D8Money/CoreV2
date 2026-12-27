@@ -3,7 +3,9 @@
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
+#include "Athena/FortPlayerControllerAthenaXPComponent.h"
 #include "Athena/FortPlayerStateAthena.h"
+#include "AthenaPlayerMatchReport.h"
 #include "Engine/World.h"
 #include "Finder.h"
 #include "GameFramework/GameStateBase.h"
@@ -55,13 +57,78 @@ static AFortPlayerControllerAthena* ControllerOf(UWorld* World, const FUniqueNet
     return nullptr;
 }
 
-void ABuildingGameplayActorSpawnMachine::StartResurrection()
+// The player who rebooted a teammate gets a RevivePlayer event with Athena.Quests.SecondChanceMachineRevive in its
+// target, which 11.00's XP table asks for (Popup_RebootedTeammate, AccoladeId_RebootPlayer, up to 10 a match). No build
+// keeps the sender (the reboot is stripped, ResurrectPlayer); Core sends it for each player the van brings back. The
+// tag is no native one: it is the XP row's own, so it exists wherever a row asks for it.
+static void SendRebootStatEvent(ABuildingGameplayActorSpawnMachine* SpawnMachine, APawn* RebootedPawn)
+{
+#if WITH_SERVER_CODE
+    static const FName RebootTag(L"Athena.Quests.SecondChanceMachineRevive", FNAME_Find);
+    FWeakObjectPtr* const Instigator = ABuildingGameplayActorSpawnMachine::HasInstigatorPC() ? &static_cast<FWeakObjectPtr&>(SpawnMachine->InstigatorPC) : nullptr;
+    AFortPlayerController* Rebooter = Instigator && !RebootTag.IsNone() ? Cast<AFortPlayerController>(Instigator->Get()) : nullptr;
+    UFortRegisteredPlayerInfo* PlayerInfo = Rebooter ? static_cast<UFortRegisteredPlayerInfo*>(Rebooter->MyPlayerInfo) : nullptr;
+    UFortQuestManager* QuestManager = PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr;
+    if (!QuestManager)
+    {
+        return;
+    }
+    FGameplayTagContainer TargetTags;
+    TargetTags.AddTag(FGameplayTag{ RebootTag });
+    QuestManager->SendNamedStatEvent(L"RevivePlayer", reinterpret_cast<UObject*>(RebootedPawn), TargetTags, FGameplayTagContainer(), 1, false);
+#endif
+}
+
+bool ABuildingGameplayActorSpawnMachine::CanBotsReboot()
+{
+    return StaticClass() && ABuildingGameplayActorSpawnChip::StaticClass() && HasResurrection() && HasInstigatorPC() && Member_SpawnMachineState.IsAvailable() && ABuildingGameplayActorSpawnChip::HasOwner()
+        && UAthenaResurrectionComponent::HasResurrection() && AFortPlayerStateAthena::HasResurrection() && AFortPlayerControllerAthena::ResurrectionComponentOffset() > 0;
+}
+
+bool ABuildingGameplayActorSpawnMachine::RebootByBot(AFortPawn* BotPawn, AFortPlayerControllerAthena* Player)
+{
+#if WITH_SERVER_CODE
+    AFortPlayerStateAthena* const PlayerState = Player ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Player->PlayerState))) : nullptr;
+    UAthenaResurrectionComponent* const Component = Player ? static_cast<UAthenaResurrectionComponent*>(static_cast<UObject*>(Player->ResurrectionComponent)) : nullptr;
+    if (!PlayerState || !Component || !ServerOnAttemptInteract(BotPawn, true, nullptr, nullptr, Player))
+    {
+        return false;
+    }
+    // 8.51 0x1098C80 and the two writes after it, which the van makes for each eliminated squadmate it took the id of.
+    PlayerState->bResurrectingNow = true;
+    PlayerState->ForceNetUpdate();
+    if (AActor* const Location = ResurrectLocation)
+    {
+        Component->ResurrectionLocation = FWeakObjectPtr(reinterpret_cast<UObject*>(Location));
+        if (AFortPlayerStateAthena::HasRespawnData())
+        {
+            PlayerState->RespawnData.bServerIsReady = true;
+        }
+    }
+    // Player rebooted nobody: no reboot is credited to them (SendRebootStatEvent).
+    InstigatorPC = FWeakObjectPtr();
+    return true;
+#else
+    return false;
+#endif
+}
+
+void ABuildingGameplayActorSpawnMachine::ResurrectPlayer()
 {
 #if WITH_SERVER_CODE
     static bool bLogged = false;
     if (!Exchange(bLogged, true))
     {
         UE_LOG(LogFortBuilding, Log, TEXT("Reboot Van: %s reboots %d player(s)"), *GetName(), PlayerIdsForResurrection.Num());
+    }
+    // From 8.51 the interaction binds the van to the game mode's OnTeamWipedOutEvent: HandleOnTeamWipedOut (21.40 0x14957FC50,
+    // 14.20 0x229BF40, 8.51 0x10F0310; intact) calls off a reboot whose team, ActiveTeam, goes out before this timer, with
+    // OnResurrectionCompleted. It takes the binding off only then: the end of a reboot is server code, where Epic most likely
+    // takes it off too. Left on, the van went into its cooldown for every squad when that team was wiped out later in the
+    // match (the Blueprint's OnResurrectionCompleted asks no state). The delegate isn't reflected, so the van forgets the team.
+    if (HasActiveTeam())
+    {
+        ActiveTeam = 0;
     }
     ResurrectPlayer(0);
 #endif
@@ -80,6 +147,14 @@ void ABuildingGameplayActorSpawnMachine::ResurrectPlayer(int32_t Index)
 
     AFortPlayerControllerAthena* Controller = ControllerOf(World, Ids[Index]);
     AFortPlayerStateAthena* PlayerState = Controller ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState))) : nullptr;
+    // The team went out between two of its players (those already back died too): it has its place, so the rest stay out, as
+    // HandleOnTeamWipedOut has it before the first.
+    if (Index > 0 && PlayerState && PlayerState->Place > 0)
+    {
+        UE_LOG(LogFortBuilding, Log, TEXT("Reboot Van: %s stops, the team of %s is out of the match"), *GetName(), *Controller->GetName());
+        OnResurrectionCompleted();
+        return;
+    }
     // Only a player the interaction marked: a teammate who left, or one already back, stays as they are.
     if (PlayerState && PlayerState->bResurrectingNow)
     {
@@ -109,10 +184,24 @@ void ABuildingGameplayActorSpawnMachine::ResurrectPlayer(int32_t Index)
             {
                 Natives::AFortGameModeAthena_AddToAlivePlayers(GameMode, Controller);
             }
+            // 11.00+: their match isn't over any more, for its report and the quest progress held in it.
+            if (UFortPlayerControllerAthenaXPComponent* XPComponent = Controller->bMarkedAlive && UFortPlayerControllerAthenaXPComponent::HoldsMatchQuestProgress()
+                ? static_cast<UFortPlayerControllerAthenaXPComponent*>(Controller->XPComponent) : nullptr)
+            {
+                UFortRegisteredPlayerInfo* PlayerInfo = static_cast<UFortRegisteredPlayerInfo*>(Controller->MyPlayerInfo);
+                XPComponent->ResumeMatchAfterReboot(PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr);
+            }
+            // Core's: their elimination sent their end-of-match stats (SendMatchStatsForPlayer, once a match). The next end
+            // sends them again, or the screen kept the first life's. The client takes them each time (UAthenaPlayerMatchReport::
+            // AttachStats, 13.30 0x203F180, 21.40 0x148D1D2E0). No build shows where Epic's server cleared its own flag.
+            if (UAthenaPlayerMatchReport* const Report = UAthenaPlayerMatchReport::HasStats() ? Controller->GetMatchReport() : nullptr)
+            {
+                Report->SetStatsSent(false);
+            }
             // Core's: the rebooted player's count; no code left in the build writes it.
             PlayerState->RebootCounter = PlayerState->RebootCounter + 1;
             OnPlayerPawnResurrected(Pawn);
-            SendRebootStatEvent(Pawn);
+            SendRebootStatEvent(this, Pawn);
             UE_LOG(LogFortBuilding, Log, TEXT("Reboot Van: %s rebooted %s as %s"), *GetName(), *Controller->GetName(), *Pawn->GetName());
         }
         else
@@ -157,39 +246,11 @@ void ABuildingGameplayActorSpawnMachine::OnResurrectionCompleted()
     Params.Call(this);
 }
 
-// The player who rebooted a teammate gets a RevivePlayer event with Athena.Quests.SecondChanceMachineRevive in its
-// target, which 11.00's XP table asks for (Popup_RebootedTeammate, AccoladeId_RebootPlayer, up to 10 a match). No build
-// keeps the sender (the reboot is stripped, StartResurrection); Core sends it for each player the van brings back. The
-// tag is no native one: it is the XP row's own, so it exists wherever a row asks for it.
-void ABuildingGameplayActorSpawnMachine::SendRebootStatEvent(APawn* RebootedPawn)
-{
-#if WITH_SERVER_CODE
-    static const FName RebootTag(L"Athena.Quests.SecondChanceMachineRevive", FNAME_Find);
-    FWeakObjectPtr& Instigator = InstigatorPC;
-    AFortPlayerController* Rebooter = Member_InstigatorPC.IsAvailable() && !RebootTag.IsNone() ? Cast<AFortPlayerController>(Instigator.Get()) : nullptr;
-    UFortRegisteredPlayerInfo* PlayerInfo = Rebooter ? static_cast<UFortRegisteredPlayerInfo*>(Rebooter->MyPlayerInfo) : nullptr;
-    UFortQuestManager* QuestManager = PlayerInfo ? PlayerInfo->GetAthenaQuestManager() : nullptr;
-    if (!QuestManager)
-    {
-        return;
-    }
-    FGameplayTagContainer TargetTags;
-    TargetTags.AddTag(FGameplayTag{ RebootTag });
-    QuestManager->SendNamedStatEvent(L"RevivePlayer", reinterpret_cast<UObject*>(RebootedPawn), TargetTags, FGameplayTagContainer(), 1, false);
-#endif
-}
-
 bool ABuildingGameplayActorSpawnMachine::RebootPlayersInAir()
 {
     // The game's Athena.bEnterSkyDivingOnReboot (8.30 0xFF0750).
     Reflection::FParams Params(FindFunction(FName(L"RebootPlayersInAir", FNAME_Find)), true);
     return Params.Call(this) && Params.Take<bool>(L"ReturnValue");
-}
-
-AFortGameStateAthena* ABuildingGameplayActorSpawnMachine::GetAthenaGameState() const
-{
-    UWorld* World = GetWorld();
-    return World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
 }
 
 void ABuildingGameplayActorSpawnMachine::SetUpSpawnMachines(UWorld* World)
@@ -271,10 +332,14 @@ void ABuildingGameplayActorSpawnMachine::SetUpSpawnMachines(UWorld* World)
 #endif
 }
 
-void ABuildingGameplayActorSpawnMachine::UpdateSpawnMachineRepData()
+// SetSpawnMachineState (8.30 exec 0x18359F0, body 0x1073F20) keeps the build's part (the state, OnSpawnMachineStateChanged,
+// ForceNetUpdate); the server's update of the van's SpawnMachineRepData item is stripped. Core's native runs the
+// build's and then that update: the item's state and, on cooldown, its start and end (GetCooldownLength).
+static void UpdateSpawnMachineRepData(ABuildingGameplayActorSpawnMachine* SpawnMachine)
 {
 #if WITH_SERVER_CODE
-    AFortGameStateAthena* GameState = HasRepDataIndex() || HasRepDataHandle() ? GetAthenaGameState() : nullptr;
+    UWorld* const World = SpawnMachine->GetWorld();
+    AFortGameStateAthena* GameState = World && (ABuildingGameplayActorSpawnMachine::HasRepDataIndex() || ABuildingGameplayActorSpawnMachine::HasRepDataHandle()) ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     FSpawnMachineRepDataArray* RepData = GameState ? &static_cast<FSpawnMachineRepDataArray&>(GameState->SpawnMachineRepData) : nullptr;
     TStructArray<FSpawnMachineRepData>* Items = RepData ? &static_cast<TStructArray<FSpawnMachineRepData>&>(RepData->SpawnMachineRepDataArray) : nullptr;
     if (!Items)
@@ -282,13 +347,13 @@ void ABuildingGameplayActorSpawnMachine::UpdateSpawnMachineRepData()
         return;
     }
     int32_t Index = -1;
-    if (HasRepDataIndex())
+    if (ABuildingGameplayActorSpawnMachine::HasRepDataIndex())
     {
-        Index = IndexIntoGameState;
+        Index = SpawnMachine->IndexIntoGameState;
     }
     else
     {
-        const int32_t Handle = HandleIntoGameState;
+        const int32_t Handle = SpawnMachine->HandleIntoGameState;
         for (int32_t Candidate = 0; Candidate < Items->Num(); ++Candidate)
         {
             if ((*Items)[Candidate].SpawnMachineRepDataHandle == Handle)
@@ -303,19 +368,18 @@ void ABuildingGameplayActorSpawnMachine::UpdateSpawnMachineRepData()
         return;
     }
     FSpawnMachineRepData& Item = (*Items)[Index];
-    const uint8_t State = SpawnMachineState;
+    const uint8_t State = SpawnMachine->SpawnMachineState;
     Item.SpawnMachineState = State;
     static const uint8_t OnCooldown = ESpawnMachineState::GetOnCooldown();
     if (State == OnCooldown)
     {
         float CooldownLength = 0.0f;
-        Reflection::FParams Length(FindFunction(FName(L"GetCooldownLength", FNAME_Find)), true);
-        if (Length.Call(this))
+        Reflection::FParams Length(SpawnMachine->FindFunction(FName(L"GetCooldownLength", FNAME_Find)), true);
+        if (Length.Call(SpawnMachine))
         {
             CooldownLength = Length.Take<float>(L"ReturnValue");
         }
-        UWorld* World = GetWorld();
-        const float Now = World ? World->GetTimeSeconds() : 0.0f;
+        const float Now = World->GetTimeSeconds();
         Item.SpawnMachineCooldownStartTime = Now;
         Item.SpawnMachineCooldownEndTime = Now + CooldownLength;
     }
@@ -328,7 +392,7 @@ DEFINE_FUNCTION(ABuildingGameplayActorSpawnMachine::execSetSpawnMachineState)
 {
     SetSpawnMachineStateNative(Context, TheStack, RESULT_PARAM);
 #if WITH_SERVER_CODE
-    static_cast<ABuildingGameplayActorSpawnMachine*>(Context)->UpdateSpawnMachineRepData();
+    UpdateSpawnMachineRepData(static_cast<ABuildingGameplayActorSpawnMachine*>(Context));
 #endif
 }
 
@@ -350,8 +414,8 @@ void ABuildingGameplayActorSpawnMachine::HookNatives()
         UE_LOG(LogFortBuilding, Error, TEXT("Reboot Van: the van's reboot timer wasn't found, so nobody is rebooted"));
         return;
     }
-    Hooks::RedirectAddress(L"ABuildingGameplayActorSpawnMachine::StartResurrection (ServerOnAttemptInteract's timer)", Bind, reinterpret_cast<void*>(&StartResurrectionHK));
-    UE_LOG(LogFortBuilding, Log, TEXT("Finder: ABuildingGameplayActorSpawnMachine's reboot is stripped, restored (StartResurrection on the interaction's timer)"));
+    Hooks::RedirectAddress(L"ABuildingGameplayActorSpawnMachine::ResurrectPlayer (ServerOnAttemptInteract's timer)", Bind, reinterpret_cast<void*>(&ResurrectPlayerHK));
+    UE_LOG(LogFortBuilding, Log, TEXT("Finder: ABuildingGameplayActorSpawnMachine's reboot is stripped, restored (ResurrectPlayer on the interaction's timer)"));
 
     UFunction* SetState = AFortGameStateAthena::HasSpawnMachineRepData() && (HasRepDataIndex() || HasRepDataHandle()) ? FindStaticFunction_SetSpawnMachineState() : nullptr;
     if (SetState && SetState->GetNativeFunc() && SetState->GetNativeFunc() != &execSetSpawnMachineState)
@@ -363,7 +427,7 @@ void ABuildingGameplayActorSpawnMachine::HookNatives()
 #endif
 }
 
-void ABuildingGameplayActorSpawnMachine::StartResurrectionHK(ABuildingGameplayActorSpawnMachine* This)
+void ABuildingGameplayActorSpawnMachine::ResurrectPlayerHK(ABuildingGameplayActorSpawnMachine* This)
 {
-    This->StartResurrection();
+    This->ResurrectPlayer();
 }

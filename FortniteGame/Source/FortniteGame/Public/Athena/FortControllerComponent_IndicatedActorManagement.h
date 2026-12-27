@@ -13,6 +13,12 @@
 class AActor;
 class UClass;
 
+// Who else sees what a player is shown. 13.00 CL-13649278's table (0x6A00B70): None 0, SquadOnTeam 1, AllTeam 2.
+struct EShareActorWith
+{
+    DefineUnrealEnum(EShareActorWith, FortniteGame)
+};
+
 // What the player is shown about an indicated actor for Duration seconds (forever at 0 or less), the actors of one call
 // revealed StepTime apart. 12.00/12.10 have IndicatedType (an outline or icon) and bIncludeSquad; 12.21 (CL-12353830)
 // drops both for ShareActorWith (EShareActorWith: None, SquadOnTeam, AllTeam), as 21.40 has it (CoreV2 #1058).
@@ -83,6 +89,8 @@ struct FStenciledActorInfoArray : public FFastArraySerializer
 // IndicatedActorList (MarkItemDirty); its bIncludeSquad branch is stripped to a GroupIdentifier copy. The three natives
 // are stripped: AddActorsToIndicatedList's exec (0x25CD970) only frees its array copy (0x1AE11D0), the two Removes' execs
 // (0x25CE3F0, 0x25CE500) call the shared empty function. Core restores them (HookNatives).
+// 14.40 (CL-14550713) lost the move too: its tick (0x24390C0) takes a started deferred entry out and shows it nowhere, so
+// nothing revealed with a StepTime was seen. TickComponent restores it.
 class UFortControllerComponent_IndicatedActorManagement : public UFortControllerComponent
 {
     DefineUnrealClass(UFortControllerComponent_IndicatedActorManagement, FortniteGame)
@@ -101,7 +109,7 @@ class UFortControllerComponent_IndicatedActorManagement : public UFortController
     DefineUFunction(RemoveGroupFromStenciledList)
 
 public:
-    void AddActorsToIndicatedList(TArray<AActor*>& IndicatedActors, const FIndicatedActorData& IndicatedActorData);
+    void AddActorsToIndicatedList(TArray<AActor*>& IndicatedActors, const FIndicatedActorData& IndicatedActorData, bool bAllowOwningPlayer = true);
     void RemoveActorFromIndicatedList(AActor* IndicatedActor, uint8_t IndicatedType, bool bIncludeSquad);
     void RemoveGroupFromIndicatedList(const FString& GroupIdentifier, uint8_t IndicatedType, bool bIncludeSquad);
     void AddActorsToStenciledList(TArray<AActor*>& StenciledActors, const FStenciledActorData& Data);
@@ -118,6 +126,10 @@ public:
 
 private:
     static void HookStenciledNatives();
+    static void HookTickComponent();
+    void TickComponent();
+    static void TickComponentHK(UFortControllerComponent_IndicatedActorManagement* This, float DeltaTime, int32_t TickType, void* ThisTickFunction);
+    static inline void (*TickComponentOG)(UFortControllerComponent_IndicatedActorManagement* This, float DeltaTime, int32_t TickType, void* ThisTickFunction) = nullptr;
 
     DECLARE_FUNCTION(execAddActorsToIndicatedList);
     DECLARE_FUNCTION(execRemoveActorFromIndicatedList);

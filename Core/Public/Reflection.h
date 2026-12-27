@@ -159,6 +159,13 @@ namespace Reflection
         return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(Object) + Member.GetOffsetChecked());
     }
 
+    // Whether a type is named as Epic's code names it: UObject, AActor, FVector.
+    constexpr bool HasNativePrefix(const wchar_t* Name, ETypeKind Kind)
+    {
+        const bool bPrefix = Kind == ETypeKind::Class ? Name[0] == L'U' || Name[0] == L'A' : Name[0] == L'F';
+        return bPrefix && ((Name[1] >= L'A' && Name[1] <= L'Z') || (Name[1] >= L'0' && Name[1] <= L'9'));
+    }
+
     inline bool GetBoolMember(const void* Object, FMemberInfo& Member)
     {
         // The mask is only set once the member resolves: read the byte first.
@@ -173,8 +180,13 @@ namespace Reflection
     }
 }
 
+// The lookup drops a name's first letter, so a name written without its prefix would only never be found.
+#define CheckNativeName(Kind, Name) \
+    static_assert(Reflection::HasNativePrefix(TEXT(#Name), Reflection::ETypeKind::Kind), #Name " is written without its prefix (U or A for a class, F for a struct)");
+
 #define DefineUnrealClass(ClassName, Package) \
 private: \
+    CheckNativeName(Class, ClassName) \
     static inline Reflection::FTypeInfo TypeInfo_##ClassName{ TEXT(#Package), TEXT(#ClassName), Reflection::ETypeKind::Class }; \
 public: \
     static UClass* StaticClass() { return TypeInfo_##ClassName.GetClass(); } \
@@ -183,6 +195,8 @@ public: \
 // A class Epic renamed: ClassName is its current name (as 21.40 has it), FormerName the one older builds reflect it by.
 #define DefineRenamedUnrealClass(ClassName, FormerName, Package) \
 private: \
+    CheckNativeName(Class, ClassName) \
+    CheckNativeName(Class, FormerName) \
     static inline Reflection::FTypeInfo TypeInfo_##ClassName{ TEXT(#Package), TEXT(#ClassName), Reflection::ETypeKind::Class, TEXT(#FormerName) }; \
 public: \
     static UClass* StaticClass() { return TypeInfo_##ClassName.GetClass(); } \
@@ -192,6 +206,7 @@ public: \
 // reflect it in (UE 4.20's NavigationSystem module, which Fortnite takes from 4.2, has the navigation classes Engine had).
 #define DefineMovedUnrealClass(ClassName, Package, FormerPackage) \
 private: \
+    CheckNativeName(Class, ClassName) \
     static inline Reflection::FTypeInfo TypeInfo_##ClassName{ TEXT(#Package), TEXT(#ClassName), Reflection::ETypeKind::Class, nullptr, TEXT(#FormerPackage) }; \
 public: \
     static UClass* StaticClass() { return TypeInfo_##ClassName.GetClass(); } \
@@ -202,6 +217,8 @@ public: \
 // 4.2).
 #define DefineMovedRenamedUnrealClass(ClassName, FormerPackage, NewName, Package) \
 private: \
+    CheckNativeName(Class, ClassName) \
+    CheckNativeName(Class, NewName) \
     static inline Reflection::FTypeInfo TypeInfo_##ClassName{ TEXT(#Package), TEXT(#NewName), Reflection::ETypeKind::Class, TEXT(#ClassName), TEXT(#FormerPackage) }; \
 public: \
     static UClass* StaticClass() { return TypeInfo_##ClassName.GetClass(); } \
@@ -209,7 +226,17 @@ public: \
 
 #define DefineUnrealStruct(StructName, Package) \
 private: \
+    CheckNativeName(ScriptStruct, StructName) \
     static inline Reflection::FTypeInfo TypeInfo_##StructName{ TEXT(#Package), TEXT(#StructName), Reflection::ETypeKind::ScriptStruct }; \
+public: \
+    static UScriptStruct* StaticStruct() { return TypeInfo_##StructName.GetScriptStruct(); } \
+    static UStruct* StaticReflectionOwner() { return TypeInfo_##StructName.Get(); }
+
+// A struct Epic moved to another module, as DefineMovedUnrealClass.
+#define DefineMovedUnrealStruct(StructName, Package, FormerPackage) \
+private: \
+    CheckNativeName(ScriptStruct, StructName) \
+    static inline Reflection::FTypeInfo TypeInfo_##StructName{ TEXT(#Package), TEXT(#StructName), Reflection::ETypeKind::ScriptStruct, nullptr, TEXT(#FormerPackage) }; \
 public: \
     static UScriptStruct* StaticStruct() { return TypeInfo_##StructName.GetScriptStruct(); } \
     static UStruct* StaticReflectionOwner() { return TypeInfo_##StructName.Get(); }
@@ -217,6 +244,8 @@ public: \
 // A struct Epic renamed: StructName is its current name (as 21.40 has it), FormerName the one older builds reflect it by.
 #define DefineRenamedUnrealStruct(StructName, FormerName, Package) \
 private: \
+    CheckNativeName(ScriptStruct, StructName) \
+    CheckNativeName(ScriptStruct, FormerName) \
     static inline Reflection::FTypeInfo TypeInfo_##StructName{ TEXT(#Package), TEXT(#StructName), Reflection::ETypeKind::ScriptStruct, TEXT(#FormerName) }; \
 public: \
     static UScriptStruct* StaticStruct() { return TypeInfo_##StructName.GetScriptStruct(); } \
@@ -237,6 +266,19 @@ private: \
 public: \
     Type& GetMember_##Name() const { return Reflection::AccessMember<Type>(this, Member_##Name); } \
     void SetMember_##Name(Type const& Value) { GetMember_##Name() = Value; } \
+    __declspec(property(get = GetMember_##Name, put = SetMember_##Name)) Type Name;
+
+// A member Epic narrowed (AFortPlayerState::WorldPlayerId, an int32 in 12.00 and an int16 in 12.60 and 21.40): Type is
+// the width older builds reflect, NarrowedType the later one. Reads widen and writes narrow; a build with neither
+// width fails as DefineUProperty does.
+#define DefineNarrowedUProperty(Type, NarrowedType, Name) \
+private: \
+    static inline Reflection::FMemberInfo Member_##Name{ &StaticReflectionOwner, TEXT(#Name), sizeof(Type), Reflection::EMemberKind::Value }; \
+    static inline Reflection::FMemberInfo Member_##Name##Narrowed{ &StaticReflectionOwner, TEXT(#Name), sizeof(NarrowedType), Reflection::EMemberKind::Value }; \
+    static bool IsNarrowed_##Name() { return !Member_##Name.IsAvailable() && Member_##Name##Narrowed.IsAvailable(); } \
+public: \
+    Type GetMember_##Name() const { return IsNarrowed_##Name() ? static_cast<Type>(Reflection::AccessMember<NarrowedType>(this, Member_##Name##Narrowed)) : Reflection::AccessMember<Type>(this, Member_##Name); } \
+    void SetMember_##Name(Type const& Value) { if (IsNarrowed_##Name()) { Reflection::AccessMember<NarrowedType>(this, Member_##Name##Narrowed) = static_cast<NarrowedType>(Value); } else { Reflection::AccessMember<Type>(this, Member_##Name) = Value; } } \
     __declspec(property(get = GetMember_##Name, put = SetMember_##Name)) Type Name;
 
 // A member only some builds reflect (AFortPlayerController::QuickBars, which 7.40 drops): where the build has none it

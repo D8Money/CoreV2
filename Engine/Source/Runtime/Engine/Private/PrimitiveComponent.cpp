@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Components/PrimitiveComponent.h"
+#include "Misc/CoreMiscDefines.h"
 #include "ReflectionParams.h"
 
 int32_t UPrimitiveComponent::GetNumMaterials() const
@@ -21,6 +22,20 @@ void UPrimitiveComponent::SetMaterial(int32_t ElementIndex, UMaterialInterface* 
     Params.Set(L"ElementIndex", ElementIndex);
     Params.Set(L"Material", Material);
     Params.Call(this);
+}
+
+FVector UPrimitiveComponent::GetPhysicsLinearVelocity(FName BoneName) const
+{
+    Reflection::FParams Params(StaticFunction_GetPhysicsLinearVelocity());
+    Params.Set(L"BoneName", BoneName);
+    return Params.Call(const_cast<UPrimitiveComponent*>(this)) ? Params.Take<FVector>(L"ReturnValue") : FVector();
+}
+
+bool UPrimitiveComponent::IsOverlappingActor(const AActor* Other) const
+{
+    Reflection::FParams Params(StaticFunction_IsOverlappingActor());
+    Params.Set(L"Other", const_cast<AActor*>(Other));
+    return Params.Call(const_cast<UPrimitiveComponent*>(this)) && Params.Take<bool>(L"ReturnValue");
 }
 
 void UPrimitiveComponent::SetPhysicsLinearVelocity(const FVector& NewVel, bool bAddToCurrent, FName BoneName)
@@ -47,6 +62,19 @@ uint8_t UPrimitiveComponent::GetCollisionEnabled() const
     return Params.Call(const_cast<UPrimitiveComponent*>(this)) ? Params.Take<uint8_t>(L"ReturnValue") : 0;
 }
 
+FName UPrimitiveComponent::GetCollisionProfileName() const
+{
+    Reflection::FParams Params(FindStaticFunction_GetCollisionProfileName(), true);
+    return FindStaticFunction_GetCollisionProfileName() && Params.Call(const_cast<UPrimitiveComponent*>(this)) ? Params.Take<FName>(L"ReturnValue") : FName();
+}
+
+uint8_t UPrimitiveComponent::GetCollisionResponseToChannel(uint8_t Channel) const
+{
+    Reflection::FParams Params(StaticFunction_GetCollisionResponseToChannel());
+    Params.Set(L"Channel", Channel);
+    return Params.Call(const_cast<UPrimitiveComponent*>(this)) ? Params.Take<uint8_t>(L"ReturnValue") : 0;
+}
+
 bool UStaticMeshComponent::GetLocalBounds(FVector& Min, FVector& Max) const
 {
     // Without a mesh the function leaves both zero.
@@ -58,4 +86,16 @@ bool UStaticMeshComponent::GetLocalBounds(FVector& Min, FVector& Max) const
     Min = Params.Take<FVector>(L"Min");
     Max = Params.Take<FVector>(L"Max");
     return Max.X > Min.X || Max.Y > Min.Y || Max.Z > Min.Z;
+}
+
+int32_t USkinnedMeshComponent::GetBoneIndex(FName BoneName) const
+{
+    Reflection::FParams Params(StaticFunction_GetBoneIndex());
+    Params.Set(L"BoneName", BoneName);
+    return Params.Call(const_cast<USkinnedMeshComponent*>(this)) ? Params.Take<int32_t>(L"ReturnValue") : INDEX_NONE;
+}
+
+UPhysicsAsset* USkinnedMeshComponent::GetPhysicsAsset() const
+{
+    return PhysicsAssetOverride ? PhysicsAssetOverride : SkeletalMesh ? SkeletalMesh->PhysicsAsset : nullptr;
 }

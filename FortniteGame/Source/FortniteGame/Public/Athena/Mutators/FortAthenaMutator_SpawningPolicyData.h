@@ -2,6 +2,7 @@
 
 #include "Containers/Array.h"
 #include "GameplayEffect.h"
+#include "Misc/Optional.h"
 #include "Reflection.h"
 #include "UObject/AssetPtr.h"
 #include "UObject/Object.h"
@@ -33,6 +34,19 @@ public:
     DefineUProperty(UClass*, PlayerBotPawn)
     // 11.00+: what the item's bots are configured with (its spawned-actor override, CL-9562734 0x14571E0).
     DefineOptionalUProperty(float, Skill)
+private:
+    // 12.60 (CL-13315662) on, Skill is an FScalableFloat at the same place (+0xB8): the item's PostActorSpawn (0x1B0A600)
+    // hands its GetValueAtLevel(0) to the body it shares with UBotELOSpawningInfo's (0x1B0A3C0).
+    static inline Reflection::FMemberInfo Member_SkillScalable{ &StaticReflectionOwner, TEXT("Skill"), 0, Reflection::EMemberKind::Struct, &FScalableFloat::StaticReflectionOwner };
+public:
+    static bool HasSkill() { return Member_Skill.IsAvailable() || Member_SkillScalable.IsAvailable(); }
+    static int32_t SkillOffset() { return Member_Skill.IsAvailable() ? Member_Skill.GetOffsetChecked() : Member_SkillScalable.GetOffsetChecked(); }
+    // The skill PostActorSpawn configures the bot with: the float, or the scalable float at level 0 (12.60's thunk calls
+    // FScalableFloat::GetValue 0x70FDF0: mov r8, rdx; xorps xmm1, xmm1; jmp GetValueAtLevel 0x70FE00).
+    float GetSkill() const
+    {
+        return Member_SkillScalable.IsAvailable() ? Reflection::AccessMember<FScalableFloat>(this, Member_SkillScalable).GetValueAtLevel(0.0f) : Skill;
+    }
     DefineOptionalUProperty(TArray<UObject*>, SkillSets)
     // 11.30 (CL-10708866) on: skill set classes instead of instances (TArray<TSubclassOf<UFortAthenaAIBotSkillSet>>).
     DefineOptionalUProperty(TArray<UClass*>, SkillSetOverrideClasses)
@@ -50,7 +64,7 @@ public:
     static bool IsAvailable() { return UFortAthenaMutator_SpawningPolicyData::IsAvailable() && StaticClass() && Member_PlayerBotPawn.IsAvailable(); }
     static bool HasCosmeticCustomization()
     {
-        return IsAvailable() && Member_Skill.IsAvailable() && Member_StartupInventory.IsAvailable() && Member_CosmeticCustomizationData.IsAvailable()
+        return IsAvailable() && HasSkill() && Member_StartupInventory.IsAvailable() && Member_CosmeticCustomizationData.IsAvailable()
             && Member_DefaultCosmeticLibraryWeight.IsAvailable();
     }
 
@@ -91,6 +105,9 @@ public:
     DefineOptionalUProperty(UFortAthenaMutator_PlayerBotSpawningPolicyData*, BotSpawningDataInfo)
     static bool IsAvailable() { return StaticClass() && Member_BotSpawningDataInfo.IsAvailable(); }
     static int32_t BotSpawningDataInfoOffset() { return Member_BotSpawningDataInfo.GetOffsetChecked(); }
+    // The skill of the MMR table's row this info was made from (+0xB0, unreflected; HookVTable checks PostActorSpawn reads
+    // it). Unset where that check failed.
+    TOptional<float> GetSkill() const;
 
     // 11.00 (CL-9562734 UBotELOSpawningInfo_VFT slot 0x55, 0x13FD660): the policy hands each bot here, not to the player
     // bot item's own PostActorSpawn. It runs the item's configure helper (0x14570A0: the same body as the item's

@@ -4,6 +4,10 @@
 #include "Hooks.h"
 #include "Log.h"
 #include "Natives.h"
+#include "Misc/ScopeLock.h"
+
+static FCriticalSection HookVTablesCritical;
+static bool bHookVTablesTried = false;
 
 void FOnlineSubsystemImpl::Hook()
 {
@@ -23,6 +27,32 @@ void FOnlineSubsystemImpl::HookVTables()
     {
         Hooks::SwapVTable(L"FOnlineSubsystemImpl::IsDedicated", Slot, 0, reinterpret_cast<void*>(&IsDedicatedHK));
     }
+}
+
+bool FOnlineSubsystemImpl::HookVTablesOnce()
+{
+    FScopeLock Lock(&HookVTablesCritical);
+    if (bHookVTablesTried)
+    {
+        return false;
+    }
+    bHookVTablesTried = true;
+    if (!Finder::ResolveOnlineSubsystemIsDedicated())
+    {
+        return false;
+    }
+    HookVTables();
+    return true;
+}
+
+bool FOnlineSubsystemImpl::RunBeforeFirstDedicatedCheck()
+{
+    if (void (*Callback)() = BeforeFirstDedicatedCheck.Exchange(nullptr))
+    {
+        Callback();
+        return true;
+    }
+    return false;
 }
 
 void FOnlineSubsystemImpl::Remember(const FOnlineSubsystemImpl* Subsystem)

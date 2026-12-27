@@ -7,6 +7,8 @@
 
 
 class AController;
+class AFortPlayerController;
+class ABuildingSMActor;
 class AFortPlayerState;
 class UAbilitySystemComponent;
 struct FGameplayEffectContextHandle;
@@ -50,7 +52,8 @@ class ABuildingActor : public AActor
     DefineUFunction(SetTeam)
 
 public:
-    DefineUProperty(int32_t, OwnerPersistentID)
+    // The builder's WorldPlayerId, narrowed with it: an int16 in 12.60 (CL-13315662 FPropertyParams 0x7FF61D29DCF8, +0x350).
+    DefineNarrowedUProperty(int32_t, int16_t, OwnerPersistentID)
     // Spectator (the constructor's, 1.7.2 0x40B548) until the building gets one. A piece's team decides who may edit it:
     // ABuildingSMActor's CanBePlayerEdited (1.7.2 0x461EF0, 1.8 0x4646F0) lets only the editor's own team edit it, anyone
     // when it is Spectator. A trap's targets are filtered by it: a pawn on its team is friendly (AFortGameState 0x583360),
@@ -86,6 +89,9 @@ public:
     static bool HasBuildingAttributeSet() { return Member_BuildingAttributeSet.IsAvailable(); }
     // Replicated. TakeDamage (4.2 0xABF040) does nothing to an invulnerable building; MakeBuildingActorsGod flips it.
     DefineBitfieldUProperty(bIsInvulnerable)
+    // Off, none of its components goes into the navmesh (IsComponentRelevantForNavigation, 14.20 0x226AD30).
+    DefineBitfieldUProperty(bIsNavigationRelevant)
+    static bool HasNavigationRelevance() { return Member_bIsNavigationRelevant.IsAvailable(); }
     static bool HasInvulnerable() { return Member_bIsInvulnerable.IsAvailable(); }
 
     float GetHealth() const;
@@ -96,6 +102,9 @@ public:
     bool CountsTowardStructureLimit() const;
     float GetMaxHealth() const;
     FVector GetCentroid() const;
+    // Core's: whether a piece of Piece's class (its default object or an actor) placed at PieceTransform destroys this
+    // actor, which the grid's query listed as in its way.
+    bool IsDestroyedByPlacementOf(const ABuildingSMActor* Piece, const FTransform& PieceTransform) const;
     // Epic's virtual (21.40 slot 343, Natives::ABuildingActor_GetStructuralGridWorldLocationIndex): where the piece with
     // its pivot at Location and Rotation sits on the structural grid; a null argument takes the actor's own.
     FVector GetStructuralGridWorldLocation(const FVector* Location = nullptr, const FRotator* Rotation = nullptr) const;
@@ -120,6 +129,14 @@ public:
     // (SilentDie 0x10D5650 calls slot 0x820 with r9 last), so the fifth slot is never read there. Passing it only
     // through the four-argument call left the slot to the stack, and placing a piece over a prop crashed 9.00 (#663).
     void Die(FGameplayTag DeathReason, AController* EventInstigator, AActor* DamageCauser, const FGameplayEffectContextHandle* EffectContext = nullptr);
+
+    // The actor's IFortInteractInterface::ServerOnAttemptInteract(const FInteractionType&) by a pawn, as a player's
+    // AFortPlayerController::ServerAttemptInteract calls it. 11.20's implementation (0x1583200, interface slot 7) runs
+    // CanInteract (0x155DD20: an IT_Simple on an actor whose interaction time is above 0 is refused) and then
+    // BlueprintOnInteract(Pawn). Both read the pawn from the unreflected weak pointer just before InteractComponent (+0x14
+    // on 11.20, after RequestingPlayerController; +0xC on 3.1), so it goes there too. RequestingPlayerController is null
+    // unless given: a bot has no player controller.
+    bool ServerOnAttemptInteract(AFortPawn* InteractingPawn, bool bLongPress, UObject* InteractComponent = nullptr, const FVector* InteractPoint = nullptr, AFortPlayerController* RequestingPlayerController = nullptr);
 
     void PostInitializeComponents();
     static void HookVTables();

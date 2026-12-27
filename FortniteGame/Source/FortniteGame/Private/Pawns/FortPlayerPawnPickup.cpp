@@ -1,5 +1,7 @@
 #include "pch.h"
 #include "Pawns/FortPlayerPawn.h"
+#include "Athena/AI/CoreAthenaBotController.h"
+#include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/FortPlayerPawnAthena.h"
 #include "Athena/Mutators/FortAthenaMutator_Ashton.h"
 #include "Finder.h"
@@ -15,6 +17,9 @@
 #include "Containers/Set.h"
 #include "Containers/UnrealString.h"
 #include "Engine/World.h"
+#if WITH_SERVER_CODE
+#include "FortControllerComponent_ConsumePickups.h"
+#endif
 #include "Items/FortItemDefinition.h"
 #include "Items/FortPickup.h"
 #include "Log.h"
@@ -25,6 +30,7 @@
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectIterator.h"
+#include "Weapons/FortWeapon.h"
 
 #include <cmath>
 // Finder's results (std::vector of call pairs), kept by rule.
@@ -106,9 +112,17 @@ void AFortPlayerPawn::ServerHandlePickup(AFortPickup* Pickup, float InFlyTime, c
     Params.Call(this);
 }
 
+// Core's guess: the longest fly time taken as sent.
+static constexpr float MaxPickupFlyTime = 10.0f;
+
 void AFortPlayerPawn::ServerHandlePickup_Implementation(AFortPickup* Pickup, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound)
 {
 #if WITH_SERVER_CODE
+    // An unusable fly time (NaN fails the comparisons too) is replaced by the pickup's own.
+    if (Pickup && !Pickup->IsPendingKill() && !(InFlyTime >= 0.0f && InFlyTime <= MaxPickupFlyTime))
+    {
+        InFlyTime = Pickup->GetFlyTime();
+    }
     // AFortPlayerPawnAthena's override (1.8.1 0x4349E0) divides the fly time by the pawn's PickupSpeedMultiplier, then
     // calls AFortPlayerPawn's (0x80A2C0), which sets a pickup that isn't pending kill flying to the pawn. On its arrival
     // the pickup gives itself to the pawn's inventory owner (AFortPickup::GivePickupTo).
@@ -120,6 +134,13 @@ void AFortPlayerPawn::ServerHandlePickup_Implementation(AFortPickup* Pickup, flo
     if (!Pickup || Pickup->IsPendingKill())
     {
         UE_LOG(LogFortPickup, Warning, TEXT("Pickup: %s asked for %s"), *GetName(), Pickup ? L"a pickup that is pending kill" : L"no pickup");
+        return;
+    }
+    // Midas' Revenge's Shadows (14.40) feed on it instead. Before the blocked actions: the client's interaction (0x2448720)
+    // goes on past them when the component's IFortInterface_OverrideCanInteract (0x13BA270) says yes, and the feeding ability
+    // the player holds the button for blocks InteractUse itself, still active here as its request arrives (#1234).
+    if (UFortControllerComponent_ConsumePickups::TryConsumePickup(this, Pickup))
+    {
         return;
     }
     // The client asks it before it sends the RPC; asked again so a pawn that can't interact takes nothing.
@@ -168,6 +189,28 @@ void AFortPlayerPawn::ServerHandlePickupWithRequestedSwap_Implementation(AFortPi
 #endif
 }
 
+void AFortPlayerPawn::ServerHandlePickupInfo_Implementation(AFortPickup* Pickup, const FFortPickupRequestInfo& Params)
+{
+#if WITH_SERVER_CODE
+    // 13.20's three senders fill Params from the same places 13.00 sent its three RPCs from: a plain interact (0x2526550)
+    // names no item, a held one (0x2526600) sets bUseRequestedSwap and names the held weapon, and an auto pickup that
+    // upgrades a weapon (TryToAutoPickupWeapon, 0x282A260) names the item it replaces. All set bTrySwapWithWeapon.
+    const FGuid SwapWithItem = Params.SwapWithItem;
+    if (Params.bUseRequestedSwap)
+    {
+        ServerHandlePickupWithRequestedSwap_Implementation(Pickup, SwapWithItem, Params.FlyTime, Params.Direction, Params.bPlayPickupSound);
+    }
+    else if (SwapWithItem.IsValid())
+    {
+        ServerHandlePickupWithSwap_Implementation(Pickup, SwapWithItem, Params.FlyTime, Params.Direction, Params.bPlayPickupSound);
+    }
+    else
+    {
+        ServerHandlePickup_Implementation(Pickup, Params.FlyTime, Params.Direction, Params.bPlayPickupSound);
+    }
+#endif
+}
+
 bool AFortPlayerPawn::ConsumeRequestedSwap(const AFortPickup* Pickup)
 {
     bool bRequested = false;
@@ -185,22 +228,27 @@ bool AFortPlayerPawn::ConsumeRequestedSwap(const AFortPickup* Pickup)
 
 void AFortPlayerPawn::HookPickupVTables()
 {
-    const int32_t Index = Finder::ImplementationIndex(StaticFunction_ServerHandlePickup());
+    // 13.20 (CL-13777676): ServerHandlePickup is no RPC any more, it packs its parameters (0x281C670) and sends
+    // ServerHandlePickupInfo, whose _Implementation is the one that is stripped.
+    UFunction* PickupInfo = FindStaticFunction_ServerHandlePickupInfo();
+    const int32_t Index = Finder::ImplementationIndex(PickupInfo ? PickupInfo : StaticFunction_ServerHandlePickup());
+    const TCHAR* ImplementationName = PickupInfo ? TEXT("AFortPlayerPawn::ServerHandlePickupInfo_Implementation") : TEXT("AFortPlayerPawn::ServerHandlePickup_Implementation");
+    void* Replacement = PickupInfo ? reinterpret_cast<void*>(&ServerHandlePickupInfo_ImplementationHK) : reinterpret_cast<void*>(&ServerHandlePickup_ImplementationHK);
     UObject* PawnDefault = StaticClass() ? StaticClass()->GetDefaultObject(false) : nullptr;
     void** PawnVTable = PawnDefault ? *reinterpret_cast<void***>(PawnDefault) : nullptr;
     if (Index < 0 || !PawnVTable)
     {
-        UE_LOG(LogFortPickup, Error, TEXT("Finder: AFortPlayerPawn::ServerHandlePickup_Implementation slot not found"));
+        UE_LOG(LogFortPickup, Error, TEXT("Finder: %s slot not found"), ImplementationName);
         return;
     }
     if (!Finder::IsStubFunction(reinterpret_cast<uintptr_t>(PawnVTable[Index])))
     {
-        UE_LOG(LogFortPickup, Log, TEXT("Finder: AFortPlayerPawn::ServerHandlePickup_Implementation (slot 0x%X) is native in this build"), Index);
+        UE_LOG(LogFortPickup, Log, TEXT("Finder: %s (slot 0x%X) is native in this build"), ImplementationName, Index);
         return;
     }
     if (!Natives::AFortPickup_SetPickupTarget && !Finder::ResolvePickupGiveLive())
     {
-        UE_LOG(LogFortPickup, Error, TEXT("Pickup: ServerHandlePickup_Implementation is stripped and AFortPickup::SetPickupTarget wasn't found, nobody can pick anything up"));
+        UE_LOG(LogFortPickup, Error, TEXT("Pickup: %s is stripped and AFortPickup::SetPickupTarget wasn't found, nobody can pick anything up"), ImplementationName);
         return;
     }
 
@@ -211,7 +259,7 @@ void AFortPlayerPawn::HookPickupVTables()
         void** VTable = ClassDefault ? *reinterpret_cast<void***>(ClassDefault) : nullptr;
         if (VTable && Finder::IsStubFunction(reinterpret_cast<uintptr_t>(VTable[Index])))
         {
-            Hooks::SwapVTable(L"AFortPlayerPawn::ServerHandlePickup_Implementation", VTable, Index, reinterpret_cast<void*>(&ServerHandlePickup_ImplementationHK));
+            Hooks::SwapVTable(ImplementationName, VTable, Index, Replacement);
         }
     }
 
@@ -247,7 +295,24 @@ void AFortPlayerPawn::HookPickupVTables()
 
 void AFortPlayerPawn::ServerHandlePickup_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound)
 {
+    // 7.40 to 8.40 have no RPC that names the item of a held interact: the client only says it is held
+    // (ServerSetShouldSwapPickup sets bTryPickupSwap) and sends a plain pickup. 8.50's client reads the flag as it asks
+    // for the pickup (0x1462D10) and names the held weapon then, so it is read and named here too. By the time the item
+    // has flown in, the player may have let go, which clears the flag (8.00 0xDC6690), or hold another item.
+    AFortPlayerControllerAthena* AthenaController = !AFortPlayerController::HasQuickBars() && AFortPlayerControllerAthena::HasTryPickupSwap() && !FindStaticFunction_ServerHandlePickupWithRequestedSwap()
+        ? Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(static_cast<AController*>(This->Controller))) : nullptr;
+    const AFortWeapon* HeldWeapon = AthenaController && AthenaController->bTryPickupSwap ? static_cast<AFortWeapon*>(This->CurrentWeapon) : nullptr;
+    if (HeldWeapon)
+    {
+        This->ServerHandlePickupWithRequestedSwap_Implementation(Pickup, HeldWeapon->ItemEntryGuid, InFlyTime, InStartDirection, bPlayPickupSound);
+        return;
+    }
     This->ServerHandlePickup_Implementation(Pickup, InFlyTime, InStartDirection, bPlayPickupSound);
+}
+
+void AFortPlayerPawn::ServerHandlePickupInfo_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, const FFortPickupRequestInfo* Params)
+{
+    This->ServerHandlePickupInfo_Implementation(Pickup, *Params);
 }
 
 void AFortPlayerPawn::ServerHandlePickupWithSwap_ImplementationHK(AFortPlayerPawn* This, AFortPickup* Pickup, const FGuid& Swap, float InFlyTime, const FVector& InStartDirection, bool bPlayPickupSound)
@@ -278,6 +343,7 @@ namespace
         ItemType,
         CannotInteract,
         TooYoung,
+        AutoPickupDisabled,
         Count,
     };
 }
@@ -372,6 +438,11 @@ void AFortPlayerPawnAthena::OnCapsuleBeginOverlap(UPrimitiveComponent* Overlappe
         LogRefusal(EAutoPickupRefusal::CannotInteractUse, this, OtherActor, L"the pawn can't interact (Gameplay.Action.Player.InteractUse is blocked)");
         return;
     }
+    // A Shadow (14.40) only feeds on what it holds interact on.
+    if (UFortControllerComponent_ConsumePickups::ConsumesPickups(this))
+    {
+        return;
+    }
 
     // Not a pickup the pawn dropped itself (Core's give drops what didn't fit at the pawn's feet as the pawn's).
     AFortPickup* Pickup = Cast<AFortPickup>(OtherActor);
@@ -453,13 +524,23 @@ void AFortPlayerPawnAthena::OnCapsuleBeginOverlap(UPrimitiveComponent* Overlappe
         }
     }
 
+    // Its next check: nothing for a pawn with Gameplay.Status.AutoPickupDisabled (12.61 0x2346840). Henchmen, robots and
+    // bosses have it in their pawn's GameplayTags (12.00's BP_MangPlayerPawn_Parent, 14.00's BP_GasketPlayerPawn_Base), so
+    // the floor loot they patrol over stays for the players. A build without the tag finds no name here.
+    static const FName AutoPickupDisabled(L"Gameplay.Status.AutoPickupDisabled", FNAME_Find);
+    if (FCoreAthenaBotController::HasMatchingGameplayTag(this, AutoPickupDisabled))
+    {
+        LogRefusal(EAutoPickupRefusal::AutoPickupDisabled, this, OtherActor, L"the pawn has Gameplay.Status.AutoPickupDisabled");
+        return;
+    }
+
     static bool bPickedUpOnce = false;
     if (!bPickedUpOnce)
     {
         bPickedUpOnce = true;
         UE_LOG(LogFortPickup, Log, TEXT("Pickup: auto pickup: the first one, %s walks over %d %s"), *GetName(), static_cast<int32_t>(Entry.Count), *ItemDefinition->GetName());
     }
-    ServerHandlePickup(Pickup, AFortPickup::CalculateItemFlyTime(), FVector(0.0f, 0.0f, 1.0f), true);
+    ServerHandlePickup(Pickup, Pickup->GetFlyTime(), FVector(0.0f, 0.0f, 1.0f), true);
 #endif
 }
 

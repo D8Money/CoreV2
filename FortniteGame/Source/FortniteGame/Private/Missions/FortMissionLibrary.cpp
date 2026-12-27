@@ -2,8 +2,11 @@
 #include "Missions/FortMissionLibrary.h"
 #include "AI/FortAIDirector.h"
 #include "AI/FortAIGoalManager.h"
+#include "Building/BuildingActor.h"
 #include "Engine/World.h"
 #include "Finder.h"
+#include "FortAssetManager.h"
+#include "FortGameData.h"
 #include "FortGameState.h"
 #include "FortKismetLibrary.h"
 #include "FortWorldManager.h"
@@ -18,6 +21,7 @@
 #include "Player/FortPlayerController.h"
 #include "Player/FortPlayerState.h"
 #include "ReflectionParams.h"
+#include "STW/GameDataSTW.h"
 #include "StructArray.h"
 #include "Templates/Casts.h"
 #include "UObject/Class.h"
@@ -42,6 +46,23 @@ static int32_t GetRewardWorldLevel(UWorld* World)
     AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     AFortWorldManager* WorldManager = GameState ? static_cast<AFortWorldManager*>(GameState->WorldManager) : nullptr;
     return WorldManager ? WorldManager->GetWorldLevel() : -1;
+}
+
+// The gift a mission's rewards come in: UGameDataSTW::MissionRewardPackItemDefinition (12.60 DefaultGameDataSTW:
+// SecondaryMissionRewardItemDefinition, S_LootGift, "Collect Reward"), the single game data's before 10.10. Null on a
+// build without it, whose rewards stay loose pickups.
+static UFortWorldItemDefinition* GetMissionRewardPackItemDefinition()
+{
+    UFortAssetManager& AssetManager = UFortAssetManager::Get();
+    if (UGameDataSTW* GameDataSTW = AssetManager.GetGameDataSTW())
+    {
+        if (UFortWorldItemDefinition* RewardPack = GameDataSTW->MissionRewardPackItemDefinition.LoadSynchronous())
+        {
+            return RewardPack;
+        }
+    }
+    UFortGameData* GameData = AssetManager.GetGameData();
+    return GameData ? GameData->GetMissionRewardPackItemDefinition() : nullptr;
 }
 
 void UFortMissionLibrary::ExecuteMissionEvent(UObject* WorldContextObject, FName EventType, UObject* Params)
@@ -76,11 +97,13 @@ void UFortMissionLibrary::SpawnAndCollectPlayerPickups(UObject* WorldContextObje
 {
 #if WITH_SERVER_CODE
     UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
-    AFortPawn* TargetPawn = PlayerController ? static_cast<AFortPawn*>(PlayerController->MyFortPawn) : nullptr;
-    if (!World || !TargetPawn)
+    if (!World || !PlayerController)
     {
         return;
     }
+    // Null while the player waits to respawn. The wave and activity rewards (Mission_Endless, MaydayMission_BugHunt and
+    // MaydayMission_FeelinBlu, 13.30) call this for every player controller without asking for a pawn.
+    AFortPawn* TargetPawn = PlayerController->MyFortPawn;
 
     Reflection::FParams Params(UFortKismetLibrary::StaticFunction_PickLootDrops(), true);
     Params.Set(L"TierGroupName", LootTierGroup);
@@ -99,6 +122,15 @@ void UFortMissionLibrary::SpawnAndCollectPlayerPickups(UObject* WorldContextObje
     const FRotator SpawnRotation(0.0f, 0.0f, 0.0f);
     for (int32_t Index = 0; LootToDrop && Index < LootToDrop->Num(); ++Index)
     {
+        if (!TargetPawn)
+        {
+            // Best guess, every build's body is cut: no pawn to fly to, so the items go where the pickups would have taken them.
+            // A pickup left at StartPosition would be lost: BP_HiddenCache (13.00) takes it from the missing pawn, so it is the map's origin.
+            FFortItemEntry& Entry = (*LootToDrop)[Index];
+            UFortWorldItemDefinition* ItemDefinition = Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(Entry.ItemDefinition));
+            UFortKismetLibrary::K2_GiveItemToPlayer(PlayerController, ItemDefinition, Entry.Count, true, FMath::Max(static_cast<int32_t>(Entry.Level), 1), Entry.LoadedAmmo > 0);
+            continue;
+        }
         if (AFortPickup* Pickup = AFortPickup::CreatePickup(World, (*LootToDrop)[Index], &StartPosition, &SpawnRotation))
         {
             Pickup->SetPickupTarget(TargetPawn);
@@ -143,11 +175,12 @@ void UFortMissionLibrary::GiveMissionRewardsToPlayer(UObject* WorldContextObject
     }
     else
     {
-        for (TObjectIterator<AFortPlayerController> It; It; ++It)
+        for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
         {
-            if (It->GetWorld() == World)
+            AFortPlayerController* const WorldController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+            if (WorldController)
             {
-                PlayerControllers.Add(*It);
+                PlayerControllers.Add(WorldController);
             }
         }
     }
@@ -225,8 +258,10 @@ void UFortMissionLibrary::GiveMissionRewardsToPlayerAsPickups(UObject* WorldCont
 {
 #if WITH_SERVER_CODE
     UWorld* World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    // Null while the player waits to respawn. The encampment's RewardPlayers calls this for every controller, by the damage
+    // each did (GetPawnDamageLootTier, kept by controller), so the reward still goes down and waits for its owner.
     AFortPawn* TargetPawn = PlayerController ? static_cast<AFortPawn*>(PlayerController->MyFortPawn) : nullptr;
-    if (!World || !TargetPawn)
+    if (!World || !PlayerController)
     {
         return;
     }
@@ -246,6 +281,46 @@ void UFortMissionLibrary::GiveMissionRewardsToPlayerAsPickups(UObject* WorldCont
         AFortPickup::CombineItemEntries(*LootToDrop, PlayerController->WorldInventory);
     }
     const FRotator SpawnRotation(0.0f, 0.0f, 0.0f);
+
+    // Core's best guess of Epic's: the body is cut from every build on this PC (21.40's is empty, 0x14A410240, as is
+    // AFortPickup::GivePickupTo 0x14A29CA80). The data names a gift for it, and AFortPickup carries other items in
+    // MultiItemPickupEntries, as the death backpack does: the player's drops go into one gift of their own (their
+    // OptionalOwnerID, so only they take it), tossed within Radius as each loose drop was. AFortPickup::GivePickupToPlayer
+    // gives its contents and not the gift.
+    // The client confirms the owner-only gift: 12.60's AFortPickup::CanInteract (0x7FF6179C7EC0, the interact interface
+    // thunk; 21.40 0x14A284380) lets only the controller whose player state's WorldPlayerId is the pickup's OptionalOwnerID
+    // interact, and always when the primary item is EFortItemType::BackpackPickup (3, what UFortBackpackItemDefinition's
+    // constructor sets and SecondaryMissionRewardItemDefinition keeps; its OwnerPickupText is "Reward"). CreateFromData
+    // (12.60 0x7FF6179C9890) sets OptionalOwnerID from the PlayerController passed here. MultiItemPickupEntries is
+    // replicated (CPF_Net); the client only checks it on pickups without an owner.
+    UFortWorldItemDefinition* RewardPack = LootToDrop && LootToDrop->Num() > 0 ? GetMissionRewardPackItemDefinition() : nullptr;
+    if (RewardPack)
+    {
+        UScriptStruct* EntryStruct = FFortItemEntry::StaticStruct();
+        TArray<uint8_t> EntryStorage;
+        EntryStorage.AddZeroed(static_cast<int32_t>(EntryStruct->GetStructureSize()));
+        FFortItemEntry* PackEntry = reinterpret_cast<FFortItemEntry*>(EntryStorage.GetData());
+        FFortItemEntry::Construct(PackEntry, RewardPack, 1, 0);
+        AFortPickup* Pickup = AFortPickup::CreatePickup(World, *PackEntry, &StartPosition, &SpawnRotation, PlayerController);
+        EntryStruct->DestroyStruct(PackEntry);
+        if (Pickup)
+        {
+            TStructArray<FFortItemEntry>& Contents = Pickup->MultiItemPickupEntries;
+            for (int32_t Index = 0; Index < LootToDrop->Num(); ++Index)
+            {
+                EntryStruct->CopyScriptStruct(&Contents.AddDefaulted(), &(*LootToDrop)[Index]);
+            }
+            const float Angle = Natives::FMath_SRand() * 6.2831853f;
+            const float Distance = Natives::FMath_SRand() * Radius;
+            const FVector FinalLocation(StartPosition.X + FMath::Cos(Angle) * Distance, StartPosition.Y + FMath::Sin(Angle) * Distance, StartPosition.Z);
+            Pickup->SetOptionalMissionGuid(MissionGUID);
+            Pickup->TossPickup(FinalLocation, TargetPawn, 0);
+            UE_LOG(LogFortMission, Log, TEXT("GiveMissionRewardsToPlayerAsPickups: %s's %d drops from %s go into %s (%s)"), *PlayerController->GetName(), Contents.Num(), *LootTierGroup.ToString(), *RewardPack->GetName(), *Pickup->GetName());
+            return;
+        }
+        UE_LOG(LogFortMission, Warning, TEXT("GiveMissionRewardsToPlayerAsPickups: no %s pickup for %s, the drops go down loose"), *RewardPack->GetName(), *PlayerController->GetName());
+    }
+
     for (int32_t Index = 0; LootToDrop && Index < LootToDrop->Num(); ++Index)
     {
         const float Angle = Natives::FMath_SRand() * 6.2831853f;
@@ -381,6 +456,46 @@ DEFINE_FUNCTION(UFortMissionLibrary::execStopAIEncounter)
     P_NATIVE_END;
 }
 
+TArray<ABuildingActor*> UFortMissionLibrary::FindActorsWithTags(UObject* WorldContextObject, const FGameplayTagContainer& Tags)
+{
+    TArray<ABuildingActor*> Actors;
+#if WITH_SERVER_CODE
+    // Best guess from the name and Mission_MimicSurvivor's use. Epic's likely asked UFortTaggedActorsManager's index, whose
+    // members are stripped (see UFortTaggedActorsManager::FindPlacementActors), so the actors come from the world.
+    UWorld* const World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    if (!World || Tags.Num() == 0)
+    {
+        return Actors;
+    }
+    for (TObjectIterator<ABuildingActor> It; It; ++It)
+    {
+        ABuildingActor* const Building = *It;
+        if (Building->GetWorld() != World || Building->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || Building->IsPendingKill() || Building->bDestroyed)
+        {
+            continue;
+        }
+        const FGameplayTagContainer& StaticTags = Building->StaticGameplayTags;
+        if (!Tags.GameplayTags.ContainsByPredicate([&](const FGameplayTag& Tag) { return !StaticTags.HasTag(Tag) && !Building->HasDefaultTag(Tag); }))
+        {
+            Actors.Add(Building);
+        }
+    }
+    UE_LOG(LogFortMission, Log, TEXT("FindActorsWithTags: %d actor(s) for %s"), Actors.Num(), *GetNameSafe(WorldContextObject));
+#endif
+    return Actors;
+}
+
+DEFINE_FUNCTION(UFortMissionLibrary::execFindActorsWithTags)
+{
+    P_GET_OBJECT(UObject, Z_Param_WorldContextObject);
+    FGameplayTagContainer Z_Param_Out_TagsTemp;
+    const FGameplayTagContainer& Z_Param_Out_Tags = P_STACK.StepCompiledInRef<UStructProperty, FGameplayTagContainer>(&Z_Param_Out_TagsTemp);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    *static_cast<TArray<ABuildingActor*>*>(RESULT_PARAM) = FindActorsWithTags(Z_Param_WorldContextObject, Z_Param_Out_Tags);
+    P_NATIVE_END;
+}
+
 void UFortMissionLibrary::HookNatives()
 {
     if (!Natives::FFrame_Step && !Finder::ResolveScriptFrame())
@@ -417,6 +532,14 @@ void UFortMissionLibrary::HookNatives()
         Function->SetNativeFunc(&execStopAIEncounter);
         UE_LOG(LogFort, Log, TEXT("Hook UFortMissionLibrary::StopAIEncounter: native"));
     }
+#if WITH_SERVER_CODE
+    // 14.00's exec (0x307E830) steps the two parameters and calls the empty-array stub.
+    if (UFunction* Function = FindStaticFunction_FindActorsWithTags(); Function && Function->NumParms == 3 && Finder::StrippedBodyCall(Function, &Finder::IsEmptyArrayReturn))
+    {
+        Function->SetNativeFunc(&execFindActorsWithTags);
+        UE_LOG(LogFort, Log, TEXT("Hook UFortMissionLibrary::FindActorsWithTags: native"));
+    }
+#endif
 
     ClientGivePlayerLocalAccountItemFunction = FindObject<UFunction>(nullptr, L"/Script/FortniteGame.FortPlayerController:ClientGivePlayerLocalAccountItem");
     const int32_t LocalAccountItemIndex = Finder::ImplementationIndex(ClientGivePlayerLocalAccountItemFunction);

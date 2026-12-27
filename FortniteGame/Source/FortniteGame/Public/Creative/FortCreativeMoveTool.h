@@ -4,6 +4,7 @@
 #include "Containers/Array.h"
 #include "Containers/UnrealString.h"
 #include "Math/Box.h"
+#include "Math/Rotator.h"
 #include "Math/Transform.h"
 #include "Misc/Guid.h"
 #include "Reflection.h"
@@ -18,8 +19,18 @@ class AFortVolume;
 class AFortVolumeManager;
 class AFortPlayerControllerAthena;
 class UFortCreativeUserPrefabItemDefinition;
+class UFortPlaysetItemDefinition;
 class ULevel;
 struct FCreativeUserContent;
+
+// Core's: where a player stands and looks, as the server knows it.
+struct FCreativeMoveToolView
+{
+    FVector Pawn;
+    // The origin where the server has no camera of the client's.
+    FVector Camera;
+    FRotator Rotation;
+};
 
 // The phone's ways of moving a selection (Creative, from 7.00).
 class UObjectInteractionBehavior : public UActorComponent
@@ -52,7 +63,9 @@ struct FCreativeSelectedActorInfo
 
 public:
     DefineUProperty(AActor*, Actor)
-    DefineUProperty(FTransform, ActorToSelectionAtDragStart)
+    // Renamed in 14.00 (CL-14211474). The value is the same: its drag (0x2CBFA60) composes it with the selection's transform as
+    // 13.40's does (0x2C577D0).
+    DefineRenamedUProperty(FTransform, UnscaledActorToSelectionAtDragStart, ActorToSelectionAtDragStart)
     DefineUProperty(FVector, DragStartGridSnapPoint)
     DefineUProperty(float, OriginalRelevancyDistance)
     DefineUProperty(bool, bWasCollisionEnabled)
@@ -168,13 +181,17 @@ class AFortCreativeMoveTool : public AFortWeapon
     DefineUFunction(ClientClearQuickBarSlotComplete)
     DefineUFunction(RemoteClientsUpdateSelectedActors)
     DefineUFunction(MulticastSetCollisionForActor)
+    DefineUFunction(MulticastRestoreCutActors)
     DefineUFunction(HandleCopyPickupPressed)
     DefineUFunction(ClientAddItemToMoveToolComplete)
     DefineUFunction(ServerAddItemToMoveTool)
+    DefineUFunction(OnPlaysetSelected)
 
 public:
     DefineUFunction(MulticastForceMoveActor)
     DefineUProperty(UObjectInteractionBehavior*, ActiveMovementMode)
+    // UPlaysetPreview (12.50 +0xC80): the box a prefab placed with a volume is held as.
+    DefineUProperty(UObjectInteractionBehavior*, PlaysetPreviewInteractionBehavior)
     DefineUProperty(bool, bIsPreviewingMove)
     DefineUProperty(TArray<UObjectInteractionBehavior*>, InteractionBehaviors)
     DefineUStructArrayProperty(FCreativeSelectedActorInfo, SelectedActors)
@@ -210,11 +227,19 @@ public:
     // The selection as a quickbar slot's content (what the client's own, 11.10 0x1DD9CE0, writes to a ULevelSaveRecord), or
     // null when the phone couldn't copy it.
     TSharedPtr<FCreativeUserContent> SaveActorsToContent(AFortPlayerControllerAthena* FortPC, const TArray<AActor*>& Actors);
+    // Core's: what the phone holds let go as if it was put away: a copy goes, a cut original comes back (the game's own
+    // ServerClearMovementMode with bExited).
+    void CancelMovement();
     // Restored with the server's use of the slots: the content's actors spawned before the player and taken as a copied
     // selection is (ServerDuplicateStartInteracting), then ClientAddItemToMoveToolComplete (11.00+).
-    bool AddContentToMoveTool(AFortPlayerControllerAthena* FortPC, const FCreativeUserContent& Content);
-    // 11.00+: a prefab from the Creative menu, spawned and taken the same way.
-    void ServerAddItemToMoveTool_Implementation(AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn);
+    // View: the player's as they asked for the content, where that was some frames ago; null for now.
+    bool AddContentToMoveTool(AFortPlayerControllerAthena* FortPC, const FCreativeUserContent& Content, const FCreativeMoveToolView* RequestView = nullptr);
+    // 11.00+: a prefab from the Creative menu, spawned and taken the same way; one sent with bUseVolume (the slot item's
+    // bUseVolumeToSpawn, 12.50) is held as its playset's preview box instead (OnPlaysetSelected).
+    void ServerAddItemToMoveTool_Implementation(AFortPlayerControllerAthena* FortPC, UObject* PlaysetToSpawn, bool bUseVolume);
+    // The game's own (intact, 12.50 exec 0x...2580D8E0): the playset preview becomes the movement mode with SelectedPlayset
+    // to place, and the client starts it. Nothing happens on builds without it.
+    void OnPlaysetSelected(UFortPlaysetItemDefinition* SelectedPlayset);
     // 9.10+.
     void ServerClearQuickBarSlot_Implementation(int32_t DesiredSlotIndex);
 
@@ -232,7 +257,8 @@ private:
     bool IsOverlappingIdenticalActor(AActor* Actor, const FTransform& Transform);
     AFortPlayerController* GetOwningFortPlayerController() const;
 
-    // Unreflected, next to reflected members (9.00 offsets, the same distance from them on 8.51).
+    // Unreflected, next to reflected members (9.00 offsets, the same distance from them on 8.51, but for the beam's
+    // floats: see TargetTractorBeamOffset).
     bool& bClientNeedsToWaitForReplication() const;
     int32_t& NumberOfReplicatedSelectedActors() const;
     bool& bIsFirstDragTick() const;

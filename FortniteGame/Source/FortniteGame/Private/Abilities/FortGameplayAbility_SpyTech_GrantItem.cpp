@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Abilities/FortGameplayAbility_SpyTech_GrantItem.h"
 #include "AbilitySystemComponent.h"
+#include "Athena/AI/FortAthenaAIBotController.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Finder.h"
 #include "FortKismetLibrary.h"
@@ -30,31 +31,17 @@ static UFortItemDefinition* LoadItemDefinition(const FPrimaryAssetId& AssetId)
     return Path.Len() > 0 ? Cast<UFortItemDefinition>(LoadObject<UObject>(nullptr, *Path)) : nullptr;
 }
 
-static int32_t CountHeld(AFortPlayerController* Controller, const UFortItemDefinition* Item)
-{
-    AFortInventory* const Inventory = Controller ? static_cast<AFortInventory*>(Controller->WorldInventory) : nullptr;
-    if (!Inventory || !Item)
-    {
-        return 0;
-    }
-    int32_t Held = 0;
-    TArray<UFortWorldItem*>& Instances = static_cast<FFortItemList&>(Inventory->Inventory).ItemInstances;
-    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
-    {
-        const FFortItemEntry& Entry = Instances[Index]->ItemEntry;
-        Held += static_cast<UFortItemDefinition*>(Entry.ItemDefinition) == Item ? static_cast<int32_t>(Entry.Count) : 0;
-    }
-    return Held;
-}
-
 void UFortGameplayAbility_SpyTech_GrantItem::OnItemsLoaded()
 {
 #if WITH_SERVER_CODE
     AFortPlayerController* Controller = static_cast<AFortPlayerControllerAthena*>(FortPlayerController);
+    AFortAthenaAIBotController* Bot = nullptr;
     if (!Controller)
     {
         AFortPawn* const Pawn = GetActivatingPawn();
-        Controller = Pawn ? Cast<AFortPlayerController>(reinterpret_cast<UObject*>(static_cast<AController*>(Pawn->Controller))) : nullptr;
+        UObject* const Owner = Pawn ? reinterpret_cast<UObject*>(static_cast<AController*>(Pawn->Controller)) : nullptr;
+        Controller = Cast<AFortPlayerController>(Owner);
+        Bot = Controller || !AFortAthenaAIBotController::StaticClass() ? nullptr : Cast<AFortAthenaAIBotController>(Owner);
     }
     UFortItemDefinition* Base = ItemDefToGrant;
     if (!Base && Member_ItemToGrant.IsAvailable())
@@ -65,6 +52,11 @@ void UFortGameplayAbility_SpyTech_GrantItem::OnItemsLoaded()
     if (!Base && Member_ItemToGrantAssetID.IsAvailable())
     {
         Base = LoadItemDefinition(ItemToGrantAssetID);
+    }
+    if (Bot && Base)
+    {
+        Bot->GiveMissingWeapon(Cast<UFortWeaponItemDefinition>(Base));
+        return;
     }
     if (!Controller || !Base)
     {
@@ -118,8 +110,8 @@ void UFortGameplayAbility_SpyTech_GrantItem::OnItemsLoaded()
     // Respawns equip the tech again (GrantAbilitiesFromSpyTech): a player who still holds the item isn't given another.
     const FScalableFloat& Number = NumberOfItemToGrant;
     const int32_t Wanted = FMath::Max(static_cast<int32_t>(Number.GetValueAtLevel(0.0f)), 1);
-    const int32_t Missing = Wanted - CountHeld(Controller, Item);
-    if (Item != Base && CountHeld(Controller, Base) > 0)
+    const int32_t Missing = Wanted - Controller->GetItemQuantity(Item);
+    if (Item != Base && Controller->GetItemQuantity(Base) > 0)
     {
         UFortKismetLibrary::K2_RemoveItemFromPlayer(Controller, static_cast<UFortWorldItemDefinition*>(Base), -1, true);
     }

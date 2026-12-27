@@ -1,11 +1,17 @@
 #include "pch.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
+#include "AI/Navigation/NavigationData.h"
+#include "AI/Navigation/NavigationSystem.h"
 #include "AIController.h"
 #include "Athena/AI/CoreAthenaBotController.h"
 #include "Athena/AI/FortAthenaAIBotController.h"
+#include "Athena/AI/FortAthenaAIBotCustomizationData.h"
 #include "Athena/AI/FortAthenaAIBotNameData.h"
+#include "Athena/AI/AthenaAISystem.h"
 #include "Athena/AI/AthenaNavSystem.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
+#include "Athena/AI/Systems/AthenaAIServiceLoot.h"
+#include "Athena/FortAthenaMapInfo.h"
 #include "Athena/FortAthenaSupplyDrop.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
@@ -14,6 +20,7 @@
 #include "Athena/FortPlaylistAthena.h"
 #include "Athena/FortPoiVolume.h"
 #include "Athena/FortSafeZoneIndicator.h"
+#include "Athena/Mutators/FortAthenaMutator_BasicLimitedLives.h"
 #include "Athena/Mutators/FortAthenaMutator_Bots.h"
 #include "Building/BuildingContainer.h"
 #include "Building/BuildingFoundation.h"
@@ -22,12 +29,17 @@
 #include "Engine/World.h"
 #include "Containers/Map.h"
 #include "Containers/Set.h"
+#include "Engine/CollisionProfile.h"
+#include "Engine/CurveTable.h"
 #include "Engine/DataTable.h"
+#include "EnvironmentQuery/EnvQuery.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 #include "GameFramework/Actor.h"
 #include "Finder.h"
 #include "Hooks.h"
 #include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "Log.h"
 #include "Math/UnrealMathUtility.h"
 #include "Natives.h"
@@ -39,15 +51,22 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/WeakObjectPtr.h"
 #include "Logging/LogMacros.h"
+#if WITH_SERVER_CODE
+#include "FortAthenaMutator_CobaltHighTower.h"
+#include "FortAthenaMutator_Hydrogen.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogAthenaBots, Log, All);
 CORE_LOG_WITHOUT_EVENT_TAG(LogAthenaBots)
 
 static void CacheBusDropFoundations(UFortServerBotManagerAthena* Manager);
+static void MakePOIListsFromManagerData(UFortServerBotManagerAthena* Manager);
+static void MakeClassDefaultsFromManagerData(UFortServerBotManagerAthena* Manager);
 static void CacheBusDropPOIs(UFortServerBotManagerAthena* Manager);
 static void CacheOnGroundPOIs(UFortServerBotManagerAthena* Manager);
 static void PopulateLootOctree(UFortServerBotManagerAthena* Manager);
 static void BindLootActorSpawned(UFortServerBotManagerAthena* Manager, UWorld* World);
+static void BindGamePhaseStepChanged(UFortServerBotManagerAthena* Manager);
 static void UpdateLastNewPickupLootTime(UFortServerBotManagerAthena* Manager);
 static void StartSupplyDropStatusUpdates(UFortServerBotManagerAthena* Manager);
 static void AddCachedSupplyDrop(UFortServerBotManagerAthena* Manager, AActor* SupplyDrop);
@@ -57,9 +76,14 @@ void UFortServerBotManagerAthena::SetBotMutator(AFortAthenaMutator_Bots* InBotMu
 {
 #if WITH_SERVER_CODE
     CachedBotMutator = InBotMutator;
+    if (InBotMutator && FCoreAthenaBotManager::HasNativePlayerBots())
+    {
+        MakeClassDefaultsFromManagerData(this);
+    }
     if (InBotMutator && HasBusDropCaches() && FCoreAthenaBotManager::HasNativePlayerBots())
     {
         CacheBusDropFoundations(this);
+        MakePOIListsFromManagerData(this);
         CacheBusDropPOIs(this);
         CacheOnGroundPOIs(this);
         // The build's own SetBotMutator (12.10 0x192B6D0, intact) refuses once CachedBotMutator is set, so its bus drop
@@ -86,14 +110,58 @@ void UFortServerBotManagerAthena::SetBotMutator(AFortAthenaMutator_Bots* InBotMu
 #endif
 }
 
+void UFortServerBotManagerAthena::InitRemainingSquadsToUseAllPOIs()
+{
+#if WITH_SERVER_CODE
+    if (!HasBusDropPOIs() || !Finder::ResolveRemainingSquadsToUseAllPOIsLive())
+    {
+        return;
+    }
+    const int32_t& Remaining = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(this) + Natives::UFortServerBotManagerAthena_RemainingSquadsToUseAllPOIsOffset);
+    const int32_t Before = Remaining;
+    Natives::UFortServerBotManagerAthena_InitRemainingSquadsToUseAllPOIs(this);
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %d squads may drop at all %d bus POIs (%d before they boarded), the rest at the %d primary ones"), Remaining,
+        GetMember_BattleBusTagQueryPOIList().Num() + GetMember_SecondaryBattleBusTagQueryPOIList().Num(), Before, GetMember_BattleBusTagQueryPOIList().Num());
+#endif
+}
+
+void UFortServerBotManagerAthena::ResetPointsOnNavMesh()
+{
+#if WITH_SERVER_CODE
+    AFortGameModeAthena* const GameMode = CachedGameMode;
+    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
+    if (World && Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset > 0)
+    {
+        World->GetTimerManager().ClearTimer(*reinterpret_cast<FTimerHandle*>(reinterpret_cast<uint8_t*>(this) + Natives::UFortServerBotManagerAthena_CachePointsOnNavMeshTimerOffset));
+    }
+    if (HasBusDropCaches())
+    {
+        GetMember_CachedValidPOIVolumeLocations().Reset();
+        GetMember_CachedBuildingFoundations().Reset();
+    }
+#endif
+}
+
 void UFortServerBotManagerAthena::StartBotMutatorServices()
 {
 #if WITH_SERVER_CODE
-    if (CachedBotMutator && FCoreAthenaBotManager::HasNativePlayerBots())
+    if (FCoreAthenaBotManager::HasNativePlayerBots())
     {
+        // Where the build's own SetBotMutator ran instead of Core's (StartBotMutatorServicesNextTick); else a no-op.
+        MakeClassDefaultsFromManagerData(this);
         BuildSupportedItemList();
-        PopulateLootOctree(this);
-        StartSupplyDropStatusUpdates(this);
+        if (UAthenaAIServiceLoot::IsAvailable())
+        {
+            // 13.40+: the service has the loot octree, the game phase step's time and the supply drops.
+            AFortGameModeAthena* const GameMode = CachedGameMode;
+            UAthenaAIServiceLoot::StartTrackingSpawnedLoot(GameMode ? GameMode->GetWorld() : nullptr);
+        }
+        else
+        {
+            PopulateLootOctree(this);
+            BindGamePhaseStepChanged(this);
+            StartSupplyDropStatusUpdates(this);
+        }
         PickNextBotTeam();
     }
 #endif
@@ -103,7 +171,7 @@ void UFortServerBotManagerAthena::StartBotMutatorServicesNextTick()
 {
 #if WITH_SERVER_CODE
     // AFortAthenaMutator_Bots::BeginPlay (11.30 0x163A270) calls the build's SetBotMutator right after the manager comes
-    // back from CreateServerBotManager; the services need its CachedBotMutator, and a set one makes it refuse ("Bot
+    // back from CreateServerBotManager; PickNextBotTeam needs its CachedBotMutator, and a set one makes it refuse ("Bot
     // Mutator already present!"), so they wait a tick.
     AFortGameModeAthena* const GameMode = CachedGameMode;
     UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
@@ -121,11 +189,165 @@ bool UFortServerBotManagerAthena::CanActivateBotsBrain() const
     return Offset > 0 && *(reinterpret_cast<const uint8_t*>(this) + Offset) != 0;
 }
 
+template <typename T>
+static const T* MemberOf(const UObject* Object, const wchar_t* Name)
+{
+    UProperty* const Property = Object ? Object->GetClass()->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+    return Property ? Property->ContainerPtrToValuePtr<T>(const_cast<UObject*>(Object)) : nullptr;
+}
+
+// On the system's main navigation data, what Epic's bots move on (UAthenaNavSystem::ProjectPointToNavigation asks Core's own bots').
+static bool ProjectToBotNavMesh(UWorld* World, const FVector& Point, FVector& OutLocation)
+{
+    UNavigationSystem* const NavSys = World ? World->GetNavigationSystem() : nullptr;
+    ANavigationData* const NavData = NavSys ? NavSys->GetDefaultNavDataInstance() : nullptr;
+    return NavData && UNavigationSystem::K2_ProjectPointToNavigation(reinterpret_cast<UObject*>(World), Point, OutLocation, NavData, FVector(50.0f, 50.0f, 250.0f));
+}
+
+// Epic's henchmen and bosses: what decides whether one walks its path. A live log can't be asked afterwards, so each says it
+// once, as its brain starts.
+static FString DescribeNpc(AController* Controller, UActorComponent* Patrolling)
+{
+    APawn* const Pawn = Controller->Pawn;
+    UWorld* const World = Pawn->GetWorld();
+    const FVector Location = Pawn->GetTransform().GetLocation();
+    UObject* const* const Movement = MemberOf<UObject*>(reinterpret_cast<UObject*>(Pawn), L"CharacterMovement");
+    const uint8_t* const Mode = Movement ? MemberOf<uint8_t>(*Movement, L"MovementMode") : nullptr;
+    FVector OnMesh;
+    const bool bOnMesh = ProjectToBotNavMesh(World, Location, OnMesh);
+    UObject* const* const Path = MemberOf<UObject*>(reinterpret_cast<UObject*>(Patrolling), L"PatrolPath");
+    const TArray<AActor*>* const Points = Path ? MemberOf<TArray<AActor*>>(*Path, L"PatrolPoints") : nullptr;
+    int32_t PointsOnMesh = 0;
+    for (int32_t Index = 0; Points && Index < Points->Num(); ++Index)
+    {
+        FVector Projected;
+        PointsOnMesh += (*Points)[Index] && ProjectToBotNavMesh(World, (*Points)[Index]->GetTransform().GetLocation(), Projected) ? 1 : 0;
+    }
+    return FString::Printf(L"%s at (%.0f, %.0f, %.0f), movement mode %d, %s, patrol path %s (%d of %d points on the navmesh)", *reinterpret_cast<UObject*>(Pawn)->GetName(), Location.X, Location.Y, Location.Z,
+        Mode ? static_cast<int32_t>(*Mode) : -1, bOnMesh ? *FString::Printf(L"on the navmesh (%.0f below)", Location.Z - OnMesh.Z) : L"off the navmesh",
+        Path && *Path ? *(*Path)->GetName() : L"none", PointsOnMesh, Points ? Points->Num() : 0);
+}
+
+static UObject* BrainOf(AFortAthenaAIBotController* BotController)
+{
+    static UProperty* const BrainProperty = AAIController::StaticClass() ? AAIController::StaticClass()->FindPropertyByName(FName(L"BrainComponent", FNAME_Find)) : nullptr;
+    return BrainProperty ? *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(BotController) + BrainProperty->GetOffset_ForInternal()) : nullptr;
+}
+
+// 13.00+: a failed patrol move ends the patrol for good. UFortAthenaNpcEvaluator_Patrolling's OnPathNotFound,
+// OnMovementPartialSuccess, OnGoalOffNavMesh, OnAgentOffNavMesh, OnAgentBlocked and OnIsolatedIsland (13.00 slots 0x56,
+// 0x5A-0x5E) all end in 0x1CC15F0, which clears the patrolling component's enabled byte (+0xED) when the evaluator's
+// bCanDisablePatrolling is set, and only the component's constructor sets that byte. 12.61 does the same on the navmesh its
+// levels ship. On navigation data generated in the match (SpawnMissingPlayerBotNavigationData) the first moves can come before
+// the tiles, or aim past them, so the evaluators may not disable the patrol there: the next evaluation tries again. Epic's
+// server had the whole navmesh; 21.40 turns the patrol back on by a timer (SetPatrollingEnable's TimerToReenablePatrolling).
+// The evaluator is made at the tree's first use of it, so it is asked for here, before that. Whether it was changed.
+// Not before the brain is there: GetOrCreateAIEvaluator (14.20 0x1F18C00) initializes a new evaluator with the controller's
+// behavior tree component and leaves it bare without one. It then never patrols, and the tree's first way out of the patrol reads
+// its null CachedBotController (0x1F374C0). StartBotBrain asks again.
+bool UFortServerBotManagerAthena::KeepNpcPatrolling(AFortAthenaAIBotController* Controller)
+{
+#if WITH_SERVER_CODE
+    static UClass* const EvaluatorClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaNpcEvaluator_Patrolling");
+    static UBoolProperty* const CanDisablePatrolling = EvaluatorClass ? Cast<UBoolProperty>(EvaluatorClass->FindPropertyByName(FName(L"bCanDisablePatrolling", FNAME_Find))) : nullptr;
+    UObject* const Evaluator = CanDisablePatrolling && BrainOf(Controller) && UAthenaNavSystem::HasGeneratedPlayerBotNavigationData(Controller->GetWorld()) ? Controller->GetOrCreateAIEvaluator(EvaluatorClass) : nullptr;
+    if (!Evaluator)
+    {
+        return false;
+    }
+    CanDisablePatrolling->SetPropertyValue_InContainer(Evaluator, false);
+    return true;
+#else
+    return false;
+#endif
+}
+
+// 21.40's UAthenaAIServicePlayerBots::CheckBotReadyTimerHandle; no build Core runs on has the member.
+static FTimerHandle CheckBotReadyTimerHandle;
+
+// A henchman or boss whose brain waits for the navmesh around it.
+struct FWaitingNpc
+{
+    TWeakObjectPtr<AFortAthenaAIBotController> Controller;
+    // How many of its patrol path's points got tiles of their own.
+    int32_t FarPoints = 0;
+};
+static TArray<FWaitingNpc> WaitingNpcs;
+
+static bool StartBotBrain(AFortAthenaAIBotController* BotController, UActorComponent* Patrolling, int32_t FarPoints)
+{
+    AController* const Controller = reinterpret_cast<AController*>(BotController);
+    BotController->RunBehaviorTree(nullptr);
+    UObject* const Brain = BrainOf(BotController);
+    UFunction* const IsRunning = Brain ? Brain->FindFunction(FName(L"IsRunning")) : nullptr;
+    Reflection::FParams Params(IsRunning, true);
+    const bool bRunning = IsRunning && Params.Call(Brain) && Params.Take<bool>(L"ReturnValue");
+    if (Patrolling)
+    {
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's brain starts: %s, %d of them with tiles of their own%s"), *reinterpret_cast<UObject*>(BotController)->GetName(), *DescribeNpc(Controller, Patrolling), FarPoints,
+            UFortServerBotManagerAthena::KeepNpcPatrolling(BotController) ? L", patrols on after a failed move" : L"");
+    }
+    return bRunning;
+}
+
+// Whether a henchman's brain may start. Off the navmesh every move fails, and the build's stuck behaviour (BT_MANG2's
+// BT_Phoebe_PatrolAround -> BT_Phoebe_UnstuckNew; 13.00 0x1C8C260) takes the building under the bot as its undermine target: it
+// digs through its own floor. One that stands where no navmesh is coming doesn't wait. The player bots do nothing that needs
+// the navmesh in the warmup.
+static bool IsNpcReady(AController* Controller)
+{
+    UWorld* const World = Controller->Pawn->GetWorld();
+    const FVector Location = Controller->Pawn->GetTransform().GetLocation();
+    FVector OnMesh;
+    return !UAthenaNavSystem::HasGeneratedPlayerBotNavigationData(World) || ProjectToBotNavMesh(World, Location, OnMesh) || !UAthenaNavSystem::IsBuildingPlayerBotTilesAt(World, Location);
+}
+
+void UFortServerBotManagerAthena::StartWaitingBotBrains()
+{
+#if WITH_SERVER_CODE
+    AFortGameModeAthena* const GameMode = CachedGameMode;
+    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
+    AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    if (!GameState)
+    {
+        return;
+    }
+    const bool bWarmup = GameState->GamePhase <= EAthenaGamePhase::GetWarmup();
+    for (int32_t Index = WaitingNpcs.Num() - 1; Index >= 0; --Index)
+    {
+        AFortAthenaAIBotController* const BotController = WaitingNpcs[Index].Controller.Get();
+        AController* const Controller = reinterpret_cast<AController*>(BotController);
+        const bool bGone = !BotController || !Controller->Pawn;
+        if (!bGone && bWarmup && !IsNpcReady(Controller))
+        {
+            continue;
+        }
+        if (!bGone)
+        {
+            StartBotBrain(BotController, BotController->GetNpcPatrollingComponent(), WaitingNpcs[Index].FarPoints);
+        }
+        WaitingNpcs.RemoveAt(Index);
+    }
+    if (WaitingNpcs.Num() == 0)
+    {
+        World->GetTimerManager().ClearTimer(CheckBotReadyTimerHandle);
+    }
+#endif
+}
+
 void UFortServerBotManagerAthena::CheckForBotBrainActivation()
 {
 #if WITH_SERVER_CODE
-    // 21.40 arms it on CheckBotReadyTimerHandle; 11.00 has no trace of its trigger, so Core runs it where Phoebe's warmup
-    // goes on (OnAllBotsSpawned, UnpauseWarmupFailSafe) and, at the latest, as the bots board the aircraft.
+    // 21.40 (0x1536A5E80) runs it every second from OnStart (CheckBotReadyTimerHandle) until each streaming level that should be
+    // is loaded and visible, and only then sets the flag, stops the timer and starts the trees: its navmesh is in those levels.
+    // 11.00 has no trace of its trigger, so Core runs it where Phoebe's warmup goes on (OnAllBotsSpawned, UnpauseWarmupFailSafe)
+    // and, at the latest, as the bots board the aircraft. On navigation data made in the match the henchmen's brains wait for
+    // their tiles on Epic's timer, no longer than the warmup.
+    if (WaitingNpcs.Num() > 0 && CanActivateBotsBrain())
+    {
+        StartWaitingBotBrains();
+        return;
+    }
     static UClass* const BotControllerClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaAIBotController");
     const ptrdiff_t Offset = Natives::UFortServerBotManagerAthena_CanActivateBotsBrainOffset;
     if (!BotControllerClass || !Natives::AFortAthenaAIBotController_StartBehaviorTree || Offset <= 0 || CanActivateBotsBrain() || !FCoreAthenaBotManager::HasNativePlayerBots())
@@ -133,9 +355,13 @@ void UFortServerBotManagerAthena::CheckForBotBrainActivation()
         return;
     }
     *(reinterpret_cast<uint8_t*>(this) + Offset) = 1;
-    UProperty* const BrainProperty = AAIController::StaticClass() ? AAIController::StaticClass()->FindPropertyByName(FName(L"BrainComponent", FNAME_Find)) : nullptr;
+    WaitingNpcs.Empty();
     int32_t Bots = 0;
     int32_t Running = 0;
+    AFortGameModeAthena* const GameMode = CachedGameMode;
+    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
+    AFortGameStateAthena* const GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    const bool bWarmup = GameState && GameState->GamePhase <= EAthenaGamePhase::GetWarmup();
     for (AActor* Actor : UGameplayStatics::GetAllActorsOfClass(reinterpret_cast<UObject*>(this), BotControllerClass))
     {
         AController* const Controller = Cast<AController>(reinterpret_cast<UObject*>(Actor));
@@ -144,26 +370,66 @@ void UFortServerBotManagerAthena::CheckForBotBrainActivation()
             continue;
         }
         ++Bots;
-        reinterpret_cast<AFortAthenaAIBotController*>(Actor)->RunBehaviorTree(nullptr);
-        UObject* const Brain = BrainProperty ? *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(Actor) + BrainProperty->GetOffset_ForInternal()) : nullptr;
-        UFunction* const IsRunning = Brain ? Brain->FindFunction(FName(L"IsRunning")) : nullptr;
-        Reflection::FParams Params(IsRunning, true);
-        Running += IsRunning && Params.Call(Brain) && Params.Take<bool>(L"ReturnValue") ? 1 : 0;
+        AFortAthenaAIBotController* const BotController = reinterpret_cast<AFortAthenaAIBotController*>(Actor);
+        UActorComponent* const Patrolling = BotController->GetNpcPatrollingComponent();
+        int32_t FarPoints = 0;
+        if (Patrolling)
+        {
+            UObject* const* const Path = MemberOf<UObject*>(reinterpret_cast<UObject*>(Patrolling), L"PatrolPath");
+            const TArray<AActor*>* const Points = Path ? MemberOf<TArray<AActor*>>(*Path, L"PatrolPoints") : nullptr;
+            FarPoints = Points ? UAthenaNavSystem::RegisterPatrolPathNavigationInvokers(*Points) : 0;
+        }
+        if (Patrolling && bWarmup && !IsNpcReady(Controller))
+        {
+            FWaitingNpc Npc;
+            Npc.Controller = BotController;
+            Npc.FarPoints = FarPoints;
+            WaitingNpcs.Add(Npc);
+            continue;
+        }
+        Running += StartBotBrain(BotController, Patrolling, FarPoints) ? 1 : 0;
     }
-    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s activates its bots' brains: %d of %d behavior trees running"), *GetName(), Running, Bots);
-    AFortGameModeAthena* const GameMode = CachedGameMode;
-    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s activates its bots' brains: %d of %d behavior trees running, %d henchmen wait for the navmesh around them"), *GetName(), Running, Bots, WaitingNpcs.Num());
+    if (WaitingNpcs.Num() > 0)
+    {
+        World->GetTimerManager().SetTimer(CheckBotReadyTimerHandle, FTimerDelegate::CreateUObject(this, &UFortServerBotManagerAthena::StartWaitingBotBrains), 1.0f, true);
+    }
     UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale navigation: %s"), *UAthenaNavSystem::DescribeNavigationData(World));
 #endif
+}
+
+void UFortServerBotManagerAthena::CacheAIPopulationTracker(const UWorld* World)
+{
+#if WITH_SERVER_CODE
+    if (!Member_CachedAIPopulationTracker.IsAvailable() || !UAthenaAISystem::HasAIPopulationTracker() || CachedAIPopulationTracker)
+    {
+        return;
+    }
+    if (UAthenaAISystem* const AISystem = UAthenaAISystem::Get(World))
+    {
+        CachedAIPopulationTracker = static_cast<UObject*>(AISystem->AIPopulationTracker);
+    }
+    if (!CachedAIPopulationTracker)
+    {
+        UE_LOG(LogAthenaBots, Warning, TEXT("Battle Royale bots: the world's AI system has no AIPopulationTracker for %s"), *GetName());
+    }
+#endif
+}
+
+const TStructArray<FFortServerBotInfo>* UFortServerBotManagerAthena::GetPlayerBots() const
+{
+    const ptrdiff_t Offset = Natives::UFortServerBotManagerAthena_PlayerBotsOffset;
+    const UObject* const Owner = Member_CachedAIPopulationTracker.IsAvailable() ? static_cast<UObject*>(CachedAIPopulationTracker) : reinterpret_cast<const UObject*>(this);
+    return Offset > 0 && Owner && FFortServerBotInfo::StaticStruct() ? reinterpret_cast<const TStructArray<FFortServerBotInfo>*>(reinterpret_cast<const uint8_t*>(Owner) + Offset) : nullptr;
 }
 
 void UFortServerBotManagerAthena::SetPlayerBotsRestartLeft()
 {
 #if WITH_SERVER_CODE
     AFortAthenaMutator_Bots* const BotMutator = IsAvailable() ? static_cast<AFortAthenaMutator_Bots*>(CachedBotMutator) : nullptr;
-    const ptrdiff_t PlayerBotsOffset = Natives::UFortServerBotManagerAthena_PlayerBotsOffset;
+    const TStructArray<FFortServerBotInfo>* const ManagedBots = GetPlayerBots();
     const ptrdiff_t RestartLeftOffset = Natives::UFortServerBotManagerAthena_PlayerBotsRestartLeftOffset;
-    if (!BotMutator || !BotMutator->bSpawnInAir || PlayerBotsOffset <= 0 || RestartLeftOffset <= 0 || !FCoreAthenaBotManager::HasNativePlayerBots())
+    if (!BotMutator || !BotMutator->bSpawnInAir || !ManagedBots || RestartLeftOffset <= 0 || !FCoreAthenaBotManager::HasNativePlayerBots())
     {
         return;
     }
@@ -180,7 +446,7 @@ void UFortServerBotManagerAthena::SetPlayerBotsRestartLeft()
             Volumes += Entry.POIVolume && Entry.POIVolume->RestoreActorBounds() ? 1 : 0;
         }
     }
-    const TStructArray<FFortServerBotInfo>& PlayerBots = *reinterpret_cast<const TStructArray<FFortServerBotInfo>*>(reinterpret_cast<const uint8_t*>(this) + PlayerBotsOffset);
+    const TStructArray<FFortServerBotInfo>& PlayerBots = *ManagedBots;
     TStructArray<FFortServerBotInfo>& PlayerBotsRestartLeft = *reinterpret_cast<TStructArray<FFortServerBotInfo>*>(reinterpret_cast<uint8_t*>(this) + RestartLeftOffset);
     PlayerBotsRestartLeft.Empty();
     TArray<AActor*> Bots;
@@ -198,35 +464,6 @@ void UFortServerBotManagerAthena::SetPlayerBotsRestartLeft()
     const int32_t SquadMembers = GameState ? GameState->AddBotsToSquads(Bots) : 0;
     UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s spawns its bots in the air: %d of %d bots wait for the players' restart to leave the warmup island (%d in their squad's map, %d POI volumes to land at)"),
         *reinterpret_cast<UObject*>(BotMutator)->GetName(), PlayerBotsRestartLeft.Num(), PlayerBots.Num(), SquadMembers, Volumes);
-#endif
-}
-
-bool UFortServerBotManagerAthena::ScheduleThankBusDriver(AActor* Bot)
-{
-#if WITH_SERVER_CODE
-    UFunction* const ThankBusDriver = AFortAthenaAIBotController::FindStaticFunction_ThankBusDriver();
-    AFortGameModeAthena* const GameMode = IsAvailable() ? static_cast<AFortGameModeAthena*>(CachedGameMode) : nullptr;
-    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
-    if (!ThankBusDriver || !World || !Member_ThankBusDriverProbability.IsAvailable() || !Member_ThankBusDriverMinTime.IsAvailable() || !Member_ThankBusDriverMaxTime.IsAvailable()
-        || FMath::FRand() >= GetMember_ThankBusDriverProbability().GetValueAtLevel(0.0f))
-    {
-        return false;
-    }
-    const float MinTime = GetMember_ThankBusDriverMinTime().GetValueAtLevel(0.0f);
-    const float MaxTime = GetMember_ThankBusDriverMaxTime().GetValueAtLevel(0.0f);
-    const float Delay = MinTime + FMath::Max(MaxTime - MinTime, 0.0f) * FMath::FRand();
-    const TWeakObjectPtr<AActor> WeakBot(Bot);
-    FTimerHandle Handle;
-    World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakBot, ThankBusDriver]()
-    {
-        if (AActor* const Thankful = WeakBot.Get())
-        {
-            Reflection::FParams(ThankBusDriver, true).Call(reinterpret_cast<UObject*>(Thankful));
-        }
-    }), FMath::Max(Delay, 0.1f), false);
-    return true;
-#else
-    return false;
 #endif
 }
 
@@ -392,7 +629,9 @@ void UFortServerBotManagerAthena::AssignBotUniqueId(AFortAthenaAIBotController* 
 
 // Whether Core's forced bots fill a match that has no more places than its teams (Team Rumble's 2 teams of 20 for 40
 // players, 50v50, Teams of 20), so the players' teams need bots too. Epic's playlists with bots (solo, duos, squads)
-// have 100 teams for 100 players.
+// have 100 teams for 100 players. Marvel Knockout as well, whose teams are one squad each (16 teams of 2 for 32 players): its
+// bracket has no place for a 17th team, so the bot that a player without a teammate leaves over sat the match out. And Marvel
+// Takeover, whose 2 teams may each hold all 16 players: the build's team step put every bot on one team.
 static bool FillsPlayersTeams(const UFortServerBotManagerAthena* Manager)
 {
 #if WITH_SERVER_CODE
@@ -400,7 +639,8 @@ static bool FillsPlayersTeams(const UFortServerBotManagerAthena* Manager)
     AFortGameStateAthena* const GameState = BotMutator && BotMutator->IsForced() ? static_cast<AFortGameStateAthena*>(Manager->CachedGameState) : nullptr;
     UFortPlaylistAthena* const Playlist = GameState && AFortGameStateAthena::HasCurrentPlaylist() ? GameState->GetCurrentPlaylist() : nullptr;
     return Playlist && UFortPlaylistAthena::HasTeamSizes() && AFortPlayerStateAthena::HasSquadId() && AFortTeamInfo::HasTeamMembers() && Playlist->MaxTeamCount > 1
-        && Playlist->MaxTeamSize > Playlist->MaxSquadSize && Playlist->MaxTeamCount * Playlist->MaxTeamSize <= Playlist->MaxPlayers && Finder::ResolveBotTeamLive();
+        && (Playlist->MaxTeamSize > Playlist->MaxSquadSize || AFortAthenaMutator_CobaltHighTower::GetCurrent(GameState)) && (Playlist->MaxTeamCount * Playlist->MaxTeamSize <= Playlist->MaxPlayers || AFortAthenaMutator_Hydrogen::GetCurrent(GameState))
+        && Finder::ResolveBotTeamLive();
 #else
     return false;
 #endif
@@ -419,9 +659,16 @@ void UFortServerBotManagerAthena::PickNextBotTeam()
     const int32_t FirstTeam = EFortTeam::GetHumanPvP_Team1();
     // The places kept for the match's players, those still loading in included.
     TMap<uint8_t, int32_t> Reserved;
+    // Where a team is one squad, a player without Fill keeps the team to their party.
+    const FCoreAthenaBotManager* const FillManager = Playlist->MaxTeamSize <= Playlist->MaxSquadSize ? FCoreAthenaBotManager::Get() : nullptr;
+    TSet<uint8_t> KeptTeams;
     for (const auto& [Team, Id] : GameMode->GetTeamReservations())
     {
         ++Reserved.FindOrAdd(Team);
+        if (FillManager && !FillManager->IsFillPlayer(Id))
+        {
+            KeptTeams.Add(Team);
+        }
     }
     AFortTeamInfo* NextTeam = nullptr;
     int32_t NextTeamSize = 0;
@@ -432,7 +679,7 @@ void UFortServerBotManagerAthena::PickNextBotTeam()
         AFortTeamInfo* const Team = reinterpret_cast<AFortTeamInfo*>(Actor);
         const uint8_t TeamNumber = static_cast<uint8_t>(Team->Team);
         const TArray<AController*>& Members = Team->TeamMembers;
-        if (TeamNumber < FirstTeam || TeamNumber >= FirstTeam + Playlist->MaxTeamCount || Members.Num() >= Playlist->MaxTeamSize)
+        if (TeamNumber < FirstTeam || TeamNumber >= FirstTeam + Playlist->MaxTeamCount || Members.Num() >= Playlist->MaxTeamSize || KeptTeams.Contains(TeamNumber))
         {
             continue;
         }
@@ -523,9 +770,19 @@ void UFortServerBotManagerAthena::PickNextBotTeam()
 // (0x...F08FF40) again, and its team step (0x...F07D0E0) takes the manager's last bot team or, when that team is full,
 // a new one from the game mode (picker 0x...F089010, 0x...EF9F1B0). The dead bot still counts in its own team, so its
 // respawn moved it to a fresh team (Knockout: squads 4 to 19 spread over teams 20 to 36, outside every fight and not
-// among the losers, CoreV2 #1075, #1081). Best guess at Epic's behaviour: a respawned bot keeps its team and squad, as a
+// among the losers, CoreV2 #1075, #1081). 12.61's team step (UAthenaAIServicePlayerBots::AssignTeamAndSquad in 21.40,
+// +0x1A28320, picker +0x1A348A0) takes, with the last bot team full, the first team of the game mode's list under
+// MaxTeamSize: any team when the playlist has bAllowBotsInHumanTeams and bIsLargeTeamGame, else through PickTeam
+// (+0x19474D0) the first one without a human (12.61 Fritter: team 5, past the playlist's MaxTeamCount 2). Best guess
+// at Epic's behaviour: a respawned bot keeps its team and squad, as a
 // player does. The team step runs after this call returns, so its placement is undone on the next tick through the
 // build's own PlaceBotOnTeam.
+// The counts follow both moves: a bot the playlist brings back never left AliveBots or its team's count (its death's
+// OnAgentDied skips OnAgentGameOver while RespawnAfterDeathTimerHandle runs, see AFortAthenaAIBotController::
+// OnPossesedPawnDied), and 12.61's PlaceBotOnTeam goes through AFortGameModeZone::ChangeTeam (+0x1E6F680), whose
+// PreTeamChange (+0x1949820: RemoveFromAliveBots(.., bIsTeamSwitching true), +0x194D860) and PostTeamChange (+0x19491D0:
+// AddToAliveBots, +0x1922F70) move the bot's count between the teams. So the build's step to a fresh team counts that
+// team in TeamsLeft for the tick it holds the bot, and the move back here takes it off again: no team is left over.
 static void KeepTeamAfterRespawn(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState, AFortPlayerStateAthena* State)
 {
     AFortTeamInfo* const Team = State->PlayerTeam;
@@ -560,12 +817,128 @@ static void KeepTeamAfterRespawn(AFortGameModeAthena* GameMode, AFortGameStateAt
         static int32_t Logged = 0;
         if (Logged++ < 8)
         {
+            // A fresh team from the game mode's picker can be past EFortTeam's named values (12.61 Playlist_Fritter_40 and
+            // 12.21 Playlist_Rumble_Op logged an empty name), so the team's number goes with its name.
+            const auto TeamText = [](const AFortTeamInfo* Team)
+            {
+                if (!Team)
+                {
+                    return FString(TEXT("no team"));
+                }
+                const uint8_t TeamValue = static_cast<uint8_t>(Team->Team);
+                const FString Name = EFortTeam{ TeamValue }.ToString();
+                return Name.IsEmpty() ? FString::Printf(TEXT("team %d"), static_cast<int32_t>(TeamValue)) : FString::Printf(TEXT("%s (team %d)"), *Name, static_cast<int32_t>(TeamValue));
+            };
             UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s respawned and stays on %s, squad %d (the respawn's team step gave it %s)"), *DeferredState->GetPlayerName(),
-                *EFortTeam{ static_cast<uint8_t>(OldTeam->Team) }.ToString(), static_cast<int32_t>(SquadId),
-                NewTeam ? *EFortTeam{ static_cast<uint8_t>(NewTeam->Team) }.ToString() : TEXT("no team"));
+                *TeamText(OldTeam), static_cast<int32_t>(SquadId), *TeamText(NewTeam));
         }
     }));
 }
+
+#if WITH_SERVER_CODE
+// The squad of the players on a team: 0 with none, or with more than one (Team Rumble's teams hold many).
+static uint8_t GetPlayersOnlySquad(const AFortGameStateAthena* GameState, uint8_t TeamIndex)
+{
+    uint8_t Squad = 0;
+    for (APlayerState* const PlayerState : static_cast<const TArray<APlayerState*>&>(GameState->PlayerArray))
+    {
+        AFortPlayerStateAthena* const State = Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(PlayerState));
+        if (!State || static_cast<uint8_t>(State->TeamIndex) != TeamIndex || static_cast<uint8_t>(State->SquadId) == 0
+            || !Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(State->GetOwner())))
+        {
+            continue;
+        }
+        if (Squad != 0 && Squad != static_cast<uint8_t>(State->SquadId))
+        {
+            return 0;
+        }
+        Squad = static_cast<uint8_t>(State->SquadId);
+    }
+    return Squad;
+}
+
+// A Decoy Grenade's copy of its thrower (12.x: B_Athena_DangerGrape's BeginPlay, SpawnBot then JoinTeam) and its marker
+// (CoreV2 #1063, #1169). The copy isn't a participant: BP_Pawn_DangerGrape's AIControllerClass is
+// BP_PhoebeController_NonParticipant (13.00's data; 12.41 spawns the same controller), so it gets no squad (12.40
+// 0x19C0080) and JoinTeam (0x19D1EE0) changes only its team.
+// The clients' marker goes to each player state of the PlayerArray with the local player's team and SquadId (12.40
+// 0x191E060, UAthenaIndicatorPlayersCache 0x259E7E0), whatever the squad map holds, but that list is only built again when
+// a game member is added or removed, or the local player's own state changes. So the copy takes its team's SquadId, and
+// an item for the clients alone has them look at it. It must not be in the server's team map: the check whether a
+// player's team is out (0x19D1D50) counts everyone there who stands, so a solo player would be knocked down while the
+// copy is up. Epic's own writer isn't in the build. AI on no player's team (henchmen, bosses) is left alone.
+static void MarkDecoyForTeam(AFortGameStateAthena* GameState, AFortPlayerStateAthena* State)
+{
+    UWorld* const World = GameState->GetWorld();
+    if (!World || !AFortPlayerStateAthena::HasSquadId() || !AFortGameStateAthena::HasGameMemberInfoArray())
+    {
+        return;
+    }
+    // The Blueprint's JoinTeam comes right after SpawnBot returns.
+    const TWeakObjectPtr<AFortGameStateAthena> WeakGameState(GameState);
+    const TWeakObjectPtr<AFortPlayerStateAthena> WeakState(State);
+    World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakGameState, WeakState]
+    {
+        AFortGameStateAthena* const DeferredGameState = WeakGameState.Get();
+        AFortPlayerStateAthena* const DeferredState = WeakState.Get();
+        UWorld* const DeferredWorld = DeferredGameState ? DeferredGameState->GetWorld() : nullptr;
+        // A Marauder has its squad from its mutator.
+        if (!DeferredWorld || !DeferredState || static_cast<uint8_t>(DeferredState->SquadId) != 0)
+        {
+            return;
+        }
+        const uint8_t Squad = GetPlayersOnlySquad(DeferredGameState, static_cast<uint8_t>(DeferredState->TeamIndex));
+        if (Squad == 0)
+        {
+            return;
+        }
+        DeferredState->SquadId = Squad;
+        DeferredState->ForceNetUpdate();
+        // The item after the SquadId: a client that has the item first builds its list without the marker, and nothing
+        // has it build it again.
+        FTimerHandle Handle;
+        DeferredWorld->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateLambda([WeakGameState, WeakState]
+        {
+            AFortGameStateAthena* const MarkedGameState = WeakGameState.Get();
+            AFortPlayerStateAthena* const MarkedState = WeakState.Get();
+            if (MarkedGameState && MarkedState)
+            {
+                MarkedGameState->AddPlayerStateIndicatorToGameMemberInfo(MarkedState);
+                UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s is marked for squad %d"), *MarkedState->GetPlayerName(), static_cast<int32_t>(static_cast<uint8_t>(MarkedState->SquadId)));
+            }
+        }), 0.5f, false);
+    }));
+}
+#endif
+
+bool UFortServerBotManagerAthena::IsNonParticipant(const UObject* Controller)
+{
+    UClass* const BotClass = AFortAthenaAIBotController::StaticClass();
+    return Controller && BotClass && Controller->IsA(BotClass) && !reinterpret_cast<const AFortAthenaAIBotController*>(Controller)->IsAnAthenaGameParticipant();
+}
+
+#if WITH_SERVER_CODE
+// A bot of a match whose bots fill the players' teams, once it is on its team.
+static void ShowBotToTeam(AFortGameModeAthena* GameMode, AFortGameStateAthena* GameState, AFortPlayerStateAthena* State)
+{
+    AFortTeamInfo* const Team = State->PlayerTeam;
+    // The team's AddToTeam (0x17AF4C0) leaves a bot out of its AFortTeamPrivateInfo (bIsABot), where the clients read
+    // their squadmates' health.
+    if (AFortTeamPrivateInfo* const TeamPrivate = AFortPlayerState::HasPlayerTeamPrivate() ? static_cast<AFortTeamPrivateInfo*>(State->PlayerTeamPrivate) : nullptr)
+    {
+        TeamPrivate->AddPlayerState(State);
+    }
+    // The clients' squad list, in the warmup already (a respawn's death leaves the bot in it, so the add finds it there).
+    GameState->AddPlayerStateToGameMemberInfo(State);
+    static int32_t Logged = 0;
+    if (Logged < 4 || !Team)
+    {
+        ++Logged;
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s %s (squad %d)%s"), *State->GetPlayerName(), *(Team ? L"joins " + EFortTeam{ static_cast<uint8_t>(Team->Team) }.ToString() : FString(L"has no team")),
+            static_cast<int32_t>(static_cast<uint8_t>(State->SquadId)), *GameMode->DescribeTeamXPlayersLeft());
+    }
+}
+#endif
 
 void UFortServerBotManagerAthena::OnBotConfigured(AFortAthenaAIBotController* Bot)
 {
@@ -584,15 +957,23 @@ void UFortServerBotManagerAthena::OnBotConfigured(AFortAthenaAIBotController* Bo
     KeepTeamAfterRespawn(GameMode, static_cast<AFortGameStateAthena*>(CachedGameState), State);
     if (!FillsPlayersTeams(this))
     {
-        // A bot spawned once the match is on (a Decoy Grenade's copy of its thrower, B_Athena_DangerGrape's BeginPlay:
-        // SpawnBot; a Bot Grenade's; a respawn) never boards, so Core's PlaceBotsInAircraft never makes it a game member.
+        // A bot spawned once the match is on (a Bot Grenade's; a respawn) never boards, so Core's PlaceBotsInAircraft
+        // never makes it a game member.
         // The clients' team and squad maps come only from GameMemberInfoArray (12.10 NotifyGameMemberAdded 0x1879840,
         // whose +0x1668 broadcast the HUD's player indicator layer binds at 0x49F99D0 to rebuild its teammates'
-        // markers), so a decoy PlaceBotOnTeam (0x18305C0) put on its thrower's team had no marker above its head
-        // (CoreV2 #1063). Best guess at Epic's site: the bot's placement, as Core's players get theirs when placed.
+        // markers), so a bot PlaceBotOnTeam (0x18305C0) put on a player's team had no marker above its head. Best guess
+        // at Epic's site: the bot's placement, as Core's players get theirs when placed.
+        // AI that isn't one of the match's players (bIsAnAthenaGameParticipant false in its controller's defaults:
+        // BP_PhoebeController_NonParticipant, 12.x's henchmen, bosses and Decoy Grenade copies; 11.30's stormtroopers)
+        // isn't a member: it doesn't board (AFortGameStateAthena::PlaceBotsInAircraft).
         AFortGameStateAthena* const GameState = static_cast<AFortGameStateAthena*>(CachedGameState);
         if (!GameState || GameState->GamePhase <= EAthenaGamePhase::GetWarmup())
         {
+            return;
+        }
+        if (!Bot->IsAnAthenaGameParticipant())
+        {
+            MarkDecoyForTeam(GameState, State);
             return;
         }
         UWorld* const World = AFortPlayerStateAthena::HasSquadId() && static_cast<uint8_t>(State->SquadId) == 0 ? GameState->GetWorld() : nullptr;
@@ -622,22 +1003,7 @@ void UFortServerBotManagerAthena::OnBotConfigured(AFortAthenaAIBotController* Bo
         }));
         return;
     }
-    AFortTeamInfo* const Team = State->PlayerTeam;
-    // The team's AddToTeam (0x17AF4C0) leaves a bot out of its AFortTeamPrivateInfo (bIsABot), where the clients read
-    // their squadmates' health.
-    if (AFortTeamPrivateInfo* const TeamPrivate = AFortPlayerState::HasPlayerTeamPrivate() ? static_cast<AFortTeamPrivateInfo*>(State->PlayerTeamPrivate) : nullptr)
-    {
-        TeamPrivate->AddPlayerState(State);
-    }
-    // The clients' squad list, in the warmup already and again after a respawn (a death takes the bot out of it).
-    static_cast<AFortGameStateAthena*>(CachedGameState)->AddPlayerStateToGameMemberInfo(State);
-    static int32_t Logged = 0;
-    if (Logged < 4 || !Team)
-    {
-        ++Logged;
-        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s %s (squad %d)%s"), *State->GetPlayerName(), *(Team ? L"joins " + EFortTeam{ static_cast<uint8_t>(Team->Team) }.ToString() : FString(L"has no team")),
-            static_cast<int32_t>(static_cast<uint8_t>(State->SquadId)), *GameMode->DescribeTeamXPlayersLeft());
-    }
+    ShowBotToTeam(GameMode, static_cast<AFortGameStateAthena*>(CachedGameState), State);
     PickNextBotTeam();
 #endif
 }
@@ -671,8 +1037,9 @@ void UFortServerBotManagerAthena::HookGetBotNameCall(uint8_t* Call, bool bTakesA
     Hooks::RedirectCall(L"UFortServerBotManagerAthena::GetBotName", Call, bTakesAccountId ? reinterpret_cast<void*>(&GetBotNameAndAccountIdCall) : reinterpret_cast<void*>(&GetBotNameCall));
 }
 
-// The storm circle the drop keeps to on a playlist with bAircraftDropOnlyWithinSafeZone (Core's name); false on any
-// other, or before the circle is set. Both picks above keep to it when it has places inside.
+// The storm circle the drop keeps to on a playlist with bAircraftDropOnlyWithinSafeZone, or with limited lives and a storm
+// that starts with the bus (Core's name); false on any other, or before the circle is set. Both picks above keep to it when
+// it has places inside.
 static bool GetBusDropZone(const UFortServerBotManagerAthena* Manager, FVector& OutCenter, float& OutRadius)
 {
 #if WITH_SERVER_CODE
@@ -681,11 +1048,23 @@ static bool GetBusDropZone(const UFortServerBotManagerAthena* Manager, FVector& 
     // evaluator pick without POI places (0x13C35A0) is a random foundation of the whole island.
     AFortGameStateAthena* const GameState = UFortServerBotManagerAthena::HasCachedGameState() ? static_cast<AFortGameStateAthena*>(Manager->CachedGameState) : nullptr;
     UFortPlaylistAthena* const Playlist = GameState ? GameState->GetCurrentPlaylist() : nullptr;
-    AFortSafeZoneIndicator* const Zone = Playlist && Playlist->bAircraftDropOnlyWithinSafeZone && AFortGameStateAthena::HasSafeZoneIndicator()
+    // Marvel Standoff (14.10) has limited lives and its storm starts with the bus (ESafeZoneStartUp::StartsWithAirCraft, 2):
+    // the first circle is 1000 m as the bots board and closes to 500 m at about a bot's running speed, so bots that dropped
+    // further out died in it and lost a life each. Epic had no player bots there (its Default.Phoebe.Enable is 0): Core's
+    // drop keeps to the circle the first one closes to.
+    const bool bStormWithBus = Playlist && UFortPlaylistAthena::HasSafeZoneStartUp() && Playlist->SafeZoneStartUp == 2
+        && AFortSafeZoneIndicator::HasNextCenter() && AFortAthenaMutator_BasicLimitedLives::GetCurrent(GameState->GetWorld());
+    AFortSafeZoneIndicator* const Zone = Playlist && (Playlist->bAircraftDropOnlyWithinSafeZone || bStormWithBus) && AFortGameStateAthena::HasSafeZoneIndicator()
         ? static_cast<AFortSafeZoneIndicator*>(GameState->SafeZoneIndicator) : nullptr;
     if (!Zone || Zone->Radius <= 0.0f)
     {
         return false;
+    }
+    if (bStormWithBus && !Playlist->bAircraftDropOnlyWithinSafeZone && Zone->NextRadius > 0.0f)
+    {
+        OutCenter = Zone->NextCenter;
+        OutRadius = Zone->NextRadius;
+        return true;
     }
     OutCenter = Zone->GetSafeZoneCenter();
     OutRadius = Zone->Radius;
@@ -834,13 +1213,14 @@ static void GetShapedPOIVolumes(const UFortServerBotManagerAthena* Manager, TArr
 // Whether the build's bus drop setup (Finder::ResolveBusDropPOILocationsLive, 12.00+) will run Entry's
 // FindLocationsAroundPOIQuery over Volume: the query is loaded (loaded here) and the volume is placed by its own root
 // component (Epic's brush, from the server-assets pak).
-static bool CanSampleLocationsAroundPOI(FBattleBusPOI& Entry, AFortPoiVolume* Volume)
+static bool CanSampleLocationsAroundPOI(UFortServerBotManagerAthena* Manager, FBattleBusPOI& Entry, AFortPoiVolume* Volume)
 {
 #if WITH_SERVER_CODE
     // The query's context (UFortQueryContext_BotPOIVolume, 12.10 0x17ABF30) and OnEQSFinished's fallback place are the
     // volume's actor location, the world origin without a root component: the client cook strips it (FortPoiVolume.cpp),
     // the server-assets pak (Apollo_LocationVolumes) keeps Epic's brush as the root.
-    if (!Volume || !reinterpret_cast<AActor*>(Volume)->RootComponent || !FBattleBusPOI::HasFindLocationsAroundPOIQuery() || !Finder::ResolveBusDropPOILocationsLive())
+    if (!Volume || !reinterpret_cast<AActor*>(Volume)->RootComponent || (!FBattleBusPOI::HasFindLocationsAroundPOIQuery() && !UFortServerBotManagerAthena::HasFindLocationsAroundPOIQuery())
+        || !Finder::ResolveBusDropPOILocationsLive())
     {
         return false;
     }
@@ -848,13 +1228,92 @@ static bool CanSampleLocationsAroundPOI(FBattleBusPOI& Entry, AFortPoiVolume* Vo
     // with the manager's volume registration, which is missing too (no write to CachedValidPOIVolumeLocations in 12.10's
     // bot code but the destructor 0x1906620 and EndPlay's reset 0x190FEA0).
     // Loaded here, before the setup runs.
-    return Entry.GetMember_FindLocationsAroundPOIQuery().LoadSynchronous() != nullptr;
+    return (FBattleBusPOI::HasFindLocationsAroundPOIQuery() ? Entry.GetMember_FindLocationsAroundPOIQuery() : Manager->GetMember_FindLocationsAroundPOIQuery()).LoadSynchronous() != nullptr;
 #else
     return false;
 #endif
 }
 
-// The places CacheBusDropPOIs gives a POI volume (its foundations, at least MinPlaces of them) as a
+// The top of what stands at X, Y in Box, where a bot gliding there lands. False with nothing there, or under water: a water
+// body doesn't block the trace, which goes on to its bed.
+static bool FindDropGround(UFortServerBotManagerAthena* Manager, const FBox& Box, float X, float Y, uint8_t WaterTraceType, FVector& OutGround)
+{
+#if WITH_SERVER_CODE
+    UObject* const World = reinterpret_cast<UObject*>(static_cast<AFortGameModeAthena*>(Manager->CachedGameMode));
+    const FVector Top(X, Y, Box.Max.Z);
+    const FVector Bottom(X, Y, Box.Min.Z);
+    FVector Ground;
+    FVector Surface;
+    if (!UKismetSystemLibrary::LineTraceSingle(World, Top, Bottom, 0, false, false, Ground)
+        || (WaterTraceType != UCollisionProfile::TraceTypeQuery_MAX && UKismetSystemLibrary::LineTraceSingle(World, Top, Bottom, WaterTraceType, false, false, Surface)
+            && Surface.Z > Ground.Z + 1.0f))
+    {
+        return false;
+    }
+    // Not the hit's own X and Y: its rounding puts a point on Box's edge outside it.
+    OutGround = FVector(X, Y, Ground.Z);
+    return true;
+#else
+    return false;
+#endif
+}
+
+// The places EQS_Phoebe_FindLocationInPOI (every BP_PhoebeManager bus entry's FindLocationsAroundPOIQuery) looks at in
+// Box: its SimpleGrid around the volume, kept inside it by its volume test. 13.00+ only, whose manager is the native class
+// with the lists Core makes. The query itself can't run there: Epic's server has the island's navmesh as the lists are set
+// up (13.00 CachePointsOnNavMesh 0x1E33910 waits for it), Core's isn't there yet, not even a saved one, so the ground under
+// each point comes from a trace instead of the query's navmesh projection. All of it takes 70 to 90 ms, once, as the bots
+// mutator begins play (13.00, 26 POIs): before the first bot spawns. Where a level brought Epic's own mesh (14.40 with the
+// server assets' Apollo_Nav_Gameplay) it is there by now, and only the points on it are kept, as the query's projection
+// does: the trace also finds the crowns of Weeping Woods' giant trees, 15 to 19 m up, where Epic's mesh has nothing.
+static void AddPOIQueryGridLocations(UFortServerBotManagerAthena* Manager, const FBox& Box, uint8_t WaterTraceType, TArray<FVector>& OutLocations)
+{
+#if WITH_SERVER_CODE
+    if (reinterpret_cast<UObject*>(Manager)->GetClass() != UFortServerBotManagerAthena::StaticClass() || !UEnvQueryGenerator_SimpleGrid::IsAvailable())
+    {
+        return;
+    }
+    UEnvQuery* const Query = LoadObject<UEnvQuery>(nullptr, L"/Game/Athena/AI/Phoebe/EQS/EQS_Phoebe_FindLocationInPOI.EQS_Phoebe_FindLocationInPOI", nullptr, LOAD_NoWarn | LOAD_Quiet);
+    const TArray<UObject*> Options = Query ? Query->Options : TArray<UObject*>();
+    UEnvQueryOption* const Option = Options.Num() > 0 ? Cast<UEnvQueryOption>(Options[0]) : nullptr;
+    UEnvQueryGenerator_SimpleGrid* const Grid = Option ? Cast<UEnvQueryGenerator_SimpleGrid>(static_cast<UObject*>(Option->Generator)) : nullptr;
+    const float GridSize = Grid ? static_cast<float>(Grid->GridSize.DefaultValue) : 0.0f;
+    const float SpaceBetween = Grid ? static_cast<float>(Grid->SpaceBetween.DefaultValue) : 0.0f;
+    if (GridSize <= 0.0f || SpaceBetween <= 0.0f)
+    {
+        return;
+    }
+    // UEnvQueryGenerator_SimpleGrid::GenerateItems (UE 4.26).
+    const int32_t ItemCount = static_cast<int32_t>(GridSize * 2.0f / SpaceBetween) + 1;
+    const FVector Center((Box.Min.X + Box.Max.X) * 0.5f, (Box.Min.Y + Box.Max.Y) * 0.5f, 0.0f);
+    AFortGameModeAthena* const GameMode = Manager->CachedGameMode;
+    UWorld* const World = GameMode ? GameMode->GetWorld() : nullptr;
+    TArray<FVector> OnGround;
+    TArray<FVector> OnNavMesh;
+    for (int32_t X = 0; X < ItemCount; ++X)
+    {
+        for (int32_t Y = 0; Y < ItemCount; ++Y)
+        {
+            const FVector Point(Center.X - SpaceBetween * (X - ItemCount / 2), Center.Y - SpaceBetween * (Y - ItemCount / 2), 0.0f);
+            FVector Ground;
+            if (Point.X > Box.Min.X && Point.X < Box.Max.X && Point.Y > Box.Min.Y && Point.Y < Box.Max.Y
+                && FindDropGround(Manager, Box, Point.X, Point.Y, WaterTraceType, Ground))
+            {
+                OnGround.Add(Ground);
+                FVector Projected;
+                if (ProjectToBotNavMesh(World, Ground, Projected))
+                {
+                    OnNavMesh.Add(Projected);
+                }
+            }
+        }
+    }
+    // None on it: no navmesh yet (Core's own is made after the lists), or none in this volume.
+    OutLocations.Append(OnNavMesh.Num() > 0 ? OnNavMesh : OnGround);
+#endif
+}
+
+// The places CacheBusDropPOIs gives a POI volume (its query's grid on 13.00+, else its foundations; at least MinPlaces) as a
 // CachedValidPOIVolumeLocations entry. True when the volume has one, already or now. bLeaveToQuery adds the volume
 // without places, for the build's own FindLocationsAroundPOIQuery.
 static bool CachePOIVolumeLocations(UFortServerBotManagerAthena* Manager, AFortPoiVolume* Volume, bool bLeaveToQuery = false)
@@ -897,12 +1356,17 @@ static bool CachePOIVolumeLocations(UFortServerBotManagerAthena* Manager, AFortP
         return true;
     }
     TArray<FVector> Inside;
-    for (ABuildingFoundation* Foundation : Manager->GetMember_CachedBuildingFoundations())
+    const bool bNativeManager = reinterpret_cast<UObject*>(Manager)->GetClass() == UFortServerBotManagerAthena::StaticClass();
+    const uint8_t WaterTraceType = bNativeManager ? AFortAthenaMapInfo::GetWaterTraceType() : UCollisionProfile::TraceTypeQuery_MAX;
+    AddPOIQueryGridLocations(Manager, Box, WaterTraceType, Inside);
+    const int32_t FromGrid = Inside.Num();
+    for (ABuildingFoundation* Foundation : FromGrid >= MinPlaces ? TArray<ABuildingFoundation*>() : Manager->GetMember_CachedBuildingFoundations())
     {
         const FVector Location = Foundation ? reinterpret_cast<AActor*>(Foundation)->GetTransform().GetLocation() : FVector(0.0f, 0.0f, 0.0f);
-        if (Foundation && IsInsideBox(Box, Location))
+        FVector Place = Location;
+        if (Foundation && IsInsideBox(Box, Location) && (FromGrid == 0 || FindDropGround(Manager, Box, Location.X, Location.Y, WaterTraceType, Place)))
         {
-            Inside.Add(Location);
+            Inside.Add(Place);
         }
     }
     if (Inside.Num() == 0)
@@ -914,8 +1378,19 @@ static bool CachePOIVolumeLocations(UFortServerBotManagerAthena* Manager, AFortP
     {
         // Kept inside the box: a squad's followers find their leader's volume by the place (0x13BEE80).
         const FVector From = Inside[Index % Own];
-        Inside.Add(FVector(FMath::Clamp(From.X + (FMath::FRand() - 0.5f) * 3000.0f, Box.Min.X, Box.Max.X),
-            FMath::Clamp(From.Y + (FMath::FRand() - 0.5f) * 3000.0f, Box.Min.Y, Box.Max.Y), From.Z));
+        FVector Near(FMath::Clamp(From.X + (FMath::FRand() - 0.5f) * 3000.0f, Box.Min.X, Box.Max.X),
+            FMath::Clamp(From.Y + (FMath::FRand() - 0.5f) * 3000.0f, Box.Min.Y, Box.Max.Y), From.Z);
+        FVector Ground;
+        if (bNativeManager)
+        {
+            const bool bGround = FindDropGround(Manager, Box, Near.X, Near.Y, WaterTraceType, Ground);
+            if (!bGround && Index < MinPlaces * 8)
+            {
+                continue;
+            }
+            Near = bGround ? Ground : From;
+        }
+        Inside.Add(Near);
     }
     // Shuffled: the pick hands out a volume's places in order, and the EQS's came in no particular one.
     for (int32_t Index = Inside.Num() - 1; Index > 0; --Index)
@@ -932,6 +1407,279 @@ static bool CachePOIVolumeLocations(UFortServerBotManagerAthena* Manager, AFortP
     return true;
 #else
     return false;
+#endif
+}
+
+// Core's own, for a manager without Epic's POI lists. 10.40-12.61 cook BP_PhoebeManager into the client paks and
+// ServerBotManagerClass names it; 13.00 (CL-13649278) cooks it server-only: no package in the client paks, and
+// Athena_GameMode's ServerBotManagerClass is cooked as null, so the manager is the native class with empty
+// BattleBusTagQueryPOIList / SecondaryBattleBusTagQueryPOIList / OnGroundTagQueryPOIList, every bot's evaluator falls
+// back to a random foundation and, through the squad's drop marker, every bot of a squad to the first bot's (live 13.00
+// Solo 2026-12-21: all 99 at one foundation). Epic's lists aren't in the build, but their data is: each 12.61 entry is
+// IsEnabled = 1 x Phoebe_ManagerData row Phoebe.POI.<Name>.IsEnabled with POIFilterQuery ANY(the POI's location tag)
+// (Athena.Location.POI.<Name> in the primary list, Athena.Location.UnnamedPOI.<Name> in the secondary one, the on-ground
+// list as the primary one), and 13.00 still ships that curve table with its own rows (more POIs, the flooded ones 0).
+// So the lists are made from the world's POI volumes whose location tag has a row there, enabled now. The Blueprint paired
+// tag and row by hand, so a few names differ: such a tag takes the row its volume is named after, if no tag has that row
+// (13.00, 13.20: DurrrBurgerTruck for UnnamedPOI.DurrrBurger, ObstacleCourse for UnnamedPOI.SpyObstacleCourse), and
+// HayHillbilly the misspelled row 12.61's own entry pairs it with. The asset paths are BP_PhoebeManager's own references
+// (12.61), the only place they were kept.
+static void MakePOIListsFromManagerData(UFortServerBotManagerAthena* Manager)
+{
+#if WITH_SERVER_CODE
+    if (!UFortServerBotManagerAthena::HasBusDropPOIs() || !UFortServerBotManagerAthena::HasOnGroundPOIs() || !UFortServerBotManagerAthena::HasEnabledBusDropPOIs() || !FNavigationPOI::HasIsEnabled()
+        || reinterpret_cast<UObject*>(Manager)->GetClass() != UFortServerBotManagerAthena::StaticClass() || !Manager->CachedGameMode)
+    {
+        return;
+    }
+    TStructArray<FBattleBusPOI>& Primary = Manager->GetMember_BattleBusTagQueryPOIList();
+    TStructArray<FBattleBusPOI>& Secondary = Manager->GetMember_SecondaryBattleBusTagQueryPOIList();
+    TStructArray<FNavigationPOI>& OnGround = Manager->GetMember_OnGroundTagQueryPOIList();
+    if (Primary.Num() > 0 || Secondary.Num() > 0 || OnGround.Num() > 0)
+    {
+        return;
+    }
+    UCurveTable* const ManagerData = LoadObject<UCurveTable>(nullptr, L"/Game/Athena/AI/Phoebe/ManagerData/Phoebe_ManagerData.Phoebe_ManagerData");
+    if (!ManagerData)
+    {
+        UE_LOG(LogAthenaBots, Error, TEXT("Battle Royale bots: %s has no POI lists (its class ships none) and no Phoebe_ManagerData to make them from, so its bots drop at random foundations"), *Manager->GetName());
+        return;
+    }
+    if (UFortServerBotManagerAthena::HasUseAllBattleBusPOIsSquadRatio() && !static_cast<UCurveTable*>(Manager->GetMember_UseAllBattleBusPOIsSquadRatio().GetMember_Curve().CurveTable))
+    {
+        FScalableFloat& Ratio = Manager->GetMember_UseAllBattleBusPOIsSquadRatio();
+        const FName RatioRow(L"Phoebe.UseAllBattleBusPOIsSquadRatio", FNAME_Find);
+        if (!RatioRow.IsNone())
+        {
+            Ratio.Value = 1.0f;
+            Ratio.GetMember_Curve().CurveTable = ManagerData;
+            Ratio.GetMember_Curve().RowName = RatioRow;
+        }
+    }
+    UObject* const WeightChance = LoadObject<UObject>(nullptr, L"/Game/Athena/AI/Phoebe/FloatTables/Phoebe_SelectPOIToJumpChanceByDistance.Phoebe_SelectPOIToJumpChanceByDistance");
+    if (UFortServerBotManagerAthena::HasTagQueryWeightChance() && !static_cast<UObject*>(Manager->TagQueryWeightChance))
+    {
+        Manager->TagQueryWeightChance = WeightChance;
+    }
+    const FString PrimaryPrefix(L"Athena.Location.POI.");
+    const FString SecondaryPrefix(L"Athena.Location.UnnamedPOI.");
+    TArray<AFortPoiVolume*> Volumes;
+    GetShapedPOIVolumes(Manager, Volumes);
+    TArray<FName> UsedRows;
+    int32_t Disabled = 0;
+    // Whether the table has the row Phoebe.POI.<Name>.IsEnabled; adds the tag's entries where it is enabled.
+    // bUnusedRow: only a row no tag has yet.
+    const auto AddEntry = [&](const FGameplayTag& Tag, bool bPrimary, const FString& Name, bool bUnusedRow)
+    {
+        // Only a row the loaded table registered has its name in the name table.
+        const FName RowName(*(FString(L"Phoebe.POI.") + Name + L".IsEnabled"), FNAME_Find);
+        if (RowName.IsNone() || (bUnusedRow && UsedRows.Contains(RowName)))
+        {
+            return false;
+        }
+        TStructArray<FBattleBusPOI>& List = bPrimary ? Primary : Secondary;
+        FBattleBusPOI& Entry = List.AddDefaulted();
+        FScalableFloat& IsEnabled = Entry.GetMember_IsEnabled();
+        IsEnabled.Value = 1.0f;
+        IsEnabled.GetMember_Curve().CurveTable = ManagerData;
+        IsEnabled.GetMember_Curve().RowName = RowName;
+        float Enabled = 0.0f;
+        const bool bHasRow = IsEnabled.GetMember_Curve().Eval(0.0f, &Enabled, L"MakePOIListsFromManagerData");
+        if (bHasRow)
+        {
+            UsedRows.Add(RowName);
+        }
+        if (!bHasRow || Enabled <= 0.0f)
+        {
+            // A disabled entry is skipped by the build's pick but not by Core's caches (CacheBusDropPOIs), so it is
+            // left out.
+            List.RemoveAt(List.Num() - 1);
+            Disabled += bHasRow ? 1 : 0;
+            return bHasRow;
+        }
+        FGameplayTagContainer Tags{};
+        Tags.GameplayTags.Add(Tag);
+        Entry.GetMember_POIFilterQuery() = FGameplayTagQuery::MakeQuery_MatchAnyTags(Tags);
+        if (FBattleBusPOI::HasTagQueryWeightChance())
+        {
+            Entry.TagQueryWeightChance = WeightChance;
+        }
+        if (bPrimary)
+        {
+            FNavigationPOI& Place = OnGround.AddDefaulted();
+            Place.GetMember_IsEnabled().Value = 1.0f;
+            Place.GetMember_IsEnabled().GetMember_Curve().CurveTable = ManagerData;
+            Place.GetMember_IsEnabled().GetMember_Curve().RowName = RowName;
+            Place.GetMember_POIFilterQuery() = FGameplayTagQuery::MakeQuery_MatchAnyTags(Tags);
+        }
+        return true;
+    };
+    struct FTagWithoutRow
+    {
+        FGameplayTag Tag;
+        AFortPoiVolume* Volume;
+        bool bPrimary;
+        FString Leaf;
+    };
+    TArray<FTagWithoutRow> TagsWithoutRow;
+    TArray<FGameplayTag> Seen;
+    for (AFortPoiVolume* Volume : Volumes)
+    {
+        for (const FGameplayTag& Tag : Volume->GetMember_LocationTags().GameplayTags)
+        {
+            if (Seen.Contains(Tag))
+            {
+                continue;
+            }
+            Seen.Add(Tag);
+            const FString TagName = Tag.TagName.ToString();
+            const bool bPrimary = TagName.Find(*PrimaryPrefix) == 0;
+            if (!bPrimary && TagName.Find(*SecondaryPrefix) != 0)
+            {
+                continue;
+            }
+            // Athena.Location.POI.SpyBase.HQ -> Phoebe.POI.SpyBaseHQ.IsEnabled (12.61's row for that tag).
+            const FString Leaf = TagName.RightChop((bPrimary ? PrimaryPrefix : SecondaryPrefix).Len());
+            FString Name;
+            for (int32_t Index = 0; Index < Leaf.Len(); ++Index)
+            {
+                if ((*Leaf)[Index] != L'.')
+                {
+                    Name.AppendChar((*Leaf)[Index]);
+                }
+            }
+            if (!AddEntry(Tag, bPrimary, Name, false))
+            {
+                TagsWithoutRow.Add({ Tag, Volume, bPrimary, Name });
+            }
+        }
+    }
+    int32_t WithoutRow = 0;
+    const FString VolumeNamePrefix(L"Named_");
+    for (const FTagWithoutRow& Left : TagsWithoutRow)
+    {
+        // FortPoiVolume_7_UnNamed_DurrrBurgerTruck.
+        const FString VolumeName = Left.Volume->GetName();
+        const int32_t NameAt = VolumeName.Find(*VolumeNamePrefix);
+        const bool bAdded = (NameAt >= 0 && AddEntry(Left.Tag, Left.bPrimary, VolumeName.RightChop(NameAt + VolumeNamePrefix.Len()), true))
+            || (Left.Leaf == L"HayHillbilly" && AddEntry(Left.Tag, Left.bPrimary, FString(L"HayHillibilly"), true));
+        WithoutRow += bAdded ? 0 : 1;
+    }
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's class ships no POI lists (the build cooks BP_PhoebeManager server-only), so they are made from Phoebe_ManagerData's Phoebe.POI rows and the world's POI volumes: %d bus POI entries, %d secondary, %d on-ground (%d POI tags disabled now, %d without a row; jump chance curve %s)"),
+        *Manager->GetName(), Primary.Num(), Secondary.Num(), OnGround.Num(), Disabled, WithoutRow, WeightChance ? L"loaded" : L"missing");
+#endif
+}
+
+// The rest of BP_PhoebeManager's class defaults (12.61 export) that 13.00's native manager lacks and whose data the
+// build still ships: the Phoebe_ManagerData rows (Value as the Blueprint set it: 1 where it overrode the native
+// default, else the native Value), PhoebeNameDataAsset and Parent_Tree_C (the Blueprint's own references). Same gate as
+// MakePOIListsFromManagerData: only the native class (10.40-12.61 make BP_PhoebeManager_C) and only empty members.
+// Left out: rows whose native default already gives the Blueprint's value (SupplyDropStatusUpdateRate 5,
+// RemoveInvalidChestFromOctreeProbability 0, MovingLoot* 1/1/150, UseRegionalNameList 1, 13.00 ctor 0x1E27720);
+// BotItemDataTable (PhoebeItemData isn't in 13.00's paks), and with it UseCustomSupportedItemList, which on without a
+// table would make every item unsupported; ConstructionBuildingInfo (13.00 moved it to BP_AISpawnerComp_Construction_Phoebe,
+// whose OnSpawned 0x1C969F0 hands it to the bot); the special actor icons (the manager isn't replicated).
+static void MakeClassDefaultsFromManagerData(UFortServerBotManagerAthena* Manager)
+{
+#if WITH_SERVER_CODE
+    UObject* const Object = reinterpret_cast<UObject*>(Manager);
+    if (!Manager || Object->GetClass() != UFortServerBotManagerAthena::StaticClass())
+    {
+        return;
+    }
+    static TWeakObjectPtr<UFortServerBotManagerAthena> FilledFor;
+    if (FilledFor.Get() == Manager)
+    {
+        return;
+    }
+    FilledFor = TWeakObjectPtr<UFortServerBotManagerAthena>(Manager);
+
+    struct FManagerDataRow
+    {
+        FScalableFloat* Member;
+        const wchar_t* MemberName;
+        const wchar_t* RowName;
+        bool bValueOne;
+    };
+    TArray<FManagerDataRow> Rows;
+    if (UFortServerBotManagerAthena::HasThankBusDriverRows())
+    {
+        Rows.Add({ &Manager->GetMember_ThankBusDriverProbability(), L"ThankBusDriverProbability", L"Phoebe.ThankBusDriverProbability", false });
+        Rows.Add({ &Manager->GetMember_ThankBusDriverMinTime(), L"ThankBusDriverMinTime", L"Phoebe.ThankBusDriverMinTime", false });
+        Rows.Add({ &Manager->GetMember_ThankBusDriverMaxTime(), L"ThankBusDriverMaxTime", L"Phoebe.ThankBusDriverMaxTime", false });
+    }
+    if (UFortServerBotManagerAthena::HasMaxNumberOfBotsToSpawnAroundPlayer())
+    {
+        Rows.Add({ &Manager->GetMember_MaxNumberOfBotsToSpawnAroundPlayer(), L"MaxNumberOfBotsToSpawnAroundPlayer", L"Phoebe.MaxBotsSpawnAroundPlayer", true });
+    }
+    if (UFortServerBotManagerAthena::HasBotsUniqueIDUseValidAccountID())
+    {
+        Rows.Add({ &Manager->GetMember_BotsUniqueIDUseValidAccountID(), L"BotsUniqueIDUseValidAccountID", L"Phoebe.BotsUniqueIDUseValidAccountID", true });
+    }
+    UCurveTable* const ManagerData = Rows.Num() > 0 ? LoadObject<UCurveTable>(nullptr, L"/Game/Athena/AI/Phoebe/ManagerData/Phoebe_ManagerData.Phoebe_ManagerData") : nullptr;
+    for (const FManagerDataRow& Row : Rows)
+    {
+        FScalableFloat& Member = *Row.Member;
+        if (static_cast<UCurveTable*>(Member.GetMember_Curve().CurveTable))
+        {
+            continue;
+        }
+        // Only a row the loaded table registered has its name in the name table.
+        const FName RowName = ManagerData ? FName(Row.RowName, FNAME_Find) : FName();
+        const float NativeValue = Member.Value;
+        float RowValue = 0.0f;
+        if (!RowName.IsNone())
+        {
+            Member.GetMember_Curve().CurveTable = ManagerData;
+            Member.GetMember_Curve().RowName = RowName;
+        }
+        if (RowName.IsNone() || !Member.GetMember_Curve().Eval(0.0f, &RowValue, L"MakeClassDefaultsFromManagerData"))
+        {
+            Member.GetMember_Curve().CurveTable = nullptr;
+            Member.GetMember_Curve().RowName = FName();
+            UE_LOG(LogAthenaBots, Error, TEXT("Battle Royale bots: %s's class ships no %s (the build cooks BP_PhoebeManager server-only) and %s has no row %s, so it stays %g"),
+                *Manager->GetName(), Row.MemberName, ManagerData ? *ManagerData->GetName() : L"no Phoebe_ManagerData", Row.RowName, NativeValue);
+            continue;
+        }
+        if (Row.bValueOne)
+        {
+            Member.Value = 1.0f;
+        }
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's class ships no %s (the build cooks BP_PhoebeManager server-only), so it is %g x %s's row %s = %g (native %g)"),
+            *Manager->GetName(), Row.MemberName, Member.Value, *ManagerData->GetName(), Row.RowName, Member.GetValueAtLevel(0.0f), NativeValue);
+    }
+
+    if (UFortServerBotManagerAthena::HasBotNameDataAsset() && Manager->BotNameDataAsset.ToStringReference().IsNull())
+    {
+        static UClass* const NameDataClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaAIBotNameDataAsset");
+        UObject* const NameData = LoadObject<UObject>(nullptr, L"/Game/Athena/AI/Phoebe/Names/PhoebeNameDataAsset.PhoebeNameDataAsset");
+        if (NameData && NameDataClass && NameData->IsA(NameDataClass))
+        {
+            Manager->BotNameDataAsset.SetPath(NameData->GetPathName());
+            UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's class ships no BotNameDataAsset (the build cooks BP_PhoebeManager server-only), so it is %s (1 asset, the Blueprint's reference)"),
+                *Manager->GetName(), *NameData->GetPathName());
+        }
+        else
+        {
+            UE_LOG(LogAthenaBots, Error, TEXT("Battle Royale bots: %s's class ships no BotNameDataAsset and the build has no PhoebeNameDataAsset to give it, so its bots take Core's baked names"),
+                *Manager->GetName());
+        }
+    }
+
+    if (UFortServerBotManagerAthena::HasHarvestableActorClassList() && Manager->GetMember_HarvestableActorClassList().Num() == 0)
+    {
+        UClass* const Tree = LoadObject<UClass>(nullptr, L"/Game/Building/ActorBlueprints/Prop/Parent_Tree.Parent_Tree_C");
+        if (Tree)
+        {
+            Manager->GetMember_HarvestableActorClassList().Add(Tree);
+            UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s's class ships no HarvestableActorClassList (the build cooks BP_PhoebeManager server-only), so it is the Blueprint's %s (%d class)"),
+                *Manager->GetName(), *Tree->GetName(), Manager->GetMember_HarvestableActorClassList().Num());
+        }
+        else
+        {
+            UE_LOG(LogAthenaBots, Error, TEXT("Battle Royale bots: %s's class ships no HarvestableActorClassList and the build has no Parent_Tree_C to give it"), *Manager->GetName());
+        }
+    }
 #endif
 }
 
@@ -969,7 +1717,7 @@ static void CacheBusDropPOIs(UFortServerBotManagerAthena* Manager)
                 {
                     continue;
                 }
-                const bool bLeaveToQuery = CanSampleLocationsAroundPOI(Entry, Volume);
+                const bool bLeaveToQuery = CanSampleLocationsAroundPOI(Manager, Entry, Volume);
                 if (CachePOIVolumeLocations(Manager, Volume, bLeaveToQuery))
                 {
                     Valid.Add(Volume);
@@ -985,7 +1733,7 @@ static void CacheBusDropPOIs(UFortServerBotManagerAthena* Manager)
         Places += Entry.Locations.Num();
         Unplaced += Entry.Locations.Num() == 0 ? 1 : 0;
     }
-    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s drops its bots at %d of %d bus POI entries (%d POI volumes, %d places from their foundations, %d volumes left to the build's FindLocationsAroundPOIQuery)"),
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s drops its bots at %d of %d bus POI entries (%d POI volumes, %d places from their query grid or foundations, %d volumes left to the build's FindLocationsAroundPOIQuery)"),
         *Manager->GetName(), EntriesWithVolumes, Entries, Cached.Num(), Places, Unplaced);
 #endif
 }
@@ -1063,6 +1811,7 @@ void UFortServerBotManagerAthena::RefillBusDropCaches()
     if (HasBusDropCaches() && FCoreAthenaBotManager::HasNativePlayerBots())
     {
         CacheBusDropFoundations(this);
+        MakePOIListsFromManagerData(this);
         CacheBusDropPOIs(this);
         CacheOnGroundPOIs(this);
     }
@@ -1273,7 +2022,7 @@ bool UFortServerBotManagerAthena::RemoveLootActor(AActor* LootActor)
     {
         ++Logged;
         UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s leaves %s's loot octree (%s)"), *reinterpret_cast<UObject*>(LootActor)->GetName(), *GetName(),
-            reinterpret_cast<UObject*>(LootActor)->IsA(ABuildingContainer::StaticClass()) ? L"searched" : L"destroyed or moved");
+            reinterpret_cast<UObject*>(LootActor)->IsA(ABuildingContainer::StaticClass()) ? L"searched, killed or gone" : L"destroyed or moved");
     }
     return true;
 #else
@@ -1302,9 +2051,7 @@ static void BindLootActorDestroyed(UFortServerBotManagerAthena* Manager, AActor*
         bTried = true;
         // The broadcast calls each bound UFunction through ProcessEvent: Core's native goes on the manager's class, bound
         // with the manager, with OnDestroyed's signature.
-        const UProperty* Property = AActor::StaticClass()->FindPropertyByName(FName(L"OnDestroyed"));
-        const UFunction* Signature = Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
-            ? static_cast<UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
+        const UFunction* Signature = AActor::StaticClass()->FindDelegateSignature(L"OnDestroyed");
         LootActorDestroyedFunction = Signature ? UFortServerBotManagerAthena::StaticClass()->AddNativeFunction(L"OnLootActorDestroyed", &UFortServerBotManagerAthena::execOnLootActorDestroyed, Signature) : nullptr;
         if (!LootActorDestroyedFunction)
         {
@@ -1354,7 +2101,8 @@ static bool IsSearchedForLoot(ABuildingContainer* Container)
 // caller in 11.00 and 12.41), so UFortAthenaAIBotEvaluator_Loot's gather (0x123C800, the octree alone) found no chest,
 // ammo box or pickup and no bot ever looted. Epic's registration is compiled out (21.40 does it in
 // UAthenaAIServiceLoot, whose OnStart and MovingLoots track the world's loot). Core's name and best guess at Epic's
-// site: as the manager takes its bot mutator (SetBotMutator, where 12.41 sets up the bots' map data), the world's
+// site: as the manager takes its bot mutator (SetBotMutator, where 12.41 sets up the bots' map data) or starts without
+// one (AFortGameModeAthena's MakeServerBotManager), the world's
 // searchable containers (a Treasure, Ammo or Llama SearchLootTierGroup, not floor loot) and pickups, and every pickup
 // spawned after (UWorld::OnActorSpawned: floor loot, chest loot, drops).
 static void PopulateLootOctree(UFortServerBotManagerAthena* Manager)
@@ -1398,6 +2146,25 @@ static void BindLootActorSpawned(UFortServerBotManagerAthena* Manager, UWorld* W
         LootOctreeWorld = TWeakObjectPtr<UWorld>(World);
         World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([](AActor* Actor) { UFortServerBotManagerAthena::OnLootActorSpawned(Actor); }));
     }
+#endif
+}
+
+// The manager's own OnGamePhaseStepChanged on the game state's GamePhaseStepChanged, as 21.40's
+// UAthenaAIServiceLoot::OnPlaylistLoaded binds it (inline there, after LookForExistingLootActors). AddUnique: the
+// services start again for a manager whose mutator is set twice. The handler only keeps a time (11.21 0x148EA20 and
+// 12.40 alike; 10.40's manager has none), so a build whose own bind came back would at worst keep it twice.
+static void BindGamePhaseStepChanged(UFortServerBotManagerAthena* Manager)
+{
+#if WITH_SERVER_CODE
+    UFunction* const OnGamePhaseStepChanged = UFortServerBotManagerAthena::FindStaticFunction_OnGamePhaseStepChanged();
+    AFortGameStateAthena* const GameState = UFortServerBotManagerAthena::HasCachedGameState() ? static_cast<AFortGameStateAthena*>(Manager->CachedGameState) : nullptr;
+    if (!OnGamePhaseStepChanged || !GameState || !AFortGameStateAthena::HasGamePhaseStep())
+    {
+        return;
+    }
+    FMulticastScriptDelegate& GamePhaseStepChanged = GameState->GamePhaseStepChanged;
+    GamePhaseStepChanged.AddUniqueDynamic(Manager, OnGamePhaseStepChanged->GetFName());
+    UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s hears the game state's GamePhaseStepChanged (the build's own OnGamePhaseStepChanged keeps the bus's launch time)"), *Manager->GetName());
 #endif
 }
 
@@ -1494,8 +2261,11 @@ void UFortServerBotManagerAthena::BuildSupportedItemList()
     }
     if (Before == 0)
     {
-        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s supports %d item tags from %s (%d rows; UseCustomSupportedItemList %g)"), *GetName(), Supported.Num(),
-            Table ? *Table->GetName() : L"no BotItemDataTable", Rows, GetMember_UseCustomSupportedItemList().GetValueAtLevel(0.0f));
+        // 13.00's native manager (MakeClassDefaultsFromManagerData): BP_PhoebeManager's PhoebeItemData isn't in the paks.
+        const bool bNativeClass = GetClass() == StaticClass();
+        UE_LOG(LogAthenaBots, Log, TEXT("Battle Royale bots: %s supports %d item tags from %s (%d rows; UseCustomSupportedItemList %g)%s"), *GetName(), Supported.Num(),
+            Table ? *Table->GetName() : L"no BotItemDataTable", Rows, GetMember_UseCustomSupportedItemList().GetValueAtLevel(0.0f),
+            !Table && bNativeClass ? L": the build ships no PhoebeItemData (BP_PhoebeManager is cooked server-only), so both stay empty and the bots may take any item" : L"");
     }
 #endif
 }
@@ -1624,7 +2394,80 @@ UFortServerBotManagerAthena* UFortServerBotManagerAthena::GetServerBotManager(co
 #endif
 }
 
+APawn* UFortServerBotManagerAthena::SpawnAI(const FVector& InSpawnLocation, const FRotator& InSpawnRotation, UObject* AISpawnerComponentList)
+{
+    UFunction* const Function = FindStaticFunction_SpawnAI();
+    Reflection::FParams Params(Function);
+    return Function && Params.Set(L"InSpawnLocation", InSpawnLocation) && Params.Set(L"InSpawnRotation", InSpawnRotation)
+        && Params.Set(L"AISpawnerComponentList", AISpawnerComponentList) && Params.Call(reinterpret_cast<UObject*>(this)) ? Params.Take<APawn*>(L"ReturnValue") : nullptr;
+}
+
+bool UFortServerBotManagerAthena::HasSpawnBot()
+{
+    return StaticClass() && FindStaticFunction_SpawnBot() && FFortAthenaAIBotRunTimeCustomizationData::StaticStruct();
+}
+
+APawn* UFortServerBotManagerAthena::SpawnBot(const FVector& InSpawnLocation, const FRotator& InSpawnRotation, UFortAthenaAIBotCustomizationData* InBotData, const FGameplayTag& PredefinedCosmeticSetTag)
+{
+    if (!HasSpawnBot())
+    {
+        return nullptr;
+    }
+    Reflection::FParams Params(FindStaticFunction_SpawnBot(), true);
+    FFortAthenaAIBotRunTimeCustomizationData* const RuntimeBotData = static_cast<FFortAthenaAIBotRunTimeCustomizationData*>(Params.GetAddress(L"InRuntimeBotData"));
+    if (!RuntimeBotData)
+    {
+        return nullptr;
+    }
+    RuntimeBotData->PredefinedCosmeticSetTag = PredefinedCosmeticSetTag;
+    return Params.Set(L"InSpawnLocation", InSpawnLocation) && Params.Set(L"InSpawnRotation", InSpawnRotation) && Params.Set(L"InBotData", InBotData)
+        && Params.Call(reinterpret_cast<UObject*>(this)) ? Params.Take<APawn*>(L"ReturnValue") : nullptr;
+}
+
 void UFortServerBotManagerAthena::HookEvaluatorCall(const wchar_t* Name, uint8_t* Call)
 {
     Hooks::RedirectCall(Name, Call, reinterpret_cast<void*>(&GetServerBotManager));
+}
+
+UFortServerBotManagerAthena* UFortServerBotManagerAthena::GetServerBotManagerForAffiliation(const UObject* WorldContextObject)
+{
+    UFortServerBotManagerAthena* const Manager = GetServerBotManager(WorldContextObject);
+#if WITH_SERVER_CODE
+    if (AFortAthenaMutator_Bots* const BotMutator = Manager && IsAvailable() ? static_cast<AFortAthenaMutator_Bots*>(Manager->CachedBotMutator) : nullptr)
+    {
+        // The component asks with the pawn's world (13.00 0x1C95AB0: GetWorld, vtable +0x150), not the pawn. Its controller,
+        // which exists by then, has put itself last in PlayerBots from its BeginPlay (henchmen have MangBotControllers).
+        const TStructArray<FFortServerBotInfo>* const PlayerBots = Manager->GetPlayerBots();
+        AFortAthenaAIBotController* const Bot = PlayerBots && PlayerBots->Num() > 0 ? static_cast<AFortAthenaAIBotController*>((*PlayerBots)[PlayerBots->Num() - 1].BotController) : nullptr;
+        BotMutator->OnBotSpawnedBySpawnAI(Bot);
+        // The team step comes right after this answer (14.10 0x1EE1940, 0x2090810). These bots aren't configured by
+        // SetStartupInventory, so OnBotConfigured never picked a team for them. Only in the warmup: a respawn keeps its team.
+        AFortGameStateAthena* const GameState = Manager->CachedGameState;
+        UWorld* const World = GameState ? GameState->GetWorld() : nullptr;
+        if (World && static_cast<uint8_t>(GameState->GamePhase) <= EAthenaGamePhase::GetWarmup() && FillsPlayersTeams(Manager))
+        {
+            Manager->PickNextBotTeam();
+            const TWeakObjectPtr<UFortServerBotManagerAthena> WeakManager(Manager);
+            const TWeakObjectPtr<AFortAthenaAIBotController> WeakBot(Bot);
+            World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakManager, WeakBot]()
+            {
+                UFortServerBotManagerAthena* const BotManager = WeakManager.Get();
+                AController* const Controller = reinterpret_cast<AController*>(WeakBot.Get());
+                AFortPlayerStateAthena* const State = Controller ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState))) : nullptr;
+                AFortGameModeAthena* const GameMode = BotManager ? static_cast<AFortGameModeAthena*>(BotManager->CachedGameMode) : nullptr;
+                AFortGameStateAthena* const TeamGameState = BotManager ? static_cast<AFortGameStateAthena*>(BotManager->CachedGameState) : nullptr;
+                if (State && GameMode && TeamGameState)
+                {
+                    ShowBotToTeam(GameMode, TeamGameState, State);
+                }
+            }));
+        }
+    }
+#endif
+    return Manager;
+}
+
+void UFortServerBotManagerAthena::HookAffiliationCall(const wchar_t* Name, uint8_t* Call)
+{
+    Hooks::RedirectCall(Name, Call, reinterpret_cast<void*>(&GetServerBotManagerForAffiliation));
 }

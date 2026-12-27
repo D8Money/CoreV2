@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Finder.h"
+#include "Packed.h"
 #include "Log.h"
 #include "UObject/Class.h"
 #include "../../ThirdParty/MinHook/src/hde/hde64.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <emmintrin.h>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -24,6 +26,68 @@ namespace
         uint32_t Target;
         uint32_t Site;
     };
+
+    // One .pdata entry under a function it belongs to: its own start, and the start of each entry its unwind chain names.
+    struct FFunctionChunk
+    {
+        uint32_t Function;
+        uint32_t Entry;
+
+        bool operator<(const FFunctionChunk& Other) const
+        {
+            return Function != Other.Function ? Function < Other.Function : Entry < Other.Entry;
+        }
+        bool operator==(const FFunctionChunk& Other) const = default;
+    };
+}
+
+// A byte of an instruction searched for: the one at Offset, with Mask, is Value.
+namespace
+{
+    struct FCodeByte
+    {
+        size_t Offset;
+        uint8_t Mask;
+        uint8_t Value;
+    };
+}
+
+// Calls Visit(Address) for each Address in order with Address + Length <= End whose bytes are First and Second, until it
+// returns false. Sixteen addresses at a time: the code is 100 MB on 14.20 and is searched some hundreds of times as a
+// server starts.
+template <typename VisitorType>
+static void ForEachCodeMatch(uintptr_t Begin, uintptr_t End, size_t Length, const FCodeByte& First, const FCodeByte& Second, VisitorType&& Visit)
+{
+    const auto Matches = [](uintptr_t Address, const FCodeByte& Byte)
+    {
+        const __m128i Bytes = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(Address + Byte.Offset)), _mm_set1_epi8(static_cast<char>(Byte.Mask)));
+        return static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(Bytes, _mm_set1_epi8(static_cast<char>(Byte.Value)))));
+    };
+    const auto MatchesOne = [](uintptr_t Address, const FCodeByte& Byte)
+    {
+        return (*reinterpret_cast<const uint8_t*>(Address + Byte.Offset) & Byte.Mask) == Byte.Value;
+    };
+
+    uintptr_t Address = Begin;
+    for (; Address + Length + 16 <= End; Address += 16)
+    {
+        for (uint32_t Bits = Matches(Address, First) & Matches(Address, Second); Bits; Bits &= Bits - 1)
+        {
+            unsigned long Bit = 0;
+            _BitScanForward(&Bit, Bits);
+            if (!Visit(Address + Bit))
+            {
+                return;
+            }
+        }
+    }
+    for (; Address + Length <= End; ++Address)
+    {
+        if (MatchesOne(Address, First) && MatchesOne(Address, Second) && !Visit(Address))
+        {
+            return;
+        }
+    }
 }
 
 static std::vector<FStringReference> ScanStringReferences()
@@ -59,6 +123,21 @@ static std::vector<FStringReference> ScanStringReferences()
 // Read on first use, which on a packed exe is just after its stub hands over, and again by Finder::RescanStringRefs.
 static std::mutex StringReferencesMutex;
 static std::optional<std::vector<FStringReference>> StringReferenceTable;
+
+// Every .pdata entry by function, sorted. Finders decode thousands of functions one by one, and 14.20's .pdata has
+// half a million entries: read anew for each function, that took about 5 ms each. A packed exe's is only kept from
+// Finder::RescanStringRefs on: 14.20's and 14.30's stubs leave .pdata and the unwind data alone, the older ones weren't
+// checked, and a table made while a stub still decrypts would stay wrong.
+static std::mutex FunctionChunksMutex;
+static std::vector<FFunctionChunk> FunctionChunkTable;
+static bool bCodeRescanned = false;
+
+static void ForgetFunctionChunks()
+{
+    const std::lock_guard<std::mutex> Lock(FunctionChunksMutex);
+    FunctionChunkTable.clear();
+    bCodeRescanned = true;
+}
 
 template <typename TChar>
 static std::vector<uintptr_t> FindStringReferences(const TChar* Text)
@@ -299,8 +378,11 @@ uintptr_t Finder::TraceFind(uintptr_t From, size_t MaxInstructions, const std::f
     return 0;
 }
 
-int32_t Finder::RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions)
+int32_t Finder::RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions, bool bWholeImage)
 {
+    const uintptr_t Base = ImageBase();
+    const uintptr_t ImageEnd = Base + reinterpret_cast<const IMAGE_NT_HEADERS*>(Base + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base)->e_lfanew)->OptionalHeader.SizeOfImage;
+    const auto IsCode = [bWholeImage, Base, ImageEnd](uintptr_t Address) { return IsExecutable(Address) || (bWholeImage && Address >= Base && Address + 16 <= ImageEnd); };
     // Every way on from each instruction: both sides of a branch, and the code addresses moved code loads (mov r64,
     // imm64 or lea r64, [rip+X]) to branch or jump through the stack. Calls return to the next instruction.
     std::unordered_map<uintptr_t, int32_t> Steps = { { From, 0 } };
@@ -315,7 +397,7 @@ int32_t Finder::RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions)
         }
         const uint8_t* Code = reinterpret_cast<const uint8_t*>(Address);
         hde64s Instruction{};
-        const uint32_t Length = IsExecutable(Address) ? hde64_disasm(Code, &Instruction) : 0;
+        const uint32_t Length = IsCode(Address) ? hde64_disasm(Code, &Instruction) : 0;
         if (!Length || (Instruction.flags & F_ERROR))
         {
             continue;
@@ -341,11 +423,13 @@ int32_t Finder::RunsInto(uintptr_t From, uintptr_t Goal, size_t MaxInstructions)
         }
         else if (Instruction.rex_w && Opcode == 0x8D && Instruction.modrm_mod == 0 && Instruction.modrm_rm == 5)
         {
-            Ways[1] = After + static_cast<int32_t>(Instruction.disp.disp32);
+            // Outside the executable sections it is data's address, not code's.
+            const uintptr_t Loaded = After + static_cast<int32_t>(Instruction.disp.disp32);
+            Ways[1] = IsExecutable(Loaded) ? Loaded : 0;
         }
         for (const uintptr_t Way : Ways)
         {
-            if (Way && IsExecutable(Way) && Steps.emplace(Way, Step + 1).second)
+            if (Way && IsCode(Way) && Steps.emplace(Way, Step + 1).second)
             {
                 Queue.push_back(Way);
             }
@@ -418,6 +502,7 @@ void Finder::RescanStringRefs()
     // Init's lea of "TeamChatroom" (0x5CD0E6A) among them, and the stub's worker threads finish them within about a tenth
     // of a second. They don't change after that, so whether a read at the handover has them comes down to which thread
     // wins: the reporter's server read without them and found no Init. Read again later, the table has them all.
+    ForgetFunctionChunks();
     std::vector<FStringReference> Scanned = ScanStringReferences();
     const std::lock_guard<std::mutex> Lock(StringReferencesMutex);
     const size_t Before = StringReferenceTable ? StringReferenceTable->size() : 0;
@@ -438,21 +523,15 @@ std::vector<uintptr_t> Finder::AddressRefs(uintptr_t Target)
 
     for (const auto& [Begin, End] : ExecutableSections())
     {
-        const uint8_t* Bytes = reinterpret_cast<const uint8_t*>(Begin);
-        const size_t Size = End - Begin;
-        for (size_t Index = 0; Index + 7 <= Size; ++Index)
+        // lea r64, [rip+X]: 48 or 4C, 8D, then the modrm byte.
+        ForEachCodeMatch(Begin, End, 7, { 1, 0xFF, 0x8D }, { 2, 0xC7, 0x05 }, [&Result, Target](uintptr_t Site)
         {
-            if ((Bytes[Index] != 0x48 && Bytes[Index] != 0x4C) || Bytes[Index + 1] != 0x8D || (Bytes[Index + 2] & 0xC7) != 0x05)
-            {
-                continue;
-            }
-
-            const uintptr_t Site = reinterpret_cast<uintptr_t>(Bytes + Index);
-            if (Site + 7 + *reinterpret_cast<const int32_t*>(Bytes + Index + 3) == Target)
+            if ((*reinterpret_cast<const uint8_t*>(Site) & 0xFB) == 0x48 && Finder::RelativeTarget(Site, 3, 7) == Target)
             {
                 Result.push_back(Site);
             }
-        }
+            return true;
+        });
     }
     return Result;
 }
@@ -606,6 +685,29 @@ std::vector<uintptr_t> Finder::ParkedPieceOwners(uintptr_t Address)
     return Owners;
 }
 
+// Calls Visit with the start of each function a .pdata entry belongs to, its own first, until it returns false.
+template <typename VisitorType>
+static void ForEachFunctionOfEntry(uintptr_t Base, const IMAGE_RUNTIME_FUNCTION_ENTRY* Entry, size_t ImageSize, VisitorType&& Visit)
+{
+    // UNWIND_INFO: version and flags, prologue size, code count, frame register, then the codes (padded to an even
+    // count), then the chained RUNTIME_FUNCTION when the flags have UNW_FLAG_CHAININFO (4).
+    for (int32_t Depth = 0; Depth < 8 && Visit(static_cast<uint32_t>(Entry->BeginAddress)); ++Depth)
+    {
+        const size_t UnwindRva = Entry->UnwindData & ~1u;
+        if (UnwindRva + 4 > ImageSize)
+        {
+            return;
+        }
+        const auto* Unwind = reinterpret_cast<const uint8_t*>(Base + UnwindRva);
+        const size_t Codes = (static_cast<size_t>(Unwind[2]) + 1) & ~static_cast<size_t>(1);
+        if (!((Unwind[0] >> 3) & 0x4) || UnwindRva + 4 + Codes * 2 + sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY) > ImageSize)
+        {
+            return;
+        }
+        Entry = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(Unwind + 4 + Codes * 2);
+    }
+}
+
 std::vector<std::pair<uintptr_t, uintptr_t>> Finder::FunctionChunks(uintptr_t Start)
 {
     std::vector<std::pair<uintptr_t, uintptr_t>> Chunks;
@@ -619,32 +721,52 @@ std::vector<std::pair<uintptr_t, uintptr_t>> Finder::FunctionChunks(uintptr_t St
     const IMAGE_DATA_DIRECTORY& Directory = Nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     const auto* Entries = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(Base + Directory.VirtualAddress);
     const size_t Count = Directory.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
-    const DWORD StartRva = static_cast<DWORD>(Start - Base);
     const size_t ImageSize = Nt->OptionalHeader.SizeOfImage;
-    for (size_t Index = 0; Directory.VirtualAddress && Index < Count; ++Index)
+    const uint32_t StartRva = static_cast<uint32_t>(Start - Base);
+    if (!Directory.VirtualAddress)
     {
-        // UNWIND_INFO: version and flags, prologue size, code count, frame register, then the codes (padded to an even
-        // count), then the chained RUNTIME_FUNCTION when the flags have UNW_FLAG_CHAININFO (4).
-        const IMAGE_RUNTIME_FUNCTION_ENTRY* Entry = &Entries[Index];
-        for (int32_t Depth = 0; Depth < 8 && Entry; ++Depth)
+        return Chunks;
+    }
+    const auto AddChunk = [&Chunks, Base, Entries](size_t Index)
+    {
+        Chunks.emplace_back(Base + Entries[Index].BeginAddress, Base + Entries[Index].EndAddress);
+    };
+
+    static const bool bPacked = Packed::IsPacked();
+    const std::lock_guard<std::mutex> Lock(FunctionChunksMutex);
+    if (bPacked && !bCodeRescanned)
+    {
+        for (size_t Index = 0; Index < Count; ++Index)
         {
-            if (Entry->BeginAddress == StartRva)
+            ForEachFunctionOfEntry(Base, &Entries[Index], ImageSize, [&AddChunk, StartRva, Index](uint32_t Function)
             {
-                Chunks.emplace_back(Base + Entries[Index].BeginAddress, Base + Entries[Index].EndAddress);
-                break;
-            }
-            const DWORD UnwindRva = Entry->UnwindData & ~1u;
-            if (UnwindRva + 4 > ImageSize)
+                if (Function == StartRva)
+                {
+                    AddChunk(Index);
+                }
+                return Function != StartRva;
+            });
+        }
+    }
+    else
+    {
+        if (FunctionChunkTable.empty())
+        {
+            FunctionChunkTable.reserve(Count + Count / 4);
+            for (size_t Index = 0; Index < Count; ++Index)
             {
-                break;
+                ForEachFunctionOfEntry(Base, &Entries[Index], ImageSize, [Index](uint32_t Function)
+                {
+                    FunctionChunkTable.push_back({ Function, static_cast<uint32_t>(Index) });
+                    return true;
+                });
             }
-            const auto* Unwind = reinterpret_cast<const uint8_t*>(Base + UnwindRva);
-            const size_t Codes = (static_cast<size_t>(Unwind[2]) + 1) & ~static_cast<size_t>(1);
-            if (!((Unwind[0] >> 3) & 0x4) || UnwindRva + 4 + Codes * 2 + sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY) > ImageSize)
-            {
-                break;
-            }
-            Entry = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(Unwind + 4 + Codes * 2);
+            std::sort(FunctionChunkTable.begin(), FunctionChunkTable.end());
+            FunctionChunkTable.erase(std::unique(FunctionChunkTable.begin(), FunctionChunkTable.end()), FunctionChunkTable.end());
+        }
+        for (auto Chunk = std::lower_bound(FunctionChunkTable.begin(), FunctionChunkTable.end(), FFunctionChunk{ StartRva, 0 }); Chunk != FunctionChunkTable.end() && Chunk->Function == StartRva; ++Chunk)
+        {
+            AddChunk(Chunk->Entry);
         }
     }
     std::sort(Chunks.begin(), Chunks.end());
@@ -982,6 +1104,45 @@ std::vector<std::pair<uintptr_t, uintptr_t>> Finder::DecodedDirectBranches(uintp
     return Branches;
 }
 
+bool Finder::FreesArgumentsOnly(uintptr_t Function)
+{
+    const uintptr_t End = IsExecutable(Function) && FunctionStart(Function) == Function ? FunctionEnd(Function) : 0;
+    if (!End || End - Function > 0x60 || !Natives::GMalloc)
+    {
+        return false;
+    }
+    uintptr_t Free = 0;
+    bool bOnly = true;
+    ForEachInstruction(Function, [&](uintptr_t Address, const hde64s& Instruction)
+    {
+        const uint8_t Opcode = Instruction.opcode;
+        if (Opcode == 0xE8 || Opcode == 0xE9)
+        {
+            const uintptr_t Target = RelativeTarget(Address, 1, 5);
+            bOnly = bOnly && (!Free || Free == Target);
+            Free = Target;
+            return;
+        }
+        const bool bRegisters = Instruction.modrm_mod == 3;
+        // push, pop; add/sub rsp, imm8; mov reg, r/m; test and xor of registers; jz/jnz; ret; padding.
+        bOnly = bOnly && ((Opcode >= 0x50 && Opcode <= 0x5F) || (Opcode == 0x83 && bRegisters && Instruction.modrm_rm == 4 && !Instruction.rex_b) || Opcode == 0x8B
+            || ((Opcode == 0x85 || Opcode == 0x33) && bRegisters) || Opcode == 0x74 || Opcode == 0x75 || (Opcode == 0x0F && (Instruction.opcode2 == 0x84 || Instruction.opcode2 == 0x85))
+            || Opcode == 0xC3 || Opcode == 0x90 || Opcode == 0xCC);
+    });
+    if (!bOnly || !IsExecutable(Free) || FunctionStart(Free) != Free)
+    {
+        return false;
+    }
+    // FMemory::Free: mov rcx, [GMalloc].
+    bool bReadsGMalloc = false;
+    ForEachInstruction(Free, [&](uintptr_t Address, const hde64s& Instruction)
+    {
+        bReadsGMalloc = bReadsGMalloc || (Instruction.opcode == 0x8B && Instruction.modrm_mod == 0 && Instruction.modrm_rm == 5
+            && Address + Instruction.len + static_cast<int32_t>(Instruction.disp.disp32) == reinterpret_cast<uintptr_t>(Natives::GMalloc));
+    });
+    return bReadsGMalloc;
+}
+
 std::vector<std::pair<uintptr_t, uintptr_t>> Finder::DecodedAddressesTaken(uintptr_t Function)
 {
     std::vector<std::pair<uintptr_t, uintptr_t>> Taken;
@@ -1109,14 +1270,14 @@ std::vector<uintptr_t> Finder::RipReferencesTo(uintptr_t Target)
     std::vector<uintptr_t> References;
     for (const auto& [Begin, End] : ExecutableSections())
     {
-        for (uintptr_t Address = Begin + 1; Address + 4 <= End; ++Address)
+        ForEachCodeMatch(Begin, End, 5, { 0, 0xC7, 0x05 }, { 0, 0xC7, 0x05 }, [&References, Target](uintptr_t ModRm)
         {
-            const uint8_t ModRm = *reinterpret_cast<const uint8_t*>(Address - 1);
-            if ((ModRm & 0xC7) == 0x05 && Address + 4 + *reinterpret_cast<const int32_t*>(Address) == Target)
+            if (RelativeTarget(ModRm, 1, 5) == Target)
             {
-                References.push_back(Address - 1);
+                References.push_back(ModRm);
             }
-        }
+            return true;
+        });
     }
     return References;
 }
@@ -1189,6 +1350,135 @@ bool Finder::TakesMemberAddressAt(uintptr_t Function, int32_t Displacement)
     return bTakes;
 }
 
+bool Finder::ResolveFortSafeZoneIndicatorLive(ptrdiff_t GameModeIndicatorOffset, ptrdiff_t GameStateIndicatorOffset, ptrdiff_t NextNextCenterOffset, ptrdiff_t NextNextRadiusOffset,
+    FFortSafeZoneIndicatorCalls& OutCalls)
+{
+    // 13.20 (CL-13777676). Offset then duration: the phase's times 0x1DD6C70 (0x1DD71A8, 0x1DD7620), the shrink-now test
+    // 0x1DBDA00, the console commands 0x1DB0C70 (two pairs, then STARTSHRINKSAFEZONE's offset alone), the SpecialEvent
+    // mutator's ShrinkSafeZone 0x1FA51D0. Pause: AFortGameStateAthena's 0x1E18000, 0x1DFD58E and 0x1E19FA7. A function
+    // that loads the indicator and calls the empty function with xmm1 set calls a setter (a float), with dl set the
+    // pause change (a bool); every function that sets both times sets the offset first.
+    const uintptr_t SharedEmpty = reinterpret_cast<uintptr_t>(Natives::SharedEmptyFunction);
+    std::vector<uintptr_t> Functions;
+    for (const uintptr_t Site : SharedEmpty ? CallsTo(SharedEmpty, true) : std::vector<uintptr_t>())
+    {
+        if (const uintptr_t Function = FunctionStart(Site))
+        {
+            Functions.push_back(Function);
+        }
+    }
+    std::sort(Functions.begin(), Functions.end());
+    Functions.erase(std::unique(Functions.begin(), Functions.end()), Functions.end());
+
+    for (const uintptr_t Function : Functions)
+    {
+        // mov r64, [base+offset], any base: the phase's times keep the game mode in rbp.
+        bool bLoadsIndicator = false;
+        ForEachInstruction(Function, [&](uintptr_t, const hde64s& Instruction)
+        {
+            const int32_t Displacement = static_cast<int32_t>(Instruction.disp.disp32);
+            bLoadsIndicator = bLoadsIndicator || (Instruction.opcode == 0x8B && Instruction.rex_w && Instruction.modrm_mod == 2
+                && (Displacement == GameModeIndicatorOffset || Displacement == GameStateIndicatorOffset));
+        });
+        if (!bLoadsIndicator)
+        {
+            continue;
+        }
+        // 14.40 (CL-14550713): the game mode sets NextNextCenter and NextNextRadius (in 0x208D660, at 0x208D796 and 0x208DBF7) and then
+        // calls RequestFutureReplication (0x208E179). It takes no argument, but xmm1 still holds one of the compares before
+        // it, so the test below would take it for OffsetShrinkTimesFromServerTime.
+        uintptr_t LastCenterStore = 0;
+        uintptr_t LastRadiusStore = 0;
+        if (NextNextCenterOffset > 0 && NextNextRadiusOffset > 0)
+        {
+            ForEachInstruction(Function, [&](uintptr_t Address, const hde64s& Instruction)
+            {
+                // movss or movsd [r64+disp32], xmm
+                if (Instruction.opcode == 0x0F && Instruction.opcode2 == 0x11 && Instruction.modrm_mod == 2)
+                {
+                    const int32_t Displacement = static_cast<int32_t>(Instruction.disp.disp32);
+                    LastCenterStore = Displacement == NextNextCenterOffset ? std::max(LastCenterStore, Address) : LastCenterStore;
+                    LastRadiusStore = Displacement == NextNextRadiusOffset ? std::max(LastRadiusStore, Address) : LastRadiusStore;
+                }
+            });
+        }
+        const uintptr_t LastNextNextStore = LastCenterStore && LastRadiusStore ? std::max(LastCenterStore, LastRadiusStore) : 0;
+        uintptr_t FutureReplicationCall = 0;
+        if (LastNextNextStore)
+        {
+            ForEachInstruction(Function, [&](uintptr_t Address, const hde64s& Instruction)
+            {
+                if ((Instruction.opcode == 0xE8 || Instruction.opcode == 0xE9) && Address > LastNextNextStore && (!FutureReplicationCall || Address < FutureReplicationCall)
+                    && RelativeTarget(Address, 1, 5) == SharedEmpty)
+                {
+                    FutureReplicationCall = Address;
+                }
+            });
+        }
+        if (FutureReplicationCall)
+        {
+            OutCalls.RequestFutureReplication.push_back(reinterpret_cast<uint8_t*>(FutureReplicationCall));
+        }
+
+        enum class EArgument { None, Float, Bool };
+        EArgument Argument = EArgument::None;
+        bool bOffsetSet = false;
+        ForEachInstruction(Function, [&](uintptr_t Address, const hde64s& Instruction)
+        {
+            const bool bRel32 = Instruction.opcode == 0xE8 || Instruction.opcode == 0xE9;
+            if (bRel32 && RelativeTarget(Address, 1, 5) == SharedEmpty && Argument != EArgument::None && Address != FutureReplicationCall)
+            {
+                std::vector<uint8_t*>& Calls = Argument == EArgument::Bool ? OutCalls.OnSafeZoneTimerPauseChanged : bOffsetSet ? OutCalls.SetShrinkDuration : OutCalls.OffsetShrinkTimesFromServerTime;
+                Calls.push_back(reinterpret_cast<uint8_t*>(Address));
+                bOffsetSet = Argument == EArgument::Float ? !bOffsetSet : bOffsetSet;
+            }
+            const bool bIndirectCall = Instruction.opcode == 0xFF && Instruction.modrm_reg == 2;
+            if (bRel32 || bIndirectCall)
+            {
+                Argument = EArgument::None;
+                return;
+            }
+            const uint8_t Second = Instruction.opcode2;
+            const bool bModRm = (Instruction.flags & F_MODRM) != 0;
+            // movss/movaps/xorps/movd/cvtdq2ps xmm1, ...
+            if (Instruction.opcode == 0x0F && bModRm && Instruction.modrm_reg == 1 && !Instruction.rex_r
+                && (Second == 0x10 || Second == 0x28 || Second == 0x57 || Second == 0x5B || Second == 0x6E))
+            {
+                Argument = EArgument::Float;
+            }
+            // mov dl, imm8; xor edx, edx; setcc dl
+            if ((Instruction.opcode == 0xB2 && !Instruction.rex_b) || (Instruction.opcode == 0x33 && Instruction.modrm == 0xD2 && !Instruction.rex_r && !Instruction.rex_b)
+                || (Instruction.opcode == 0x0F && (Second & 0xF0) == 0x90 && Instruction.modrm == 0xC2 && !Instruction.rex_b))
+            {
+                Argument = EArgument::Bool;
+            }
+        });
+    }
+
+    const auto List = [](const std::vector<uint8_t*>& Calls)
+    {
+        std::wstring Text;
+        for (const uint8_t* const Call : Calls)
+        {
+            Text += std::format(L" 0x{:X}", reinterpret_cast<uintptr_t>(Call) - ImageBase());
+        }
+        return Text;
+    };
+    if (OutCalls.OffsetShrinkTimesFromServerTime.empty() || OutCalls.SetShrinkDuration.empty())
+    {
+        Log::Error(L"Finder: AFortSafeZoneIndicator's stripped setters have {} and {} calls (at least 1 of each expected): the storm has no times", OutCalls.OffsetShrinkTimesFromServerTime.size(),
+            OutCalls.SetShrinkDuration.size());
+        return false;
+    }
+    Log::Info(L"Finder: AFortSafeZoneIndicator's members are stripped: OffsetShrinkTimesFromServerTime called at{}, SetShrinkDuration at{}, OnSafeZoneTimerPauseChanged at{}",
+        List(OutCalls.OffsetShrinkTimesFromServerTime), List(OutCalls.SetShrinkDuration), List(OutCalls.OnSafeZoneTimerPauseChanged));
+    if (NextNextCenterOffset > 0)
+    {
+        Log::Info(L"Finder: AFortSafeZoneIndicator::RequestFutureReplication is stripped: called at{}", OutCalls.RequestFutureReplication.empty() ? std::wstring(L" no place found") : List(OutCalls.RequestFutureReplication));
+    }
+    return true;
+}
+
 std::vector<std::pair<uintptr_t, uintptr_t>> Finder::DirectCalls(uintptr_t Begin, uintptr_t End)
 {
     return Memcury::Scanner::FindDirectCalls(Begin, End);
@@ -1197,11 +1487,44 @@ std::vector<std::pair<uintptr_t, uintptr_t>> Finder::DirectCalls(uintptr_t Begin
 std::vector<uintptr_t> Finder::CallsTo(uintptr_t Target, bool bIncludeJumps)
 {
     std::vector<uintptr_t> Result;
-    for (Memcury::Scanner& Scan : Memcury::Scanner::FindCallsTo(Target, bIncludeJumps))
+    // call rel32 (E8), and jmp rel32 (E9) with bIncludeJumps.
+    const FCodeByte Opcode = { 0, static_cast<uint8_t>(bIncludeJumps ? 0xFE : 0xFF), 0xE8 };
+    ForEachCodeMatch(TextBegin(), TextEnd(), 5, Opcode, Opcode, [&Result, Target](uintptr_t Site)
     {
-        Result.push_back(Scan.Get());
-    }
+        if (RelativeTarget(Site, 1, 5) == Target)
+        {
+            Result.push_back(Site);
+        }
+        return true;
+    });
     return Result;
+}
+
+uintptr_t Finder::FindBytes(uintptr_t Begin, uintptr_t End, const int32_t* Pattern, size_t Length)
+{
+    // The first two bytes that aren't wildcards pick the places to compare.
+    FCodeByte Fixed[2] = { { 0, 0x00, 0x00 }, { 0, 0x00, 0x00 } };
+    for (size_t Index = 0, Count = 0; Index < Length && Count < 2; ++Index)
+    {
+        if (Pattern[Index] >= 0)
+        {
+            Fixed[Count++] = { Index, 0xFF, static_cast<uint8_t>(Pattern[Index]) };
+        }
+    }
+    uintptr_t Found = 0;
+    ForEachCodeMatch(Begin, End, Length, Fixed[0], Fixed[1], [&Found, Pattern, Length](uintptr_t Address)
+    {
+        for (size_t Index = 0; Index < Length; ++Index)
+        {
+            if (Pattern[Index] >= 0 && *reinterpret_cast<const uint8_t*>(Address + Index) != static_cast<uint8_t>(Pattern[Index]))
+            {
+                return true;
+            }
+        }
+        Found = Address;
+        return false;
+    });
+    return Found;
 }
 
 int32_t Finder::VTableIndex(void** VTable, void* Function, int32_t MaxSlots)
@@ -1253,6 +1576,41 @@ std::vector<void**> Finder::ReadOnlySlotsHolding(uintptr_t Function)
         }
     }
     return Slots;
+}
+
+std::vector<void**> Finder::VTablesSharing(void** VTable, int32_t First, int32_t Count, int32_t MinShared)
+{
+    // Not the functions it holds more than once: those are the shared empty ones, which .rdata is full of.
+    std::unordered_map<uintptr_t, int32_t> Slots;
+    for (int32_t Slot = First; Slot < First + Count; ++Slot)
+    {
+        if (std::count(VTable + First, VTable + First + Count, VTable[Slot]) == 1)
+        {
+            Slots.emplace(reinterpret_cast<uintptr_t>(VTable[Slot]), Slot);
+        }
+    }
+
+    Memcury::PE::Section ReadOnly = Memcury::PE::Section::GetSection(".rdata");
+    const uintptr_t Begin = ReadOnly.GetSectionStart().Get();
+    const uintptr_t End = ReadOnly.GetSectionEnd().Get();
+    std::unordered_map<uintptr_t, int32_t> Shared;
+    for (uintptr_t At = (Begin + 7) & ~static_cast<uintptr_t>(7); At + sizeof(uintptr_t) <= End; At += sizeof(uintptr_t))
+    {
+        if (const auto Slot = Slots.find(*reinterpret_cast<const uintptr_t*>(At)); Slot != Slots.end())
+        {
+            ++Shared[At - Slot->second * sizeof(void*)];
+        }
+    }
+
+    std::vector<void**> Tables;
+    for (const auto& [Table, Num] : Shared)
+    {
+        if (Num >= MinShared && Table >= Begin)
+        {
+            Tables.push_back(reinterpret_cast<void**>(Table));
+        }
+    }
+    return Tables;
 }
 
 void** Finder::VTableContaining(uintptr_t Function, int32_t Slot, int32_t Slots)

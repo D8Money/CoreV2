@@ -51,6 +51,15 @@ TArray<UActorComponent*> AActor::GetComponentsByClass(UClass* ComponentClass) co
     return Params.Call(const_cast<AActor*>(this)) ? Params.Take<TArray<UActorComponent*>>(L"ReturnValue") : TArray<UActorComponent*>();
 }
 
+void AActor::SetLifeSpan(float InLifespan)
+{
+    Reflection::FParams Params(StaticFunction_SetLifeSpan());
+    if (Params.Set(L"InLifespan", InLifespan))
+    {
+        Params.Call(this);
+    }
+}
+
 bool AActor::SetActorLocation(const FVector& NewLocation, bool bSweep, bool bTeleport)
 {
     Reflection::FParams Params(StaticFunction_K2_SetActorLocation(), true);
@@ -101,6 +110,12 @@ float AActor::GetDistanceTo(const AActor* OtherActor) const
 {
     Reflection::FParams Params(StaticFunction_GetDistanceTo());
     Params.Set(L"OtherActor", const_cast<AActor*>(OtherActor));
+    return Params.Call(const_cast<AActor*>(this)) ? Params.Take<float>(L"ReturnValue") : 0.0f;
+}
+
+float AActor::GetGameTimeSinceCreation() const
+{
+    Reflection::FParams Params(StaticFunction_GetGameTimeSinceCreation());
     return Params.Call(const_cast<AActor*>(this)) ? Params.Take<float>(L"ReturnValue") : 0.0f;
 }
 

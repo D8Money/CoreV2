@@ -3,19 +3,31 @@
 #include "AIController.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Reflection.h"
+#include "UObject/ScriptDelegates.h"
 #include "UObject/Stack.h"
 
 class AActor;
 class AController;
+class AFortAthenaAircraft;
+class AFortAthenaMutator_Cobalt;
 class AFortGameModeAthena;
 class AFortInventory;
 class AFortPawn;
 class AFortPlayerPawnAthena;
 class UFortAthenaAIBotInventoryItems;
+class UFortAthenaAIEvaluatorComponent;
+class UFortItemDefinition;
 class UFortWeaponItemDefinition;
 class UFortWorldItem;
 class UFunction;
 class UWorld;
+struct FPrimaryAssetId;
+
+struct EStimType
+{
+    DefineUnrealEnum(EStimType, FortniteGame)
+    DefineUEnumValue(Enemy)
+};
 
 // Epic's player bot controller (8.20+; Phoebe's BP_PhoebePlayerController_C from 10.40). The server bot manager's
 // configure step (11.00 CL-9562734 0x13C6EC0) sets its behavior tree, skill, cosmetic loadout and startup inventory.
@@ -23,19 +35,29 @@ class AFortAthenaAIBotController : public AAIController
 {
     DefineUnrealClass(AFortAthenaAIBotController, FortniteGame)
     // 11.10+ (CL-9901083 0x10C6260, intact): the player state's bThankedBusDriver, unless the bot has left the bus.
+    DefineUFunction(OnPossessedPawnReceiveDamage)
     DefineUFunction(ThankBusDriver)
+    DefineUFunction(QueueStim)
+    DefineUFunction(PlayEmote)
 
 public:
     DefineUProperty(AFortInventory*, Inventory)
     DefineUProperty(UObject*, StartupInventory)
     DefineOptionalUProperty(UObject*, CacheInventoryDigestedSkillSet)
+    DefineOptionalUProperty(UObject*, CacheAttackingSkillSet)
     DefineOptionalUProperty(TArray<UObject*>, AIEvaluators)
     DefineUStructProperty(FFortAthenaLoadout, CosmeticLoadoutBC)
     // 11.30+: false on the AI the game spawns through the server bot manager that isn't one of the match's players
     // (BP_GalileoPlayerController_C, the Star Wars event's stormtroopers from BP_Galileo_Spawner); 21.40 has it on the
     // controller, the player state and the spawner's bot affiliation. Builds without it have only player bots.
     DefineBitfieldUProperty(bIsAnAthenaGameParticipant)
+    DefineBitfieldUProperty(bCanBeRespawnedOnDeath)
+    // What the bot broadcasts as it notices somebody (EAlertLevel) and as it is knocked.
+    DefineUProperty(FMulticastScriptDelegate, OnAlertLevelChangedEventDelegate)
+    DefineUProperty(FMulticastScriptDelegate, OnAgentDBNOStatusChangedEventDelegate)
+    static bool HasStatusDelegates() { return StaticClass() && Member_OnAlertLevelChangedEventDelegate.IsAvailable() && Member_OnAgentDBNOStatusChangedEventDelegate.IsAvailable(); }
     bool IsAnAthenaGameParticipant() const { return !Member_bIsAnAthenaGameParticipant.IsAvailable() || bIsAnAthenaGameParticipant; }
+    static bool HasIsAnAthenaGameParticipant() { return StaticClass() && Member_bIsAnAthenaGameParticipant.IsAvailable(); }
     static bool HasInventory() { return StaticClass() && Member_Inventory.IsAvailable(); }
     static bool HasStartupInventory() { return StaticClass() && Member_Inventory.IsAvailable() && Member_StartupInventory.IsAvailable() && Member_CosmeticLoadoutBC.IsAvailable(); }
     static int32_t StartupInventoryOffset() { return Member_StartupInventory.GetOffsetChecked(); }
@@ -46,11 +68,21 @@ public:
     // inventory's own harvesting tool without one) and the rest of StartupInventory go into Inventory, and the pawn
     // takes the pickaxe in hand.
     void SetStartupInventory(UFortAthenaAIBotInventoryItems* InStartupInventory);
-    // 21.40's name; compiled out in 11.00 and 12.41: nothing spawns the bot's AFortInventory, though SetStartupInventory
-    // (11.00 0x109D700, 12.41 0x1637F50) ensures Inventory and clears it, the death drop (11.00 0x109F430) and the
-    // pickup path read it. Spawned the way a player controller's world inventory is (11.00 CL-9562734 0x1B2BE80:
-    // SpawnActor<AFortInventory> owned by the controller, InventoryType World).
-    void InitializeInventory();
+    // IFortInventoryOwnerInterface::CreateInventory (21.40 0x1533B1370, 13.00 interface +0x338 slot 3): `xor al, al; ret`
+    // in every client build, and nothing else spawns the bot's AFortInventory, though SetStartupInventory (11.00
+    // 0x109D700, 12.41 0x1637F50) ensures Inventory and clears it, the death drop (11.00 0x109F430) and the pickup path
+    // read it. Spawned the way a player controller's world inventory is (11.00 CL-9562734 0x1B2BE80:
+    // SpawnActor<AFortInventory> owned by the controller, InventoryType World). Whether the bot has its inventory.
+    bool CreateInventory();
+    // IFortInventoryOwnerInterface::InitializeInventory (21.40 0x1533C7550, which takes FItemAndCounts there; 13.00
+    // 0x1A8CE10, interface slot 4), what UFortAthenaAISpawnerDataComponent_InventoryBase::OnSpawned (13.00 0x1C973C0)
+    // gives a spawner's bot its GetInventoryItems with (13.00's Phoebe: BP_AISpawnerComp_Inventory_Phoebe, the pickaxe).
+    // 13.00's body keeps ItemList in StartupInventory's Items, ensures Inventory (CreateInventory), clears SlotItems and
+    // frees a local list of CosmeticLoadoutBC's pickaxe weapon: the grant is compiled out as in SetStartupInventory's.
+    // Restored after the build's body (on 13.00+ builds with the spawner inventory component, where the slot is that
+    // body): ItemList goes into Inventory as SetStartupInventory's restored half gives its items.
+    // ItemList's elements are the build's: UFortItemDefinition* up to 13.00, FItemAndCount from 13.20 (as in 21.40).
+    void InitializeInventory(const FScriptArray& ItemList);
     // Redirects the configure step's call (Finder::BotControllerSetStartupInventoryCall) to SetStartupInventory.
     static void HookCallSite(uint8_t* Call);
     // 10.40 (no CosmeticLoadoutBC): SetStartupInventory (0xFA9010) only keeps its argument, and the configure step is also
@@ -72,6 +104,8 @@ public:
     // was there to its next one; the one left over is tossed at the bot's feet as a player's swap drops it. True when
     // NewItem has a slot after it.
     bool SwapForBetterItem(UFortWorldItem* NewItem);
+    // Core's: whether Item is the gadget of one of the bot's superpowers (SetPowers).
+    bool IsPower(const UFortWorldItem* Item) const;
     // The slot Item belongs in, or -1 when the bot doesn't want it. The loot evaluator decides with the same rules which
     // pickups a bot goes for (11.11 CL-10082788 0x10CC870, which returns the slot too; the writer that used it is compiled
     // out): a slot that wants Item more than what it holds (InventorySlotPreference: 0 the pickaxe, 1 SMG, pistol or
@@ -93,13 +127,20 @@ public:
     bool RemoveInventoryItem(const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval);
     // Swaps the interface slot in the bot controller classes' vtables where it is the stub.
     static void HookInventoryOwner();
+    // CreateInventory and InitializeInventory in the bot controller classes' interface vtables, where the build has
+    // UFortAthenaAISpawnerDataComponent_InventoryBase (13.00+; 12.61 and older have none) and the slots are the stub and
+    // the grant-less body (InitializeInventory's own CreateInventory call through slot 3, its StartupInventory store).
+    static void HookSpawnerInventory();
 
     // Has the bot's controller hear its pawn's death through OnPossesedPawnDied (AFortPawn::OnDied), where the build has
     // Epic's own bots (beside the build's own function of that name from 11.20). Bound once per pawn (AddUniqueDynamic).
     static void BindPossessedPawnDied(AController* Controller, AFortPawn* Pawn);
-    // A Core backport bot's controller hears its pawn's OnFortPlayerDied (FCoreAthenaBotController::OnFortPlayerDied).
+    // A bot's controller hears its pawn's OnFortPlayerDied (FCoreAthenaBotController::OnFortPlayerDied for Core's own bots).
     // Bound before anything else on the new pawn, so it runs first in the broadcast. False where it can't be bound.
     static bool BindCoreBotFortPlayerDied(AController* Controller, AFortPlayerPawnAthena* Pawn);
+    // Core's: one of the build's player bots other than Except is still in the match on this player state's team, or waits
+    // to respawn.
+    static bool HasTeamBotsLeft(const AFortPlayerStateAthena* State, const AFortAthenaAIBotController* Except = nullptr);
     // An earned elimination by one of Epic's player bots goes to its KillScore (Core's backport bots count their own,
     // FCoreAthenaBotController::AddKill). False when the killer isn't one.
     static bool AddPlayerBotKill(AFortGameModeAthena* GameMode, AFortPlayerStateAthena* KillerState);
@@ -122,6 +163,19 @@ public:
     DefineUProperty(UObject*, CachedBotManager)
     // The tree the configure step gave the bot (UBehaviorTree*), which RunBehaviorTree keeps.
     DefineOptionalUProperty(UObject*, BehaviorTree)
+    DefineOptionalUProperty(float, Skill)
+    static int32_t SkillOffset() { return Member_Skill.IsAvailable() ? Member_Skill.GetOffsetChecked() : -1; }
+    // The build's own (14.40 0x1D88360): the bot knows of SourceActor once its reaction time for the type is over. Nothing where
+    // the build doesn't have it.
+    void QueueStim(AActor* SourceActor, const FVector& SourceLocation, const FVector& SourceDirection, EStimType NewStimType, float StimStrength, FName StimTag);
+    // The build's own (15.00 CL-14835335 0x1D54E70): the emote's ability on the bot's pawn. Nothing where the build doesn't have it.
+    void PlayEmote(const FPrimaryAssetId& EmotePrimaryAssetId);
+    static bool HasQueueStim() { return FindStaticFunction_QueueStim() != nullptr; }
+    // The build's own (Natives::AFortAthenaAIBotController_InitializeSkills): the skill if given, a skill set in place of
+    // the bot's one of the same kind or added, then all of them digested at the skill.
+    void InitializeSkills(const float* InSkill, const TArray<UClass*>* InSkillSets);
+    // The build's own (Natives::AFortAthenaAIBotController_OverrideSkill); nothing where it isn't found (before 13.00).
+    void OverrideSkill(float NewSkill);
     // 21.40's AFortAthenaAIBotController::RunBehaviorTree override (vtable +0x850; Natives::
     // AFortAthenaAIBotController_StartBehaviorTree): keeps a non-null BTAsset in BehaviorTree, then runs the tree
     // (AAIController::RunBehaviorTree) only while CachedBotManager is null or has bCanActivateBotsBrain. 11.00 to 12.21
@@ -135,6 +189,16 @@ public:
     static bool HasBotPlayerName() { return StaticClass() && Member_BotPlayerName.IsAvailable(); }
     static int32_t BotPlayerNameOffset() { return Member_BotPlayerName.GetOffsetChecked(); }
 
+    // 21.40's AFortAthenaAIBotController::EnterAircraft (0x1533B4E10), which UAthenaAIServicePlayerBots::
+    // PlacePlayerBotsInAircraft (0x1536BAA40) calls for each player bot with its team's aircraft (GetAircraftIndex of its
+    // player state): the controller's UFortControllerComponent_Aircraft boards InAircraft unless it is aboard (21.40: no
+    // CurrentAircraft and not bHasExitedAircraft); with the bots' ThankBusDriverProbability (21.40 reads the three rows from
+    // CachedAIServicePlayerBots, 11.10+ from the server bot manager), ThankBusDriver on a timer of a random time between
+    // ThankBusDriverMinTime and ThankBusDriverMaxTime, if above 0 (21.40 keeps the handle in ThankBusDriverTimerHandle);
+    // the blackboard's AIEvaluator_Global_IsInBus set, HasEverJumpedFromBus and HasEverJumpedFromBusAndLanded cleared, and
+    // the player state's bHasEverSkydivedFromBusAndLanded cleared. No client build has a body or a caller (11.00 to 12.61
+    // board no bot); Core's AFortGameStateAthena::PlaceBotsInAircraft calls it.
+    void EnterAircraft(AFortAthenaAircraft* InAircraft);
     // 11.00: the bot's exit from the bus (Natives::AFortAthenaAIBotController_ExitAircraft; Core's name: 21.40 exits in
     // UFortAthenaAIBotEvaluator_JumpOffBus::ExitAircraft, a class 11.00's exit isn't on), then what the client build
     // leaves out after it. The exit restarts the bot at the aircraft (the game mode's RestartPlayerAtPlayerStart ->
@@ -160,22 +224,90 @@ public:
     // (0x1142E21, the shared empty function) on PlayerBotPawn. The bus exit (0x112F660) runs the same three, the third
     // stripped too (0x112F867), so it is the third respawn restore (UFortGameDeathPenalty's next fields:
     // PercentStaminaOnRespawn, RespawnDurabilityPenalty), not an item reset. Core only uses its moment: the warmup's
-    // items go (ResetToStartingItems, Core's), the bot takes damage again, and its tree runs again (for ExitAircraft's
+    // items go (ResetInventory), the bot takes damage again, and its tree runs again (for ExitAircraft's
     // reasons).
     void RestartInAir();
-    // AFortPlayerControllerAthena::ResetToStartingItems for a bot (Core's): all but its pickaxe and StartupInventory's
-    // items goes, and the pickaxe is in hand. How many went.
-    int32_t ResetToStartingItems();
+    // Core's: tells the mutators that count lives (Soaring 50s, Wick's Bounty) of the bot's new pawn, as
+    // AFortPlayerController::ServerClientPawnLoaded has the game state do for a player's; a bot has no client to send it.
+    // Once a pawn, from the bus on: the one it starts the match with, as it leaves the bus, restarts in the air or is
+    // spawned late, and each respawn's (AFortGameModeAthena::SpawnDefaultPawnFor_Implementation). Binds the pawn's death
+    // again first (BindPossessedPawnDied), which being possessed again took off.
+    void NotifyPawnLoaded();
+    // The pawn's OnFortPlayerDied, heard first in its broadcast (BindCoreBotFortPlayerDied, Wick's Bounty only): who
+    // eliminated the bot goes in its death info before the broadcast's listeners read it. The rest is OnPossesedPawnDied's.
+    void OnFortPlayerDied(AFortPlayerPawnAthena* DeadPawn);
+    // 21.40's name (0x1533D6C00, stripped to a return): all but its pickaxe, its building pieces and what it was given goes,
+    // without a pickup, and the pickaxe is in hand. AFortPlayerControllerAthena::ResetToStartingItems for a bot; it runs
+    // once, as the bot boards the bus (EnterAircraft) or, without one, as it restarts in the air (RestartInAir).
+    void ResetInventory();
     // A playlist's grant to the bot (Core's name; 21.40 names none): the items of RemovedItems go (the held one leaves the
-    // pawn's hand), GivenItems come in loaded, the slots follow (UpdateSlotItems) and the first given weapon is in hand.
+    // pawn's hand), GivenItems come in loaded, the slots follow (UpdateSlotItems) and, with bEquip, the first given weapon is in hand.
     // What Gun Game's mutator does to a player's inventory at each tier (AFortAthenaMutator_GG::AwardWeapons).
-    void SwapGrantedItems(const TArray<UFortWeaponItemDefinition*>& RemovedItems, const TArray<UFortWeaponItemDefinition*>& GivenItems);
+    void SwapGrantedItems(const TArray<UFortWeaponItemDefinition*>& RemovedItems, const TArray<UFortWeaponItemDefinition*>& GivenItems, bool bEquip = true);
+    // Core's: the pickaxe goes, and the weapon of a gadget the bot has is in hand instead (a Shadow's claws in Midas' Revenge).
+    // Nothing without that gadget.
+    void ReplacePickaxe(UFortWeaponItemDefinition* GadgetWeapon);
+    // Core's: Weapon comes in unless the bot has it (a Spy Games tech's grant, as a player's).
+    void GiveMissingWeapon(UFortWeaponItemDefinition* Weapon);
+    // Core's: the weapons of the playlist's loadout, in place of another of its loadouts'. With each pawn where the playlist
+    // has no chests or ammo boxes to find one in (NotifyPawnLoaded), and at Knockout's new round.
+    void GivePlaylistLoadout(bool bInitialSpawn);
+    // Core's: whether the bot comes back where the mode's rules let its players (bCanBeRespawnedOnDeath, which the pawn's
+    // death reads through SetRespawnAfterDeathTimer once the game mode's IsRespawningAllowed has said yes).
+    void SetCanBeRespawnedOnDeath(bool bInCanBeRespawnedOnDeath);
+    // Core's: the bot's superpowers are these and no others, and its hero's weapon is in hand (14.10's Marvel Knockout). Epic's
+    // bots get no gadget's ability set (ApplyItemAbilitySet is a player controller's), so theirs is given here.
+    void SetPowers(const TArray<UFortGadgetItemDefinition*>& Gadgets);
+    // Core's: the bot's next fall goes to Spot. Its FreeFalling evaluator (14.10 0x1ED1000) steers to the spot of its jump from
+    // the bus, else picks a place of the whole island, or near itself for a bot that has landed before.
+    void SetSkydiveDestination(const FVector& Spot);
+    // Core's: a Knockout bot's fall, a round's first and each respawn's, ends in its fight's storm shield.
+    void SkydiveIntoStormShield(const AFortAthenaMutator_Cobalt* Knockout);
+    // Core's: a Marvel Takeover bot's fall ends at a capture point its team lacks. Nothing in other modes.
+    void SkydiveToCapturePoint();
+    // Core's: the bot is on the ground of the match without a bus or a fall (Operation: Infiltration): BT_Phoebe's branch for the
+    // ground, with all of its fight, waits for AIEvaluator_Global_HasEverJumpedFromBusAndLandedKey.
+    void StartOnGround();
+    // Core's: UsePowers' timer, for a bot whose mode gives it no powers.
+    void StartUsingPowers();
+    // Core's: every item of these types but the pickaxe goes, without a pickup (Knockout's new round).
+    void RemoveItemsOfTypes(const TArray<EFortItemType>& ItemTypes);
     // Redirects UFortAthenaBTService_JumpOffBus's observer call (Natives::AFortAthenaAIBotController_ExitAircraftCall) to
     // ExitAircraft, and the bot controller's name step's call to the stripped name pick (Finder::BotPlayerNameCall) to
     // UFortServerBotManagerAthena::GetBotName. Nothing where they aren't found.
     static void HookCallSites();
+    // The bot's evaluator of exactly EvaluatorClass, made and initialized when its tree hasn't used one yet; the tree's
+    // UFortAthenaBTService_AIEvaluator then takes this one. The game's own (13.00 0x1C72480; 21.40 has it as
+    // UFortAthenaAIEvaluatorComponent::GetOrCreateAIEvaluator). Needs the bot's behavior tree component. Null where not found.
+    UObject* GetOrCreateAIEvaluator(UClass* EvaluatorClass);
+    // The bot's evaluators: AIEvaluators, from 14.00 its UFortAthenaAIEvaluatorComponent's.
+    TArray<UObject*> GetAIEvaluators() const;
+    // Where that array is in its owner (the controller or the component), -1 on builds without one.
+    static int32_t AIEvaluatorsOffset();
+    // From 14.00 the controller's UFortAthenaAIEvaluatorComponent, null before.
+    UFortAthenaAIEvaluatorComponent* GetAIEvaluatorComponent() const;
+    // The UFortAthenaNpcPatrollingComponent of a henchman, boss or Marauder, on the controller or its pawn; null on the others.
+    UActorComponent* GetNpcPatrollingComponent();
 
 private:
+    // Core's: one of the bot's powers, where it suits its fight with its target.
+    void UsePowers();
+    // Core's: a bot at the edge of its Knockout fight's storm shield runs in, its tree stopped meanwhile; whether it does. Epic's
+    // Storm evaluator (14.10 0x1ED4A70) knows only the game state's SafeZoneIndicator, which Knockout has none of.
+    bool RunIntoStormShield();
+    // Core's: Epic's bots know no mode's objective. The bot runs to Objective, its tree stopped meanwhile, until it is within
+    // Inside of it (and InsideHeight above or below, where given) or an enemy is near, whom its tree fights; null when there is
+    // none. bPastEnemies: no enemy holds it up. Whether it runs.
+    bool RunToObjective(const FVector* Objective, float Inside, float InsideHeight = 0.0f, bool bPastEnemies = false);
+    // Core's: both sides of Operation: Infiltration go to the round's intel, one to defend it. No bot picks it up.
+    bool RunToIntel();
+    // Core's: a leg of at most Leg toward To, by the navmesh where it is built, the bot's tree stopped.
+    EPathFollowingRequestResult::Type RunLegToward(const FVector& To, float Leg, bool& bOutOnNavMesh);
+    // Core's: a Marvel Takeover bot goes to a capture point its team lacks and stays on it; whether it is on its way. Nothing in
+    // Epic's bots knows of capture points.
+    bool RunToCapturePoint();
+    // Core's: the capture point the bot goes for (14.20's Marvel Takeover); null in other modes.
+    class AHydrogenObjectiveActor* PickCapturePoint();
     // Puts Item in its slot and moves on what was there; the item that ends up without one, null when all have theirs.
     UFortWorldItem* PlaceInSlots(UFortWorldItem* Item, bool bAsLootEvaluator = false);
 
@@ -207,8 +339,6 @@ private:
     // the key the evaluator writes and UFortAthenaBTService_AIEvaluator's FreeFalling evaluator reads, so BT_Phoebe's Dive
     // and Glide tasks have a destination. Returns the spot the bot leaves with (zero without one).
     FVector EnsureBusDropDestination();
-    // Log only: the first bot off the bus, once a second on an FTimerManager timer until it walks.
-    void TrackFreeFall();
 
     // Bound to PlayerBotPawn's AFortPawn::OnPawnLanded as the bot leaves the bus (Core's UFUNCTION, added to the class
     // like OnPossesedPawnDied). Best guess at what BT_Phoebe's Glide task (CL-9562734 0x126FF80) and the pawn's
@@ -228,6 +358,9 @@ private:
     static void DropItemsOnDeathCall(const TArray<UFortWorldItem*>* Items, AFortPawn* DeadPawn, AFortInventory* InInventory, int32_t Unused);
     static bool RemoveInventoryItemHK(void* InventoryOwner, const FGuid& ItemGuid, int32_t Count, bool bForceRemoveFromQuickBars, bool bForceRemoval);
     static inline ptrdiff_t InventoryOwnerInterfaceOffset = -1;
+    static bool CreateInventoryHK(void* InventoryOwner);
+    static void InitializeInventoryHK(void* InventoryOwner, const FScriptArray& ItemList);
+    static inline void (*InitializeInventoryOG)(void* InventoryOwner, const FScriptArray& ItemList) = nullptr;
     static void SetStartupInventoryCall(AFortAthenaAIBotController* This, UFortAthenaAIBotInventoryItems* InStartupInventory);
     static inline void (*SetStartupInventoryOG)(AFortAthenaAIBotController* This, UFortAthenaAIBotInventoryItems* InStartupInventory) = nullptr;
 };

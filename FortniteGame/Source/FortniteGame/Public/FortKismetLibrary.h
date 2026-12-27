@@ -2,6 +2,8 @@
 
 #include "Containers/Map.h"
 #include "GameplayTagContainer.h"
+#include "Math/Vector.h"
+#include "Reflection.h"
 #include "StructArray.h"
 #include "UObject/Object.h"
 #include "UObject/ScriptInterface.h"
@@ -12,6 +14,7 @@ class AFortAIDirector;
 class AFortAIGoalManager;
 class AFortPawn;
 class AFortPickup;
+class ABuildingGameplayActor;
 class AFortPlayerController;
 struct FGuid;
 struct FRotator;
@@ -27,10 +30,43 @@ class UFortAbilitySet;
 struct FFortAbilitySetHandle;
 struct FFortItemEntry;
 
+class EFortDayPhase
+{
+    DefineUnrealEnum(EFortDayPhase, FortniteGame)
+    DefineUEnumValue(Morning)
+    DefineUEnumValue(Day)
+    DefineUEnumValue(Evening)
+    DefineUEnumValue(Night)
+};
+
+// 13.20's (CL-13777676) single parameter of SpawnItemVariantPickupInWorld: 13.00's fourteen, and RequiredTags.
+struct FSpawnItemVariantParams
+{
+    DefineUnrealStruct(FSpawnItemVariantParams, FortniteGame)
+
+public:
+    DefineUProperty(UFortWorldItemDefinition*, WorldItemDefinition)
+    DefineUProperty(int32_t, NumberToSpawn)
+    DefineUProperty(FVector, Position)
+    DefineUProperty(FVector, Direction)
+    DefineUProperty(int32_t, OverrideMaxStackCount)
+    DefineBitfieldUProperty(bToss)
+    DefineBitfieldUProperty(bRandomRotation)
+    DefineBitfieldUProperty(bBlockedFromAutoPickup)
+    DefineUProperty(int32_t, PickupInstigatorHandle)
+    DefineUProperty(uint8_t, SourceType)
+    DefineUProperty(uint8_t, Source)
+    DefineUProperty(AFortPlayerController*, OptionalOwnerPC)
+    DefineBitfieldUProperty(bPickupOnlyRelevantToOwner)
+    // What the item came by: a fishing spot passes the rod's tags.
+    DefineUProperty(FGameplayTagContainer, RequiredTags)
+};
+
 class UFortKismetLibrary : public UObject
 {
     DefineUnrealClass(UFortKismetLibrary, FortniteGame)
     DefineUFunction(EquipFortAbilitySet)
+    DefineUFunction(IsActorWithinGoldenPOI)
     DefineUFunction(UnequipFortAbilitySet)
     DefineUFunction(GetAIDirector)
     DefineUFunction(GetAIGoalManager)
@@ -45,15 +81,26 @@ class UFortKismetLibrary : public UObject
     DefineUFunction(K2_RemoveItemsFromPlayerByIntStateValue)
     DefineUFunction(K2_SpawnPickupInWorld)
     DefineUFunction(K2_SpawnPickupInWorldWithClass)
+    DefineUFunction(K2_SpawnPickupInWorldWithLootTier)
+    DefineUFunction(SpawnItemVariantPickupInWorld)
     DefineUFunction(GetSafeZoneLocation)
+    DefineUFunction(GetCurrentDayPhase)
+    // Whether the match gives XP (the client's HUD asks it too); see PlaylistXPScalar in FortQuestManager.cpp.
+    DefineUFunction(IsXPSystemEnabledForWorld)
+    DefineUFunction(ApplyGlobalEnvironmentDamageToActor)
     DefineUFunction(PickLootDrops)
     DefineUFunction(PickLootDropsWithNamedWeights)
     DefineUFunction(GetActorTeam)
     DefineUFunction(ChangeTeam)
     DefineUFunction(GetTeamAffiliation)
+    DefineUFunction(OnSameTeam)
     DefineUFunction(K2_GiveBuildingResource)
+    DefineUFunction(GetUpgradedWeaponItemVerticalToRarity)
+    DefineUFunction(UpgradeAllWeaponsVerticalToRarity)
+    DefineUFunction(SetExtendedSafeZoneInfo)
     DefineUFunction(TrySmartConsumeResources)
     DefineUFunction(MakeGameplayEffectContainerSpecFromAbilityComponent)
+    DefineUFunction(SpawnBuildingGameplayActor)
     DefineUFunction(SpawnProjectile)
     DefineUFunction(CreateTossAmmoPickupForWeaponItemDefinitionAtLocation)
     DefineUFunction(TossPickupFromContainer)
@@ -69,13 +116,21 @@ public:
     // 0xF651A0 compares each one's GetActorTeam through the game state's team attitudes): Monster is Hostile to the
     // HumanPvP teams. Reflection::InvalidEnumValue where the build has no GetTeamAffiliation.
     static uint8_t GetTeamAffiliation(const AActor* ActorA, const AActor* ActorB);
+    // The game state's answer for the two (13.00 0x235D1C0: its slot 0x770). False where the build has no OnSameTeam.
+    static bool OnSameTeam(const AActor* ActorA, const AActor* ActorB);
     static void EquipFortAbilitySet(TScriptInterface<IAbilitySystemInterface> AbilitySystemInterfaceActor, UFortAbilitySet* AbilitySet, UObject* OverrideSourceObject, FFortAbilitySetHandle& OutHandle);
+    // Takes back what the handle's set gave. Handle itself is left as it is: the function works on a copy.
+    static void UnequipFortAbilitySet(const FFortAbilitySetHandle& AbilitySetHandle);
     static AFortAIDirector* GetAIDirector(UObject* WorldContextObject);
     static AFortAIGoalManager* GetAIGoalManager(UObject* WorldContextObject);
+    // 9.10 on, native: whether InActor stands in one of the match's Hot Spots (9.41 0x1572C70: the POI grid's tags there have
+    // Athena.Location.POI.Golden, which AFortPoiManager::BuildPOIGrid gives the volumes it picks). False without it.
+    static bool IsActorWithinGoldenPOI(UObject* WorldContextObject, AActor* InActor);
 
     // Level is the new items' level (the Blueprint functions give level 1); bLoadFullClip gives a ranged weapon a full
-    // magazine, the way Battle Royale's loot comes. bDropOverflow (Core's cheats, #188): what the backpack has no room
-    // for drops at the player's feet, as a pickup's leftover does, instead of going in past the backpack's size.
+    // magazine, the way Battle Royale's loot comes. bDropOverflow (Core's cheats, #188, and an
+    // ability's give in Battle Royale): what the backpack has no room for drops at the player's feet, as a pickup's
+    // leftover does, instead of going in past the backpack's size.
     // PickupInstigatorHandle from 9.20: a Creative device's tracked item (UFortPickupInstigatorRegistryComponent).
     static void GiveItemToInventoryOwner(TScriptInterface<IFortInventoryOwnerInterface> InventoryOwner, UFortWorldItemDefinition* ItemDefinition, int32_t NumberToGive, bool bNotifyPlayer, int32_t Level = 1, bool bLoadFullClip = false, bool bDropOverflow = false,
         int32_t PickupInstigatorHandle = -1);
@@ -97,6 +152,14 @@ public:
     static UFortWorldItemDefinition* K2_GetResourceItemDefinition(uint8_t ResourceType);
     // ResourceAmount of a building resource (EFortResourceType) for Controller, as a harvest gives it.
     static void K2_GiveBuildingResource(AFortPlayerController* Controller, uint8_t ResourceType, int32_t ResourceAmount);
+    // The weapon of rarity NewRarity (EFortRarity) that ItemToUpgrade becomes on the upgrade bench, itself at that rarity,
+    // null if its path has none. Native (14.10 0x25D1EA0). Null where the build has no such function.
+    static UFortWorldItemDefinition* GetUpgradedWeaponItemVerticalToRarity(const UFortWorldItemDefinition* ItemToUpgrade, uint8_t NewRarity);
+    // Whether a weapon of the player's was upgraded.
+    static bool UpgradeAllWeaponsVerticalToRarity(AFortPlayerController* PlayerController, uint8_t NewRarity);
+    // From 14.40: whether the player is sent the storm circle after the next (the Storm Scout Sniper Rifle: true as it is taken in
+    // hand, false as it goes).
+    static void SetExtendedSafeZoneInfo(const AActor* ControllerOrPawn, bool bEnable);
     // bToss from 1.8, bRandomRotation from 3.0, bBlockedFromAutoPickup from 5.30 (their exec reads each only where the
     // build's UFunction has it).
     // PickupInstigatorHandle from 9.10: the IFortPickupInstigator's tracked index in its UFortPickupInstigatorRegistryComponent
@@ -115,6 +178,20 @@ public:
     // Creative Item Spawner (Minigame_Spawner_Component's Spawn) spawns its items through it as FortPickupCreative.
     static AFortPickup* K2_SpawnPickupInWorldWithClass(UObject* WorldContextObject, UFortWorldItemDefinition* ItemDefinition, UClass* PickupClass, int32_t NumberToSpawn, const FVector& Position, const FVector& Direction, int32_t OverrideMaxStackCount, bool bToss = true, bool bRandomRotation = false, bool bBlockedFromAutoPickup = false, int32_t PickupInstigatorHandle = -1,
         int32_t SourceType = -1, uint8_t Source = 0, AFortPlayerController* OptionalOwnerPC = nullptr, bool bPickupOnlyRelevantToOwner = false);
+    // The loot tier group LootTierName rolled once, every item of it a pickup at Position. The extra loot of a
+    // non-participant's death (BP_PlayerPawn_NonParticipant's OnDeathServer with UseDropExtraLootOnDeath: 13.x's Marauders,
+    // 14.00's henchmen, bosses and Stark robots): ammunition of their gun's kind and a consumable. 12.x's and 13.x's henchmen
+    // are BP_MangPlayerPawn_Parent, which drops its ammunition with K2_SpawnPickupInWorld. Stripped: the execs of 12.61
+    // (0x2963DE0), 13.00 (0x2DD56E0), 13.20 (0x2E795A0), 13.40 (0x2F8EAC0) and 14.00 (0x300A0D0) call the empty-TArray stub.
+    static TArray<AFortPickup*> K2_SpawnPickupInWorldWithLootTier(UObject* WorldContextObject, FName LootTierName, const FVector& Position, int32_t OverrideMaxStackCount, bool bToss, uint8_t SourceType, uint8_t Source);
+    // New on 13.00 (CL-13649278), with K2_SpawnPickupInWorld's fourteen parameters (ItemDefinition named
+    // WorldItemDefinition); 13.20 on takes them as one FSpawnItemVariantParams. 13.00's fishing spots
+    // (BGA_Athena_FlopperSpawn_Parent) spawn their catch with it. Its exec ends in the shared return-0 stub.
+    static AFortPickup* SpawnItemVariantPickupInWorld(UObject* WorldContextObject, UFortWorldItemDefinition* WorldItemDefinition, int32_t NumberToSpawn, const FVector& Position, const FVector& Direction, int32_t OverrideMaxStackCount, bool bToss,
+        bool bRandomRotation, bool bBlockedFromAutoPickup, int32_t PickupInstigatorHandle, uint8_t SourceType, uint8_t Source, AFortPlayerController* OptionalOwnerPC, bool bPickupOnlyRelevantToOwner,
+        const FGameplayTagContainer& RequiredTags = FGameplayTagContainer());
+    // The build's own.
+    static EFortDayPhase GetCurrentDayPhase(UObject* WorldContextObject);
     // From 11.00 (Chapter 2): the ammo pickup that comes with a looted weapon, tossed from Location. The build's own
     // (11.00 CL-9603448 exec 0x1FEE480, body 0x173B870 -> 0x17D91B0): the weapon's AmmoData when it is a
     // UFortAmmoItemDefinition, as many as UGameDataBR's FortWeaponPickupSpawnAmmoData gives for the ammo's tag, the
@@ -149,6 +226,10 @@ public:
     // entry for SafeZoneIndex, the centre the storm's circle of that phase closes on. False outside Battle Royale, before
     // the storm has picked them, for an index it hasn't, and on builds without the function.
     static bool GetSafeZoneLocation(UObject* WorldContextObject, int32_t SafeZoneIndex, FVector& OutLocation);
+    // The game's environment damage on DamageTargetActor (13.00 exec 0x2DC7650 -> 0x233D0C0 -> 0x1A13760), from the game state's
+    // GlobalEnvironmentAbilityActor (the game state has no ability system of its own): EnvironmentDamageGE with
+    // "EnvironmentDamage" set by the caller, EnvironmentDamageTemplateGE when null. False where the build has no such function.
+    static bool ApplyGlobalEnvironmentDamageToActor(AActor* DamageTargetActor, float EnvironmentDamage, UClass* EnvironmentDamageGE);
     // 5.0 (UE 4.21) added WorldContextObject as the first parameter; its exec passes it to the native first.
     static bool PickLootDrops(UObject* WorldContextObject, TStructArray<FFortItemEntry>& OutLootToDrop, FName TierGroupName, int32_t WorldLevel, int32_t ForcedLootTier);
     // 7.x: PickLootDrops whose package rows NamedWeightsMap reweighs by their NamedWeightMult (7.10's exec, 0x15E0530,
@@ -161,6 +242,8 @@ public:
     // 0x2BE8F0): its target selection and cues, and a spec of each of its effects in a context of the ability system's.
     // False where the build has no such function.
     static bool MakeGameplayEffectContainerSpecFromAbilityComponent(const void* EffectContainer, UAbilitySystemComponent* AbilityComp, int32_t GameplayEffectLevel, void* OutSpec);
+    // An actor of BGAClass on its Instigator's team (intact). Server only: null unless Instigator has authority.
+    static ABuildingGameplayActor* SpawnBuildingGameplayActor(UClass* BGAClass, const FTransform& Transform, AActor* Instigator);
     // A projectile of ProjectileClass for RequestedBy, from SpawnLocation along SpawnDirection (1.11 0x63E6A0, which
     // AFortWeaponRanged::SpawnProjectile, 0x9C20A0, calls for a player's shot with the weapon as RequestedBy). Server
     // only: it spawns nothing unless RequestedBy has authority. The projectile's owner is RequestedBy and its Instigator
@@ -183,7 +266,11 @@ public:
     DECLARE_FUNCTION(execK2_RemoveItemFromAllPlayers);
     DECLARE_FUNCTION(execK2_SpawnPickupInWorld);
     DECLARE_FUNCTION(execK2_SpawnPickupInWorldWithClass);
+    DECLARE_FUNCTION(execK2_SpawnPickupInWorldWithLootTier);
+    DECLARE_FUNCTION(execSpawnItemVariantPickupInWorld);
     DECLARE_FUNCTION(execK2_GiveBuildingResource);
+    DECLARE_FUNCTION(execUpgradeAllWeaponsVerticalToRarity);
+    DECLARE_FUNCTION(execSetExtendedSafeZoneInfo);
     DECLARE_FUNCTION(execDropInstancedLoot);
     DECLARE_FUNCTION(execDropInstancedLootAtLocation);
 

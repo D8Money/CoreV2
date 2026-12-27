@@ -25,6 +25,7 @@ class UKismetSystemLibrary : public UObject
     DefineUnrealClass(UKismetSystemLibrary, Engine)
     DefineUFunction(GetComponentBounds)
     DefineUFunction(LineTraceSingle)
+    DefineUFunction(LineTraceSingleByProfile)
     DefineUFunction(K2_SetTimer)
     DefineUFunction(K2_ClearTimer)
     DefineUFunction(K2_SetTimerDelegate)
@@ -33,6 +34,7 @@ class UKismetSystemLibrary : public UObject
     DefineUFunction(LoadAsset)
     DefineUFunction(CapsuleOverlapActors)
     DefineUFunction(SphereOverlapActors)
+    DefineUFunction(BoxOverlapActors)
     DefineUFunction(GetSoftObjectReferenceFromPrimaryAssetId)
     DefineUFunction(GetPrimaryAssetIdFromObject)
 
@@ -44,6 +46,8 @@ public:
     static TArray<AActor*> CapsuleOverlapActors(UObject* WorldContextObject, const FVector& CapsulePos, float Radius, float HalfHeight, const TArray<uint8_t>& ObjectTypes, UClass* ActorClassFilter, const TArray<AActor*>& ActorsToIgnore);
     // The same in a sphere.
     static TArray<AActor*> SphereOverlapActors(UObject* WorldContextObject, const FVector& SpherePos, float SphereRadius, const TArray<uint8_t>& ObjectTypes, UClass* ActorClassFilter, const TArray<AActor*>& ActorsToIgnore);
+    // The same in an axis aligned box (BoxExtent: half its size).
+    static TArray<AActor*> BoxOverlapActors(UObject* WorldContextObject, const FVector& BoxPos, const FVector& BoxExtent, const TArray<uint8_t>& ObjectTypes, UClass* ActorClassFilter, const TArray<AActor*>& ActorsToIgnore);
     // The Blueprint "Async Load Asset" (UKismetSystemLibrary::LoadAsset, 3.0's to 6.21's): AssetPath ("/Game/Package.Asset")
     // loads on the asset manager's FStreamableManager (RequestAsyncLoad, off the game thread, its objects' post-load spread
     // over frames), and once it has (or failed to), the world's latent action manager resumes LatentInfo. False where the
@@ -54,11 +58,14 @@ public:
     static bool DoesImplementInterface(UObject* TestObject, UClass* Interface);
     static void GetComponentBounds(const USceneComponent* Component, FVector& Origin, FVector& BoxExtent, float& SphereRadius);
     // The first blocking hit's impact point from Start to End on a trace channel (ETraceTypeQuery: 0 is Visibility), no
-    // actors ignored but the world context object when bIgnoreSelf. False when nothing blocks.
-    static bool LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint);
+    // actors ignored but ActorsToIgnore, and the world context object when bIgnoreSelf. False when nothing blocks.
+    static bool LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, const TArray<AActor*>& ActorsToIgnore = {});
     // The same, with the hit's actor and component (FHitResult's weak Actor and Component; null when the hit has none),
     // and its ImpactNormal when OutImpactNormal is given.
-    static bool LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, UObject*& OutActor, UObject*& OutComponent, FVector* OutImpactNormal = nullptr);
+    static bool LineTraceSingle(UObject* WorldContextObject, const FVector& Start, const FVector& End, uint8_t TraceChannel, bool bTraceComplex, bool bIgnoreSelf, FVector& OutImpactPoint, UObject*& OutActor, UObject*& OutComponent, FVector* OutImpactNormal = nullptr, const TArray<AActor*>& ActorsToIgnore = {});
+    // The first hit's impact point from Start to End of what blocks a collision profile. False when nothing does, and where
+    // the build has no such function.
+    static bool LineTraceSingleByProfile(UObject* WorldContextObject, const FVector& Start, const FVector& End, FName ProfileName, bool bTraceComplex, FVector& OutImpactPoint);
     // Runs Object's UFunction FunctionName (no parameters) every Time seconds when bLooping, else once after Time, on
     // Object's world's timer manager. K2_ClearTimer clears the timers set for it so.
     static bool K2_SetTimer(UObject* Object, const wchar_t* FunctionName, float Time, bool bLooping);

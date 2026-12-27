@@ -1,0 +1,259 @@
+#include "pch.h"
+#include "Player/FortControllerComponent_TransientQuests.h"
+#include "Abilities/FortAbilitySet.h"
+#include "Abilities/GameplayAbility.h"
+#include "AbilitySystemComponent.h"
+#include "Athena/AI/FortAthenaAIBotController.h"
+#include "Athena/FortGameModeAthena.h"
+#include "Athena/FortPlayerControllerAthena.h"
+#include "Athena/FortPlayerStateAthena.h"
+#include "BlueprintGameplayTagLibrary.h"
+#include "Engine/World.h"
+#include "Finder.h"
+#include "GameFramework/Pawn.h"
+#include "Items/FortItemDefinition.h"
+#include "Items/FortTandemCharacterData.h"
+#include "Logging/LogMacros.h"
+#include "Math/UnrealMathUtility.h"
+#include "Online/FortMcpProfileCollections.h"
+#include "Pawns/FortPawn.h"
+#include "Player/FortPlayerController.h"
+#include "Quests/FortQuestItemDefinition.h"
+#include "ReflectionParams.h"
+#include "Templates/Casts.h"
+#include "TimerManager.h"
+#include "UObject/Class.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogFortQuest, Log, All);
+
+UFortControllerComponent_TransientQuests* UFortControllerComponent_TransientQuests::Get(const AFortPlayerController* PlayerController)
+{
+    if (!PlayerController || !StaticClass())
+    {
+        return nullptr;
+    }
+    const TArray<UActorComponent*> Components = PlayerController->GetComponentsByClass(StaticClass());
+    return Components.Num() > 0 ? static_cast<UFortControllerComponent_TransientQuests*>(Components[0]) : nullptr;
+}
+
+const UFortTandemCharacterData* UFortControllerComponent_TransientQuests::GetCharacterOf(const UFortItemDefinition* QuestDefAthena)
+{
+    const UFortQuestItemDefinition* const Quest = UFortTandemCharacterData::StaticClass() ? Cast<UFortQuestItemDefinition>(QuestDefAthena) : nullptr;
+    return Quest ? Cast<UFortTandemCharacterData>(Quest->TandemCharacterData.LoadSynchronous()) : nullptr;
+}
+
+void UFortControllerComponent_TransientQuests::GrantTransientQuest(const UFortItemDefinition* QuestDefAthenaToGrant)
+{
+#if WITH_SERVER_CODE
+    static const auto Native = reinterpret_cast<void (*)(UFortControllerComponent_TransientQuests*, const UFortItemDefinition*)>(Finder::GrantTransientQuest());
+    if (!Native || !QuestDefAthenaToGrant)
+    {
+        return;
+    }
+    Native(this, QuestDefAthenaToGrant);
+    // The build's grant calls the build's own (15.00 0x2C386F0, 0x2918F40), whose end is stripped.
+    if (const UFortTandemCharacterData* const Character = GetCharacterOf(QuestDefAthenaToGrant))
+    {
+        UFortMcpCollectableCharacter::SavePlayerQuestUpdate(Cast<AFortPlayerController>(reinterpret_cast<UObject*>(GetOwner())), Character->GameplayTag, ESavePlayerQuestUpdate::GetQuestGiven());
+    }
+    UE_LOG(LogFortQuest, Log, TEXT("Quests: %s is given %s"), *GetOwner()->GetName(), *QuestDefAthenaToGrant->GetName());
+#endif
+}
+
+void UFortControllerComponent_TransientQuests::RestoreQuestAbility(const UFortItemDefinition* QuestDefAthena, const UFortAbilitySet* AbilitySet, UAbilitySystemComponent* AbilitySystem)
+{
+#if WITH_SERVER_CODE
+    using FQuestFunction = void (*)(UFortControllerComponent_TransientQuests*, const UFortItemDefinition*);
+    static const auto Equip = reinterpret_cast<FQuestFunction>(Finder::EquipTransientQuestAbility());
+    static const auto Fail = reinterpret_cast<FQuestFunction>(Finder::FailTransientQuest());
+    static UClass* const BountyAbility = FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortPlayerBountyGameplayAbility");
+    if (!QuestDefAthena || !AbilitySet || !AbilitySystem)
+    {
+        return;
+    }
+    const TArray<UClass*>& Abilities = AbilitySet->GameplayAbilities;
+    bool bBounty = false;
+    for (const UClass* const Ability : Abilities)
+    {
+        bBounty |= Ability && BountyAbility && Ability->IsChildOf(BountyAbility);
+    }
+    TStructArray<FGameplayAbilitySpec>& Specs = static_cast<FGameplayAbilitySpecContainer&>(AbilitySystem->ActivatableAbilities).Items;
+    for (int32_t Index = 0; Index < Specs.Num(); ++Index)
+    {
+        const UGameplayAbility* const Ability = Specs[Index].Ability;
+        if (Ability && Abilities.Contains(reinterpret_cast<const UObject*>(Ability)->GetClass()))
+        {
+            // The same pawn again, or one whose player kept their abilities.
+            return;
+        }
+    }
+    // The build's equip gives the set as its own source and refuses what it already gave (15.00 CL-14835335 0x1C86340).
+    const FQuestFunction Function = bBounty ? Fail : Equip;
+    if (Function)
+    {
+        Function(this, QuestDefAthena);
+        UE_LOG(LogFortQuest, Log, TEXT("Quests: %s %s %s on the new pawn"), *GetOwner()->GetName(), bBounty ? TEXT("has lost the bounty") : TEXT("gets the abilities again of"), *QuestDefAthena->GetName());
+    }
+#endif
+}
+
+#if WITH_SERVER_CODE
+static AFortPlayerStateAthena* AthenaStateOf(const AController* Controller)
+{
+    return Controller ? Cast<AFortPlayerStateAthena>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(Controller->PlayerState))) : nullptr;
+}
+
+static bool HasLivingPawn(const AController* Controller)
+{
+    AFortPawn* const Pawn = Controller ? Cast<AFortPawn>(reinterpret_cast<UObject*>(Controller->GetPawn())) : nullptr;
+    return Pawn && !Pawn->IsDead();
+}
+#endif
+
+TArray<UFortControllerComponent_TransientQuests*> UFortControllerComponent_TransientQuests::GetLivingSquadComponents(const AFortPlayerStateAthena* PlayerState)
+{
+    TArray<UFortControllerComponent_TransientQuests*> Components;
+#if WITH_SERVER_CODE
+    AFortGameModeAthena* const GameMode = PlayerState ? AFortGameModeAthena::GetCurrent(PlayerState) : nullptr;
+    if (!GameMode)
+    {
+        return Components;
+    }
+    const TArray<AFortPlayerControllerAthena*>& Alive = GameMode->AlivePlayers;
+    for (const AFortPlayerControllerAthena* const Player : Alive)
+    {
+        const AFortPlayerStateAthena* const State = AthenaStateOf(Player);
+        UFortControllerComponent_TransientQuests* const Component = State && HasLivingPawn(Player) ? Get(Player) : nullptr;
+        if (Component && static_cast<uint8_t>(State->TeamIndex) == static_cast<uint8_t>(PlayerState->TeamIndex) && State->SquadId == PlayerState->SquadId)
+        {
+            Components.Add(Component);
+        }
+    }
+#endif
+    return Components;
+}
+
+// Best guess: the build has the filter and the chance of a human, nothing of the choice. Any other team's player still standing
+// can be the one.
+AFortPlayerStateAthena* UFortControllerComponent_TransientQuests::FindBountyTarget(const AFortPlayerStateAthena* Hunter, const FGameplayTagQuery& TargetFilter, float ChanceToBeHuman)
+{
+#if WITH_SERVER_CODE
+    AFortGameModeAthena* const GameMode = Hunter ? AFortGameModeAthena::GetCurrent(Hunter) : nullptr;
+    if (!GameMode)
+    {
+        return nullptr;
+    }
+    // A bot gets no quest, so not the Athena.Bounty.IsTargeted of the target's either: those already hunted are left out by this.
+    TArray<AFortPlayerStateAthena*> Hunted;
+    const TArray<AFortPlayerControllerAthena*>& Alive = GameMode->AlivePlayers;
+    for (const AFortPlayerControllerAthena* const Player : Alive)
+    {
+        const UFortControllerComponent_TransientQuests* const Component = HasLivingPawn(Player) ? Get(Player) : nullptr;
+        if (AFortPlayerStateAthena* const Target = Component ? static_cast<AFortPlayerStateAthena*>(Component->TrackedHunterBountyTarget) : nullptr)
+        {
+            Hunted.AddUnique(Target);
+        }
+    }
+    const auto CanBeHunted = [&](const AController* Controller)
+    {
+        AFortPlayerStateAthena* const State = AthenaStateOf(Controller);
+        const AFortPawn* const Pawn = State && HasLivingPawn(Controller) ? Cast<AFortPawn>(reinterpret_cast<UObject*>(Controller->GetPawn())) : nullptr;
+        if (!Pawn || Pawn->bIsDBNO || static_cast<uint8_t>(State->TeamIndex) == static_cast<uint8_t>(Hunter->TeamIndex) || Hunted.Contains(State))
+        {
+            return false;
+        }
+        FGameplayTagContainer Tags;
+        if (const UAbilitySystemComponent* const AbilitySystem = State->AbilitySystemComponent)
+        {
+            AbilitySystem->GetOwnedGameplayTags(Tags);
+        }
+        return TargetFilter.IsEmpty() || UBlueprintGameplayTagLibrary::DoesContainerMatchTagQuery(Tags, TargetFilter);
+    };
+    TArray<AFortPlayerStateAthena*> Humans;
+    TArray<AFortPlayerStateAthena*> Bots;
+    for (const AFortPlayerControllerAthena* const Player : Alive)
+    {
+        if (CanBeHunted(Player))
+        {
+            Humans.Add(AthenaStateOf(Player));
+        }
+    }
+    if (AFortGameModeAthena::HasAliveBots())
+    {
+        const TArray<AFortAthenaAIBotController*>& AliveBots = GameMode->AliveBots;
+        for (const AFortAthenaAIBotController* const Bot : AliveBots)
+        {
+            if (Bot && Bot->IsAnAthenaGameParticipant() && CanBeHunted(reinterpret_cast<const AController*>(Bot)))
+            {
+                Bots.Add(AthenaStateOf(reinterpret_cast<const AController*>(Bot)));
+            }
+        }
+    }
+    const bool bHuman = Humans.Num() > 0 && (Bots.Num() == 0 || FMath::FRand() * 100.0f < ChanceToBeHuman);
+    const TArray<AFortPlayerStateAthena*>& Candidates = bHuman ? Humans : Bots;
+    return Candidates.Num() > 0 ? Candidates[FMath::RandHelper(Candidates.Num())] : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+// As 21.40's (0x148DA2A10): once now, then by a timer whose handle the build's StopPlayerBountyThreatLevelUpdates clears.
+void UFortControllerComponent_TransientQuests::StartPlayerBountyThreatLevelUpdates(float MediumThreatRange, float HighThreatRange, float RefreshRate)
+{
+#if WITH_SERVER_CODE
+    UWorld* const World = GetWorld();
+    if (!World || !Member_TrackedBountyHunters.IsAvailable())
+    {
+        return;
+    }
+    // Not reflected: it follows TrackedBountyHunters (15.00 CL-14835335 +0xD8, read by 0x1FD0540).
+    FTimerHandle& ThreatLevelTimerHandle = *reinterpret_cast<FTimerHandle*>(reinterpret_cast<uintptr_t>(&GetMember_TrackedBountyHunters()) + sizeof(TArray<AFortPlayerStateAthena*>));
+    World->GetTimerManager().ClearTimer(ThreatLevelTimerHandle);
+    // The client only hears of a change, as from 21.40's (0x148DAED40).
+    uint8_t ThreatLevel = UpdatePlayerBountyThreatLevel(MediumThreatRange, HighThreatRange);
+    ClientBroadcastOnPlayerBountyThreatLevelUpdated(ThreatLevel);
+    World->GetTimerManager().SetTimer(ThreatLevelTimerHandle, FTimerDelegate::CreateWeakLambda(this, [this, MediumThreatRange, HighThreatRange, ThreatLevel]() mutable
+    {
+        const uint8_t NewThreatLevel = UpdatePlayerBountyThreatLevel(MediumThreatRange, HighThreatRange);
+        if (NewThreatLevel != ThreatLevel)
+        {
+            ThreatLevel = NewThreatLevel;
+            ClientBroadcastOnPlayerBountyThreatLevelUpdated(NewThreatLevel);
+        }
+    }), FMath::Max(RefreshRate, 0.1f), true);
+#endif
+}
+
+// The nearest hunter's distance decides, from the player's own pawn (a protector's as well).
+uint8_t UFortControllerComponent_TransientQuests::UpdatePlayerBountyThreatLevel(float MediumThreatRange, float HighThreatRange) const
+{
+    const AController* const Controller = Cast<AController>(GetOwner());
+    const APawn* const Pawn = Controller ? Controller->GetPawn() : nullptr;
+    if (!Pawn)
+    {
+        return EPlayerBountyThreatLevel::GetLow();
+    }
+    const FVector Location = reinterpret_cast<const AActor*>(Pawn)->GetTransform().GetLocation();
+    float NearestSquared = -1.0f;
+    const TArray<AFortPlayerStateAthena*>& Hunters = TrackedBountyHunters;
+    for (const AFortPlayerStateAthena* const Hunter : Hunters)
+    {
+        const AController* const HunterController = Hunter ? Cast<AController>(Hunter->GetOwner()) : nullptr;
+        if (const APawn* const HunterPawn = HunterController ? HunterController->GetPawn() : nullptr)
+        {
+            const float DistanceSquared = (reinterpret_cast<const AActor*>(HunterPawn)->GetTransform().GetLocation() - Location).SizeSquared();
+            NearestSquared = NearestSquared < 0.0f ? DistanceSquared : FMath::Min(NearestSquared, DistanceSquared);
+        }
+    }
+    return NearestSquared < 0.0f || NearestSquared > MediumThreatRange * MediumThreatRange ? static_cast<uint8_t>(EPlayerBountyThreatLevel::GetLow())
+        : NearestSquared > HighThreatRange * HighThreatRange ? static_cast<uint8_t>(EPlayerBountyThreatLevel::GetMedium()) : static_cast<uint8_t>(EPlayerBountyThreatLevel::GetHigh());
+}
+
+void UFortControllerComponent_TransientQuests::ClientBroadcastOnPlayerBountyThreatLevelUpdated(uint8_t NewPlayerBountyThreatLevel)
+{
+    Reflection::FParams Params(FindStaticFunction_ClientBroadcastOnPlayerBountyThreatLevelUpdated());
+    if (Params.Set(L"NewPlayerBountyThreatLevel", NewPlayerBountyThreatLevel))
+    {
+        Params.Call(this);
+    }
+}

@@ -6,6 +6,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Finder.h"
 #include "Hooks.h"
+#include "Log.h"
 #include "Logging/LogMacros.h"
 #include "Natives.h"
 #include "ReflectionParams.h"
@@ -78,6 +79,13 @@ void APlayerController::EnsureLocalCheatManager(UGameInstance* GameInstance)
 
 void APlayerController::ClientMessage(const FString& S)
 {
+#if WITH_SERVER_CODE
+    if (bMessagesToLog)
+    {
+        Log::Info(L"Host command: {}", S.ToStdString());
+        return;
+    }
+#endif
     Reflection::FParams Params(StaticFunction_ClientMessage());
     Params.Set(L"S", S);
     Params.Call(this);
@@ -87,6 +95,12 @@ bool APlayerController::ClientSetViewTarget(AActor* A)
 {
     Reflection::FParams Params(FindStaticFunction_ClientSetViewTarget(), true);
     return A && Params.Set(L"A", A) && Params.Call(this);
+}
+
+bool APlayerController::SetViewTargetWithBlend(AActor* NewViewTarget, float BlendTime)
+{
+    Reflection::FParams Params(FindStaticFunction_SetViewTargetWithBlend(), true);
+    return Params.Set(L"NewViewTarget", NewViewTarget) && Params.Set(L"BlendTime", BlendTime) && Params.Call(this);
 }
 
 bool APlayerController::ClientSetLocation(const FVector& NewLocation, const FRotator& NewRotation)

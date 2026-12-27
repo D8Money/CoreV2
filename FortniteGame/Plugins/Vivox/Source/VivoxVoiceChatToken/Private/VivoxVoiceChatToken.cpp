@@ -2,6 +2,7 @@
 #include "VivoxVoiceChatToken.h"
 #include "BackendRequest.h"
 #include "Containers/StringConv.h"
+#include "Engine/World.h"
 #include "Features/IModularFeatures.h"
 #include "Finder.h"
 #include "GameThread.h"
@@ -11,6 +12,7 @@
 #include "Misc/CString.h"
 #include "Misc/DateTime.h"
 #include "Online/NotForLicensees/FortMcpConfig.h"
+#include "TimerManager.h"
 
 #include <bcrypt.h>
 
@@ -97,8 +99,8 @@ static bool HmacSha256(const FString& Key, const FString& Text, uint8_t (&OutDig
 // with its process, so it stays registered (and allocated) until then.
 static IModularFeature* RegisteredFeature = nullptr;
 
-// FeatureType is FVivoxVoiceChatToken (5.10 to 8.00's FVivox) or FVivoxVoiceChatChannelToken (8.20 to 8.40's UE 4.23
-// VivoxVoiceChat), whichever interface the build's game mode calls.
+// FeatureType is FVivoxVoiceChatToken (5.10 to 8.00's FVivox), FVivoxVoiceChatChannelToken (8.20 to 12.61, UE 4.23's
+// VivoxVoiceChat's interface) or FVivoxVoiceChatClientIPToken (13.00 on), whichever interface the build's game mode calls.
 template <typename FeatureType>
 static void RegisterFeature(const FString& Issuer, const FString& Domain, const FString& Key, int32_t TokenLifetimeSeconds)
 {
@@ -132,7 +134,7 @@ static void RegisterFeature(const FString& Issuer, const FString& Domain, const 
         return;
     }
     UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: registered Core's Vivox token feature for %s (issuer %s, domain %s, tokens live %d s); the engine lists %d implementation(s), Core's first"),
-        (std::is_same_v<FeatureType, FVivoxVoiceChatChannelToken> ? TEXT("UE 4.23's VivoxVoiceChat") : TEXT("FVivox")), *Issuer, *Domain, TokenLifetimeSeconds, Count);
+        (std::is_same_v<FeatureType, FVivoxVoiceChatClientIPToken> ? TEXT("13.00's join with the client's address") : std::is_same_v<FeatureType, FVivoxVoiceChatChannelToken> ? TEXT("UE 4.23's VivoxVoiceChat") : TEXT("FVivox")), *Issuer, *Domain, TokenLifetimeSeconds, Count);
 }
 
 FVivoxVoiceChatToken::FVivoxVoiceChatToken(const FString& InIssuer, const FString& InDomain, const FString& InKey, int32_t InTokenLifetimeSeconds)
@@ -231,6 +233,82 @@ void FVivoxVoiceChatChannelToken::GenerateClientJoinToken(const FString& PlayerN
     OnComplete.ExecuteIfBound(Token, Token.IsEmpty() ? FString(TEXT("Token signing failed")) : FString());
 }
 
+FVivoxVoiceChatClientIPToken::FVivoxVoiceChatClientIPToken(const FString& InIssuer, const FString& InDomain, const FString& InKey, int32_t InTokenLifetimeSeconds)
+    : Channel(InIssuer, InDomain, InKey, InTokenLifetimeSeconds)
+{
+}
+
+FString FVivoxVoiceChatClientIPToken::GenerateClientLoginToken(const FString& PlayerName)
+{
+    return Channel.GenerateClientLoginToken(PlayerName);
+}
+
+void FVivoxVoiceChatClientIPToken::GenerateClientJoinToken(const FString& PlayerName, const FString& /*ClientIP*/, const FString& ChannelName, EVoiceChatChannelType ChannelType, FOnVoiceChatTokenComplete OnComplete)
+{
+    Channel.GenerateClientJoinToken(PlayerName, ChannelName, ChannelType, MoveTemp(OnComplete));
+}
+
+FString FVivoxVoiceChatClientIPToken::GenerateClientJoinToken(const FString& PlayerName, const FString& ChannelName, EVoiceChatChannelType ChannelType, const TOptional<FVoiceChatChannel3dProperties>& Channel3dProperties)
+{
+    return Channel.GenerateClientJoinToken(PlayerName, ChannelName, ChannelType, Channel3dProperties);
+}
+
+#if WITH_SERVER_CODE
+static constexpr float VivoxSigningAskInterval = 30.0f;
+
+// The backend's Vivox signing, and the feature registered with it.
+static void AskForVivoxSigning(bool bVivoxVoiceChat)
+{
+    // The key stays with the backend until a dedicated server asks for it, and only in this process's memory after.
+    BackendRequest::GetJson(TEXT("Vivox signing"), TEXT("/core/api/voice/vivox/signing"), FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret,
+        [bVivoxVoiceChat](uint32_t Status, const FString& Body)
+    {
+        const FString Issuer = BackendRequest::JsonField(Body, L"issuer");
+        const FString Domain = BackendRequest::JsonField(Body, L"domain");
+        const FString Key = BackendRequest::JsonField(Body, L"key");
+        const FString Algorithm = BackendRequest::JsonField(Body, L"algorithm");
+        const int32_t TokenLifetimeSeconds = FCString::Atoi(*BackendRequest::JsonField(Body, L"tokenLifetimeSeconds"));
+        const bool bEnabled = Status == 200 && BackendRequest::JsonField(Body, L"enabled").Equals(TEXT("true"));
+        // The backend is away or starting: asked again, or no match of this server would have voice chat.
+        if (Status == 0 || Status >= 500)
+        {
+            UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: not registered yet, the backend's Vivox signing is unanswered (HTTP %u); asked again in %.0f s"), Status, VivoxSigningAskInterval);
+            GameThread::Enqueue([bVivoxVoiceChat]()
+            {
+                // The timer manager is the game instance's, so a map loaded meanwhile leaves the timer be.
+                if (UWorld* const World = GWorld)
+                {
+                    FTimerHandle AskTimer;
+                    World->GetTimerManager().SetTimer(AskTimer, FTimerDelegate::CreateLambda([bVivoxVoiceChat]() { AskForVivoxSigning(bVivoxVoiceChat); }), VivoxSigningAskInterval, false);
+                }
+            });
+            return;
+        }
+        if (!bEnabled || Issuer.IsEmpty() || Domain.IsEmpty() || Key.IsEmpty() || (!Algorithm.IsEmpty() && !Algorithm.Equals(TEXT("HMAC-SHA256"))))
+        {
+            UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: not registered, the backend's Vivox signing is %s (HTTP %u); the game mode sends no voice login, as before"),
+                Status == 200 && !bEnabled ? L"switched off" : Status != 200 ? L"unavailable" : L"incomplete", Status);
+            return;
+        }
+        GameThread::Enqueue([bVivoxVoiceChat, Issuer, Domain, Key, TokenLifetimeSeconds]()
+        {
+            if (bVivoxVoiceChat && Natives::bVoiceChatTokenJoinTakesClientIP)
+            {
+                RegisterFeature<FVivoxVoiceChatClientIPToken>(Issuer, Domain, Key, TokenLifetimeSeconds);
+            }
+            else if (bVivoxVoiceChat)
+            {
+                RegisterFeature<FVivoxVoiceChatChannelToken>(Issuer, Domain, Key, TokenLifetimeSeconds);
+            }
+            else
+            {
+                RegisterFeature<FVivoxVoiceChatToken>(Issuer, Domain, Key, TokenLifetimeSeconds);
+            }
+        });
+    });
+}
+#endif
+
 void FVivoxVoiceChatTokenModule::StartupModule()
 {
 #if WITH_SERVER_CODE
@@ -248,11 +326,12 @@ void FVivoxVoiceChatTokenModule::StartupModule()
     // (8.30 0xBCDCE0, this line its complaint) and whose game mode calls the feature with channel types; 8.00 is FVivox.
     static constexpr wchar_t VivoxConfigLine[] = L"[Vivox] ServerUrl or Domain is not set";
     static constexpr wchar_t VivoxVoiceChatConfigLine[] = L"[VoiceChat.Vivox] ServerUrl, Domain, or Issuer is not set";
+    // 14.50 (CL-14643651) has neither line: Vivox is out of the exe, which only has EOSVoiceChat.
     const bool bFVivox = Finder::FindReadOnly(VivoxConfigLine, sizeof(VivoxConfigLine) - sizeof(wchar_t));
     const bool bVivoxVoiceChat = !bFVivox && Finder::FindReadOnly(VivoxVoiceChatConfigLine, sizeof(VivoxVoiceChatConfigLine) - sizeof(wchar_t));
     if (!bFVivox && !bVivoxVoiceChat)
     {
-        UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: this build's Vivox, if it has one, has Epic's server built in (before 5.10), which Core's Vivox can't stand in for, so no feature is registered"));
+        UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: this build has no Vivox that takes its server from the game's settings (before 5.10 Epic's server is built in, 14.50 has no Vivox at all), so no feature is registered"));
         return;
     }
     // And where its game mode asks for the feature (1.7.2 on), which is where its lookups give the registry.
@@ -261,33 +340,6 @@ void FVivoxVoiceChatTokenModule::StartupModule()
         return;
     }
 
-    // The key stays with the backend until a dedicated server asks for it, and only in this process's memory after.
-    BackendRequest::GetJson(TEXT("Vivox signing"), TEXT("/core/api/voice/vivox/signing"), FFortMcpConfig::DedicatedServerClientId, FFortMcpConfig::DedicatedServerClientSecret,
-        [bVivoxVoiceChat](uint32_t Status, const FString& Body)
-    {
-        const FString Issuer = BackendRequest::JsonField(Body, L"issuer");
-        const FString Domain = BackendRequest::JsonField(Body, L"domain");
-        const FString Key = BackendRequest::JsonField(Body, L"key");
-        const FString Algorithm = BackendRequest::JsonField(Body, L"algorithm");
-        const int32_t TokenLifetimeSeconds = FCString::Atoi(*BackendRequest::JsonField(Body, L"tokenLifetimeSeconds"));
-        const bool bEnabled = Status == 200 && BackendRequest::JsonField(Body, L"enabled").Equals(TEXT("true"));
-        if (!bEnabled || Issuer.IsEmpty() || Domain.IsEmpty() || Key.IsEmpty() || (!Algorithm.IsEmpty() && !Algorithm.Equals(TEXT("HMAC-SHA256"))))
-        {
-            UE_LOG(LogOnlineVoice, Log, TEXT("VoiceChatToken: not registered, the backend's Vivox signing is %s (HTTP %u); the game mode sends no voice login, as before"),
-                Status == 0 ? L"unanswered" : Status == 200 && !bEnabled ? L"switched off" : Status != 200 ? L"unavailable" : L"incomplete", Status);
-            return;
-        }
-        GameThread::Enqueue([bVivoxVoiceChat, Issuer, Domain, Key, TokenLifetimeSeconds]()
-        {
-            if (bVivoxVoiceChat)
-            {
-                RegisterFeature<FVivoxVoiceChatChannelToken>(Issuer, Domain, Key, TokenLifetimeSeconds);
-            }
-            else
-            {
-                RegisterFeature<FVivoxVoiceChatToken>(Issuer, Domain, Key, TokenLifetimeSeconds);
-            }
-        });
-    });
+    AskForVivoxSigning(bVivoxVoiceChat);
 #endif
 }

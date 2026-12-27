@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "FortKismetLibrary.h"
 #include "Athena/FortGameStateAthena.h"
+#include "Athena/FortSafeZoneIndicator.h"
+#include "Athena/FortSafeZoneIndicatorFuture.h"
 #include "AI/FortAIDirector.h"
 #include "Athena/FortGameModeAthena.h"
 #include "AI/FortAIGoalManager.h"
@@ -14,12 +16,14 @@
 #include "Items/FortInventory.h"
 #include "Items/FortInventoryOwnerInterface.h"
 #include "Items/FortItemDefinition.h"
+#include "Items/FortItemVariantData.h"
 #include "Items/FortLootPackage.h"
 #include "Engine/DataTable.h"
 #include "FortAssetManager.h"
 #include "FortGameData.h"
 #include "Items/FortPickup.h"
 #include "Items/FortPickupInstigatorRegistryComponent.h"
+#include "Items/InventoryManagementLibrary.h"
 #include "Math/Rotator.h"
 #include "Math/UnrealMathUtility.h"
 #include "Missions/FortItemCollectedParams.h"
@@ -36,13 +40,13 @@
 #include "Player/FortCheatManager.h"
 #include "Player/FortPlayerController.h"
 #include "Templates/Casts.h"
-#include "UObject/UObjectIterator.h"
+#include "Weapons/FortWeapon.h"
 
 #include <cmath>
-#include <cstring>
 #include <vector>
 #include "ReflectionParams.h"
 #include "UObject/Class.h"
+#include "UObject/StructOnScope.h"
 #include "Templates/Tuple.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogFort, Log, All);
@@ -59,6 +63,15 @@ void UFortKismetLibrary::EquipFortAbilitySet(TScriptInterface<IAbilitySystemInte
     if (Params.Call(StaticClass()->GetDefaultObject()))
     {
         Params.Relocate(L"ReturnValue", &OutHandle, FFortAbilitySetHandle::StaticStruct()->GetStructureSize());
+    }
+}
+
+void UFortKismetLibrary::UnequipFortAbilitySet(const FFortAbilitySetHandle& AbilitySetHandle)
+{
+    Reflection::FParams Params(StaticFunction_UnequipFortAbilitySet(), true);
+    if (Params.CopyStruct(L"AbilitySetHandle", &AbilitySetHandle))
+    {
+        Params.Call(StaticClass()->GetDefaultObject());
     }
 }
 
@@ -83,6 +96,15 @@ static bool HasUnconsumedAmmo(UFortWorldItemDefinition* ItemDefinition)
     UFortWeaponItemDefinition* WeaponDefinition = Cast<UFortWeaponItemDefinition>(static_cast<UFortItemDefinition*>(ItemDefinition));
     UFortAmmoItemDefinition* AmmoDefinition = WeaponDefinition ? Cast<UFortAmmoItemDefinition>(WeaponDefinition->AmmoData.LoadSynchronous()) : nullptr;
     return AmmoDefinition && !AmmoDefinition->IsConsumed();
+}
+
+// Best guess, no build has the give's body: in Battle Royale and Creative a weapon a Blueprint gives comes loaded, as loot
+// does (#85). A new item's LoadedAmmo is 0 (13.00 0x2493660), and Creative's Item Granter and Class Designer give a gun and
+// nothing else unless their own "Give Extra Ammo" option is on (13.00 BP_Creative_ItemGranter, BP_Creative_ClassSettings):
+// with it off, a player without that ammo could not fire it. Every row of AthenaRangedWeapons with a magazine starts with one clip.
+static bool GivesLoadedWeapons(const UObject* WorldContextObject)
+{
+    return AFortGameModeAthena::GetCurrent(WorldContextObject) != nullptr;
 }
 
 void UFortKismetLibrary::GiveItemToInventoryOwner(TScriptInterface<IFortInventoryOwnerInterface> InventoryOwner, UFortWorldItemDefinition* ItemDefinition, int32_t NumberToGive, bool bNotifyPlayer, int32_t Level, bool bLoadFullClip, bool bDropOverflow, int32_t PickupInstigatorHandle)
@@ -113,8 +135,9 @@ void UFortKismetLibrary::GiveItemToInventoryOwner(TScriptInterface<IFortInventor
     UFortPickupInstigatorRegistryComponent::SetTrackedIndex(*ItemEntry, PickupInstigatorHandle);
 
     // The game's give keeps a backpack-limited item (a weapon, a trap) past the backpack's size, marked as overflow. A
-    // cheat's (#188) gives only what fits, as a pickup does (GiveItemEntry): the overflow is measured for those items
-    // too, existing stacks fill first, no new stack goes in once the backpack is full, and the rest drops below.
+    // cheat's (#188) and an ability's in Battle Royale (DropsAbilityGiveOverflow) give only what fits, as a pickup does
+    // (GiveItemEntry): the overflow is measured for those items too, existing stacks fill first, no new stack goes in once
+    // the backpack is full, and the rest drops below.
     const bool bBackpack = PlayerController && static_cast<AFortInventory*>(PlayerController->WorldInventory) == Inventory;
     const bool bFitOnly = bDropOverflow && bBackpack;
     const int32_t Count = NumberToGive - Inventory->GetOverflowAmount(*ItemEntry, bFitOnly);
@@ -180,9 +203,12 @@ void UFortKismetLibrary::GiveItemToInventoryOwner(TScriptInterface<IFortInventor
         }
         const FVector Location = Pawn->GetTransform().GetLocation();
         const bool bTracked = UFortPickupInstigatorRegistryComponent::GetTrackedIndex(*ItemEntry) != INDEX_NONE;
-        if (AFortPickup* Pickup = bTracked ? PlayerController->SpawnDropPickup(*ItemEntry, &Location, nullptr) : AFortPickup::CreatePickup(PlayerController->GetWorld(), *ItemEntry, &Location))
+        if (!UFortItemEntryComponent::SpawnDroppedActor(Pawn, *ItemEntry, Location))
         {
-            Pickup->TossPickup(Location, Pawn, 0);
+            if (AFortPickup* Pickup = bTracked ? PlayerController->SpawnDropPickup(*ItemEntry, &Location, nullptr) : AFortPickup::CreatePickup(PlayerController->GetWorld(), *ItemEntry, &Location))
+            {
+                Pickup->TossPickup(Location, Pawn, 0);
+            }
         }
     }
     EntryStruct->DestroyStruct(ItemEntry);
@@ -254,11 +280,12 @@ void UFortKismetLibrary::K2_GiveItemToAllPlayers(UObject* WorldContextObject, UF
         return;
     }
 
-    for (TObjectIterator<AFortPlayerController> It; It; ++It)
+    for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
     {
-        if (It->GetWorld() == World)
+        AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+        if (PlayerController)
         {
-            K2_GiveItemToPlayer(*It, ItemDefinition, NumberToGive, bNotifyPlayer);
+            K2_GiveItemToPlayer(PlayerController, ItemDefinition, NumberToGive, bNotifyPlayer, 1, GivesLoadedWeapons(World));
         }
     }
 #endif
@@ -278,8 +305,7 @@ int32_t UFortKismetLibrary::K2_RemoveItemFromPlayer(AFortPlayerController* Playe
     TArray<UFortWorldItem*>& Instances = ItemList.ItemInstances;
     for (int32_t Index = 0; Index < Instances.Num(); ++Index)
     {
-        FFortItemEntry& Entry = Instances[Index]->ItemEntry;
-        if (static_cast<UFortItemDefinition*>(Entry.ItemDefinition) == ItemDefinition)
+        if (Instances[Index] && static_cast<UFortItemDefinition*>(static_cast<FFortItemEntry&>(Instances[Index]->ItemEntry).ItemDefinition) == ItemDefinition)
         {
             Matching.Add(Instances[Index]);
         }
@@ -333,6 +359,19 @@ int32_t UFortKismetLibrary::K2_RemoveItemFromPlayerByGuid(AFortPlayerController*
 #endif
 }
 
+bool UFortKismetLibrary::IsActorWithinGoldenPOI(UObject* WorldContextObject, AActor* InActor)
+{
+    Reflection::FParams Params(FindStaticFunction_IsActorWithinGoldenPOI(), true);
+    return Params.Set(L"WorldContextObject", WorldContextObject) && Params.Set(L"InActor", InActor) && Params.Call(StaticClass()->GetDefaultObject()) && Params.Take<bool>(L"ReturnValue");
+}
+
+ABuildingGameplayActor* UFortKismetLibrary::SpawnBuildingGameplayActor(UClass* BGAClass, const FTransform& Transform, AActor* Instigator)
+{
+    Reflection::FParams Params(FindStaticFunction_SpawnBuildingGameplayActor(), true);
+    return Params.Set(L"BGAClass", BGAClass) && Params.Set(L"Transform", Transform) && Params.Set(L"Instigator", Instigator) && Params.Call(StaticClass()->GetDefaultObject()) ?
+        Params.Take<ABuildingGameplayActor*>(L"ReturnValue") : nullptr;
+}
+
 int32_t UFortKismetLibrary::K2_RemoveFortItemFromPlayer(AFortPlayerController* PlayerController, UFortItem* Item, int32_t AmountToRemove, bool bForceRemoval)
 {
 #if WITH_SERVER_CODE
@@ -341,8 +380,8 @@ int32_t UFortKismetLibrary::K2_RemoveFortItemFromPlayer(AFortPlayerController* P
     // shared return-0 stub. The Sneaky Snowman's weapon (B_SneakySnowman_Athena's K2_OnUnEquip) takes each of its items
     // that is at 0 with it (-1, true): its definition keeps the last one at 0 (bPersistInInventoryWhenFinalStackEmpty)
     // once worn, and it stayed in the inventory at 0 (#587).
-    UFortWorldItem* WorldItem = Cast<UFortWorldItem>(Item);
-    return WorldItem ? K2_RemoveItemFromPlayerByGuid(PlayerController, static_cast<FFortItemEntry&>(WorldItem->ItemEntry).ItemGuid, AmountToRemove, bForceRemoval) : 0;
+    // 21.40's (0x149EF2050) is this check and the controller's RemoveFortItemFromPlayer, stripped as well; Core's body is there.
+    return PlayerController && Item ? PlayerController->RemoveFortItemFromPlayer(Item, AmountToRemove, bForceRemoval) : 0;
 #else
     return 0;
 #endif
@@ -408,6 +447,78 @@ uint8_t UFortKismetLibrary::GetTeamAffiliation(const AActor* ActorA, const AActo
         return Reflection::InvalidEnumValue;
     }
     return Params.Take<uint8_t>(L"ReturnValue");
+}
+
+bool UFortKismetLibrary::OnSameTeam(const AActor* ActorA, const AActor* ActorB)
+{
+    UFunction* Function = FindStaticFunction_OnSameTeam();
+    UObject* LibraryDefault = Function ? StaticClass()->GetDefaultObject(false) : nullptr;
+    Reflection::FParams Params(Function);
+    return LibraryDefault && Params.Set(L"ActorA", ActorA) && Params.Set(L"ActorB", ActorB) && Params.Call(LibraryDefault) && Params.Take<bool>(L"ReturnValue");
+}
+
+UFortWorldItemDefinition* UFortKismetLibrary::GetUpgradedWeaponItemVerticalToRarity(const UFortWorldItemDefinition* ItemToUpgrade, uint8_t NewRarity)
+{
+    UFunction* const Function = FindStaticFunction_GetUpgradedWeaponItemVerticalToRarity();
+    UObject* const LibraryDefault = Function && ItemToUpgrade ? StaticClass()->GetDefaultObject(false) : nullptr;
+    Reflection::FParams Params(Function);
+    return LibraryDefault && Params.Set(L"ItemToUpgrade", ItemToUpgrade) && Params.Set(L"NewRarity", NewRarity) && Params.Call(LibraryDefault)
+        ? Params.Take<UFortWorldItemDefinition*>(L"ReturnValue") : nullptr;
+}
+
+bool UFortKismetLibrary::UpgradeAllWeaponsVerticalToRarity(AFortPlayerController* PlayerController, uint8_t NewRarity)
+{
+#if WITH_SERVER_CODE
+    // Best guess, no build has the body (21.40's exec 0x148226860 adds a bThrottle): each weapon becomes the one its upgrade
+    // path has at NewRarity, as the upgrade bench swaps it (ABuildingItemWeaponUpgradeActor): the old one goes, the new one
+    // comes loaded. The Midas Flopper (14.10's GA_Athena_MechanicFlopper) asks for Legendary.
+    AFortInventory* const Inventory = PlayerController ? static_cast<AFortInventory*>(PlayerController->WorldInventory) : nullptr;
+    if (!Inventory)
+    {
+        return false;
+    }
+    TArray<UFortWorldItem*>& Instances = static_cast<FFortItemList&>(Inventory->Inventory).ItemInstances;
+    TArray<TPair<FGuid, UFortWorldItemDefinition*>> Upgrades;
+    for (int32_t Index = 0; Index < Instances.Num(); ++Index)
+    {
+        const FFortItemEntry* const Entry = Instances[Index] ? &static_cast<const FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
+        UFortWeaponItemDefinition* const Weapon = Entry ? Cast<UFortWeaponItemDefinition>(static_cast<UFortItemDefinition*>(Entry->ItemDefinition)) : nullptr;
+        UFortWorldItemDefinition* const Upgraded = Weapon ? GetUpgradedWeaponItemVerticalToRarity(Weapon, NewRarity) : nullptr;
+        if (Upgraded && Upgraded != Weapon)
+        {
+            Upgrades.Add({ static_cast<FGuid>(Entry->ItemGuid), Upgraded });
+        }
+    }
+
+    const AFortPawn* const Pawn = PlayerController->MyFortPawn;
+    const AFortWeapon* const HeldWeapon = Pawn ? static_cast<AFortWeapon*>(Pawn->CurrentWeapon) : nullptr;
+    const FGuid HeldGuid = HeldWeapon ? static_cast<FGuid>(HeldWeapon->ItemEntryGuid) : FGuid();
+    int32_t Upgraded = 0;
+    for (const auto& [ItemGuid, UpgradedItem] : Upgrades)
+    {
+        if (K2_RemoveItemFromPlayerByGuid(PlayerController, ItemGuid, -1, true) <= 0)
+        {
+            continue;
+        }
+        const TArray<UFortWorldItem*> Before = Instances;
+        K2_GiveItemToPlayer(PlayerController, UpgradedItem, 1, true, 1, true);
+        ++Upgraded;
+        // A weapon in hand is followed by its upgrade, as a pickup's swap does (AFortPickup::GivePickupToPlayer).
+        for (int32_t Index = 0; HeldGuid.IsValid() && HeldGuid == ItemGuid && Index < Instances.Num(); ++Index)
+        {
+            const FFortItemEntry* const Entry = Instances[Index] && !Before.Contains(Instances[Index]) ? &static_cast<const FFortItemEntry&>(Instances[Index]->ItemEntry) : nullptr;
+            if (Entry && static_cast<UFortItemDefinition*>(Entry->ItemDefinition) == UpgradedItem && AFortPlayerController::FindStaticFunction_ClientEquipItem())
+            {
+                PlayerController->ClientEquipItem(Entry->ItemGuid, true);
+                break;
+            }
+        }
+    }
+    UE_LOG(LogFortKismetLibrary, Log, TEXT("UpgradeAllWeaponsVerticalToRarity: %d of %s's weapons upgraded to rarity %d"), Upgraded, *PlayerController->GetName(), NewRarity);
+    return Upgraded > 0;
+#else
+    return false;
+#endif
 }
 
 bool UFortKismetLibrary::MakeGameplayEffectContainerSpecFromAbilityComponent(const void* EffectContainer, UAbilitySystemComponent* AbilityComp, int32_t GameplayEffectLevel, void* OutSpec)
@@ -517,11 +628,12 @@ void UFortKismetLibrary::K2_RemoveItemFromAllPlayers(UObject* WorldContextObject
         return;
     }
 
-    for (TObjectIterator<AFortPlayerController> It; It; ++It)
+    for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
     {
-        if (It->GetWorld() == World)
+        AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+        if (PlayerController)
         {
-            K2_RemoveItemFromPlayer(*It, ItemDefinition, AmountToRemove);
+            K2_RemoveItemFromPlayer(PlayerController, ItemDefinition, AmountToRemove);
         }
     }
 #endif
@@ -675,11 +787,47 @@ AFortPickup* UFortKismetLibrary::K2_SpawnPickupInWorldWithClass(UObject* WorldCo
 #endif
 }
 
+AFortPickup* UFortKismetLibrary::SpawnItemVariantPickupInWorld(UObject* WorldContextObject, UFortWorldItemDefinition* WorldItemDefinition, int32_t NumberToSpawn, const FVector& Position, const FVector& Direction, int32_t OverrideMaxStackCount,
+    bool bToss, bool bRandomRotation, bool bBlockedFromAutoPickup, int32_t PickupInstigatorHandle, uint8_t SourceType, uint8_t Source, AFortPlayerController* OptionalOwnerPC, bool bPickupOnlyRelevantToOwner,
+    const FGameplayTagContainer& RequiredTags)
+{
+    // Best guess: no build on hand has the body (13.00's native and 21.40's, 0x149f007a0, are client stubs). It spawns as
+    // K2_SpawnPickupInWorld does with the same values, then gives the item one of its variants. The fishing spot attaches
+    // the pickup to its hook itself (K2_AttachToComponent) after this returns.
+    AFortPickup* const Pickup = K2_SpawnPickupInWorld(WorldContextObject, WorldItemDefinition, NumberToSpawn, Position, Direction, OverrideMaxStackCount, bToss, bRandomRotation, bBlockedFromAutoPickup,
+        PickupInstigatorHandle, static_cast<int32_t>(SourceType), Source, OptionalOwnerPC, bPickupOnlyRelevantToOwner);
+#if WITH_SERVER_CODE
+    if (const UFortItemDefToItemVariantDataMapping* const VariantMapping = Pickup ? UFortItemDefToItemVariantDataMapping::Get() : nullptr)
+    {
+        VariantMapping->PickVariantFor(Pickup->PrimaryPickupItemEntry, Pickup->GetWorld(), Position, RequiredTags);
+    }
+#endif
+    return Pickup;
+}
+
+EFortDayPhase UFortKismetLibrary::GetCurrentDayPhase(UObject* WorldContextObject)
+{
+    Reflection::FParams Params(FindStaticFunction_GetCurrentDayPhase());
+    Params.Set(L"WorldContextObject", WorldContextObject);
+    return Params.Call(StaticClass()->GetDefaultObject()) ? Params.Take<EFortDayPhase>(L"ReturnValue") : EFortDayPhase::GetMorning();
+}
+
 bool UFortKismetLibrary::PickLootTierKeyAndLootTierFromTierGroup(FName& OutLootTierKey, int32_t& OutLootTier, FName TierGroupName, int32_t WorldLevel, int32_t ForcedLootTier, const FGameplayTagContainer& ContextTags)
 {
     TArray<FFortLootTierRow> Rows;
     float TotalWeight = 0.0f;
     UFortLootTier::GetLootTierRows(Rows, TotalWeight, TierGroupName, WorldLevel, -1, ContextTags, ELootQuotaLevel::GetUnlimited());
+
+    // GA_Perk_H_DeadDrop_T01_C::CheckQuota asks for Destruction_OreMedium_NoQuota and Destruction_OreHigh_NoQuota. The tables
+    // Core ships have no such group. Best guess from the name: the same rows, whatever their quota level.
+    if (Rows.Num() == 0)
+    {
+        FString QuotaGroup = TierGroupName.ToString();
+        if (QuotaGroup.RemoveFromEnd(L"_NoQuota"))
+        {
+            UFortLootTier::GetLootTierRows(Rows, TotalWeight, FName(*QuotaGroup), WorldLevel, -1, ContextTags, ELootQuotaLevel::GetNumLevels());
+        }
+    }
 
     if (ForcedLootTier != -1)
     {
@@ -833,6 +981,41 @@ TArray<AFortPickup*> UFortKismetLibrary::DropInstancedLootAtLocation(UObject* Wo
     return DropInstancedLootFor(WorldContextObject ? WorldContextObject->GetWorld() : nullptr, nullptr, LootTierGroup, RelevantPlayers, bAllowCombining, DropLocation, SourceTypeFlag);
 }
 
+TArray<AFortPickup*> UFortKismetLibrary::K2_SpawnPickupInWorldWithLootTier(UObject* WorldContextObject, FName LootTierName, const FVector& Position, int32_t OverrideMaxStackCount, bool bToss, uint8_t SourceType, uint8_t Source)
+{
+    TArray<AFortPickup*> Pickups;
+#if WITH_SERVER_CODE
+    // Epic's body is in no build Core has. Best guess from the parameters: PickLootDrops with the tier group's name, then a
+    // pickup of each entry as K2_SpawnPickupInWorld spawns its one item.
+    UWorld* const World = WorldContextObject ? WorldContextObject->GetWorld() : nullptr;
+    if (!World || LootTierName.IsNone())
+    {
+        return Pickups;
+    }
+    AFortGameState* const GameState = Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState()));
+    TStructArray<FFortItemEntry> LootDrops{};
+    PickLootDrops(WorldContextObject, LootDrops, LootTierName, GameState ? static_cast<int32_t>(GameState->WorldLevel) : 0, -1);
+    const FRotator Rotation(0.0f, 0.0f, 0.0f);
+    for (int32_t Index = 0; Index < LootDrops.Num(); ++Index)
+    {
+        const FFortItemEntry& Entry = LootDrops[Index];
+        // The tables' empty rolls are an entry of none (WorldList.AthenaLoot.Empty).
+        if (static_cast<int32_t>(Entry.Count) <= 0 || !Cast<UFortWorldItemDefinition>(static_cast<UFortItemDefinition*>(Entry.ItemDefinition)))
+        {
+            continue;
+        }
+        if (AFortPickup* const Pickup = AFortPickup::CreatePickup(World, Entry, &Position, &Rotation, nullptr, nullptr, SourceType, Source))
+        {
+            Pickup->TossPickup(Position, nullptr, OverrideMaxStackCount, bToss, SourceType);
+            Pickups.Add(Pickup);
+        }
+    }
+    LootDrops.Empty();
+    UE_LOG(LogFortKismetLibrary, Log, TEXT("K2_SpawnPickupInWorldWithLootTier: %s drops %d pickup(s) of %s"), *GetNameSafe(WorldContextObject), Pickups.Num(), *LootTierName.ToString());
+#endif
+    return Pickups;
+}
+
 bool UFortKismetLibrary::PickLootDropsWithNamedWeights(UObject* WorldContextObject, TStructArray<FFortItemEntry>& OutLootToDrop, FName TierGroupName, int32_t WorldLevel, const TMap<FName, float>& NamedWeightsMap, int32_t ForcedLootTier)
 {
 #if WITH_SERVER_CODE
@@ -870,6 +1053,18 @@ bool UFortKismetLibrary::GetSafeZoneLocation(UObject* WorldContextObject, int32_
     }
     OutLocation = *Location;
     return true;
+}
+
+bool UFortKismetLibrary::ApplyGlobalEnvironmentDamageToActor(AActor* DamageTargetActor, float EnvironmentDamage, UClass* EnvironmentDamageGE)
+{
+    UFunction* const Function = FindStaticFunction_ApplyGlobalEnvironmentDamageToActor();
+    if (!Function || !DamageTargetActor)
+    {
+        return false;
+    }
+    Reflection::FParams Params(Function, true);
+    return Params.Set(L"DamageTargetActor", DamageTargetActor) && Params.Set(L"EnvironmentDamage", EnvironmentDamage) && Params.Set(L"EnvironmentDamageGE", EnvironmentDamageGE)
+        && Params.Call(StaticClass()->GetDefaultObject());
 }
 
 bool UFortKismetLibrary::HasCreateTossAmmoPickup()
@@ -968,6 +1163,48 @@ DEFINE_FUNCTION(UFortKismetLibrary::execGetAIGoalManager)
     P_NATIVE_END;
 }
 
+// An actor picked up through its own Blueprint gives its item here (13.40's Gas Can, BGA_Petrol_Pickup; 13.20's bouncer and remote
+// explosive). With a full backpack its client lets the player take it only where the held item can go (CountInventoryOverflowFromAddingItem
+// with bFromPickup, 13.40 0x294BA30 -> AFortPlayerControllerAthena's 0x1F44D50), so the server swaps, as for a pickup. Without it the item
+// went past the backpack, where Battle Royale shows nothing. Only a BuildingGameplayActor's give: Creative's devices are props, and
+// loadouts, abilities and game modes give items the player didn't pick up.
+static bool SwapForGivingActor(const UObject* Giver, UObject* InventoryOwner, UFortWorldItemDefinition* ItemDefinition, int32_t NumberToGive, int32_t Level)
+{
+#if WITH_SERVER_CODE
+    static UClass* const GameplayActorClass = FindObject<UClass>(nullptr, L"/Script/FortniteGame.BuildingGameplayActor");
+    AFortPlayerController* const PlayerController = Giver && GameplayActorClass && Giver->IsA(GameplayActorClass) ? Cast<AFortPlayerController>(InventoryOwner) : nullptr;
+    if (!PlayerController || !ItemDefinition || NumberToGive <= 0 || !AFortGameModeAthena::GetCurrent(PlayerController))
+    {
+        return false;
+    }
+    FStructOnScope EntryStorage(FFortItemEntry::StaticStruct());
+    FFortItemEntry* const ItemEntry = reinterpret_cast<FFortItemEntry*>(EntryStorage.GetStructMemory());
+    FFortItemEntry::Construct(ItemEntry, ItemDefinition, NumberToGive, FMath::Max(Level, 0));
+    return AFortPickup::DropHeldItemForSwap(PlayerController, *ItemEntry);
+#else
+    return false;
+#endif
+}
+
+// An ability gives a player an item there is no room for (GA_Athena_Fireflies_Grant's jar): it drops at the pawn instead of
+// lying past the backpack, where Battle Royale shows nothing. Best guess, the give's body is cut (21.40 0x149EE8BD0). Epic
+// likely asked CountInventoryOverflowFromAddingItem (13.40 0x294BA30), whose IsItemDescriptionAllowedInOverflow (21.40's
+// name, 13.40 0x1F44D50) refuses a weapon or consumable while the held item can't be replaced (the pickaxe). While it can,
+// bDropCurrentItemOnOverflow, on by default, suggests that Epic dropped the held item; here it stays, as the player asked
+// for no swap. A gadget is its ability's own equipment (the Shadow Bomb's) and stays past the backpack.
+static bool DropsAbilityGiveOverflow(const UObject* Giver, UObject* InventoryOwner, UFortWorldItemDefinition* ItemDefinition, int32_t NumberToGive)
+{
+#if WITH_SERVER_CODE
+    const AFortPlayerController* const PlayerController = Cast<UGameplayAbility>(Giver) ? Cast<AFortPlayerController>(InventoryOwner) : nullptr;
+    return PlayerController && PlayerController->MyFortPawn && AFortGameModeAthena::GetCurrent(PlayerController)
+        && ItemDefinition && !Cast<UFortGadgetItemDefinition>(ItemDefinition) && UFortWorldItemDefinition::HasForceStayInOverflow()
+        && ItemDefinition->bInventorySizeLimited && !ItemDefinition->bForceIntoOverflow && !ItemDefinition->bForceStayInOverflow
+        && ItemDefinition->bCanBeDropped && !ItemDefinition->ShouldDestroyOnDrop(NumberToGive);
+#else
+    return false;
+#endif
+}
+
 DEFINE_FUNCTION(UFortKismetLibrary::execGiveItemToInventoryOwner)
 {
     // 8.20 added ItemLevel (CL-5625478's exec, 0x1892310, reads five parameters). Reading four left the call's bytecode
@@ -995,7 +1232,29 @@ DEFINE_FUNCTION(UFortKismetLibrary::execGiveItemToInventoryOwner)
     }
     P_FINISH;
     P_NATIVE_BEGIN;
-    GiveItemToInventoryOwner(Z_Param_InventoryOwner, Z_Param_ItemDefinition, Z_Param_NumberToGive, Z_Param_bNotifyPlayer, Z_Param_ItemLevel, false, false, Z_Param_PickupInstigatorHandle);
+    const bool bSwapped = SwapForGivingActor(P_STACK.Object, Z_Param_InventoryOwner.GetObject(), Z_Param_ItemDefinition, Z_Param_NumberToGive, Z_Param_ItemLevel);
+    GiveItemToInventoryOwner(Z_Param_InventoryOwner, Z_Param_ItemDefinition, Z_Param_NumberToGive, Z_Param_bNotifyPlayer, Z_Param_ItemLevel,
+        GivesLoadedWeapons(Z_Param_InventoryOwner.GetObject()), DropsAbilityGiveOverflow(P_STACK.Object, Z_Param_InventoryOwner.GetObject(), Z_Param_ItemDefinition, Z_Param_NumberToGive),
+        Z_Param_PickupInstigatorHandle);
+    if (bSwapped && AFortPlayerController::FindStaticFunction_ClientEquipItem())
+    {
+        // The swapped-in item goes into the player's hands (AFortPickup::GivePickupToPlayer). The give adds new items at the end.
+        AFortPlayerController* const PlayerController = Cast<AFortPlayerController>(Z_Param_InventoryOwner.GetObject());
+        const TArray<UFortWorldItem*>& Instances = static_cast<FFortItemList&>(static_cast<AFortInventory*>(PlayerController->WorldInventory)->Inventory).ItemInstances;
+        for (int32_t Index = Instances.Num() - 1; Index >= 0; --Index)
+        {
+            if (!Instances[Index])
+            {
+                continue;
+            }
+            const FFortItemEntry& Entry = Instances[Index]->ItemEntry;
+            if (static_cast<UFortItemDefinition*>(Entry.ItemDefinition) == Z_Param_ItemDefinition && !Entry.inventory_overflow_date)
+            {
+                PlayerController->ClientEquipItem(Entry.ItemGuid, true);
+                break;
+            }
+        }
+    }
     P_NATIVE_END;
 }
 
@@ -1005,7 +1264,14 @@ DEFINE_FUNCTION(UFortKismetLibrary::execAddRegenItemToInventoryOwner)
     P_GET_OBJECT(UFortWorldItemDefinition, Z_Param_RegenItemDefinition);
     P_GET_PROPERTY(UIntProperty, Z_Param_NumberToGive);
     P_GET_UBOOL(Z_Param_bNotifyPlayer);
-    P_GET_UBOOL(Z_Param_bResetRegenCooldown);
+    // Not a parameter before 8.20 (7.40's exec 0x171CD90 steps four).
+    static const bool bHasResetRegenCooldown = StaticFunction_AddRegenItemToInventoryOwner()->FindPropertyByName(FName(L"bResetRegenCooldown", FNAME_Find)) != nullptr;
+    bool Z_Param_bResetRegenCooldown = false;
+    if (bHasResetRegenCooldown)
+    {
+        P_GET_UBOOL(Z_Param_bResetRegenCooldownParam);
+        Z_Param_bResetRegenCooldown = Z_Param_bResetRegenCooldownParam;
+    }
     P_FINISH;
     P_NATIVE_BEGIN;
     AddRegenItemToInventoryOwner(Z_Param_InventoryOwner, Z_Param_RegenItemDefinition, Z_Param_NumberToGive, Z_Param_bNotifyPlayer, Z_Param_bResetRegenCooldown);
@@ -1020,7 +1286,7 @@ DEFINE_FUNCTION(UFortKismetLibrary::execK2_GiveItemToPlayer)
     P_GET_UBOOL(Z_Param_bNotifyPlayer);
     P_FINISH;
     P_NATIVE_BEGIN;
-    K2_GiveItemToPlayer(Z_Param_PlayerController, Z_Param_ItemDefinition, Z_Param_NumberToGive, Z_Param_bNotifyPlayer);
+    K2_GiveItemToPlayer(Z_Param_PlayerController, Z_Param_ItemDefinition, Z_Param_NumberToGive, Z_Param_bNotifyPlayer, 1, GivesLoadedWeapons(Z_Param_PlayerController));
     P_NATIVE_END;
 }
 
@@ -1248,6 +1514,43 @@ DEFINE_FUNCTION(UFortKismetLibrary::execK2_SpawnPickupInWorldWithClass)
     P_NATIVE_END;
 }
 
+DEFINE_FUNCTION(UFortKismetLibrary::execSpawnItemVariantPickupInWorld)
+{
+    P_GET_OBJECT(UObject, Z_Param_WorldContextObject);
+    static const bool bTakesParams = FindStaticFunction_SpawnItemVariantPickupInWorld()->FindPropertyByName(FName(L"Params", FNAME_Find)) != nullptr;
+    if (bTakesParams)
+    {
+        FStructOnScope Z_Param_Params(FSpawnItemVariantParams::StaticStruct());
+        P_STACK.StepCompiledIn<UStructProperty>(Z_Param_Params.GetStructMemory());
+        P_FINISH;
+        P_NATIVE_BEGIN;
+        const FSpawnItemVariantParams& Params = *reinterpret_cast<const FSpawnItemVariantParams*>(Z_Param_Params.GetStructMemory());
+        *static_cast<AFortPickup**>(RESULT_PARAM) = SpawnItemVariantPickupInWorld(Z_Param_WorldContextObject, Params.WorldItemDefinition, Params.NumberToSpawn, Params.Position, Params.Direction, Params.OverrideMaxStackCount,
+            Params.bToss, Params.bRandomRotation, Params.bBlockedFromAutoPickup, Params.PickupInstigatorHandle, Params.SourceType, Params.Source, Params.OptionalOwnerPC, Params.bPickupOnlyRelevantToOwner, Params.RequiredTags);
+        P_NATIVE_END;
+        return;
+    }
+    // 13.00's exec (0xffff8008cb414f00, RVA 0x2DD4F00) steps these fourteen and calls the return-0 stub at +0x3B2.
+    P_GET_OBJECT(UFortWorldItemDefinition, Z_Param_WorldItemDefinition);
+    P_GET_PROPERTY(UIntProperty, Z_Param_NumberToSpawn);
+    P_GET_STRUCT(FVector, Z_Param_Position);
+    P_GET_STRUCT(FVector, Z_Param_Direction);
+    P_GET_PROPERTY(UIntProperty, Z_Param_OverrideMaxStackCount);
+    P_GET_UBOOL(Z_Param_bToss);
+    P_GET_UBOOL(Z_Param_bRandomRotation);
+    P_GET_UBOOL(Z_Param_bBlockedFromAutoPickup);
+    P_GET_PROPERTY(UIntProperty, Z_Param_PickupInstigatorHandle);
+    P_GET_PROPERTY(UByteProperty, Z_Param_SourceType);
+    P_GET_PROPERTY(UByteProperty, Z_Param_Source);
+    P_GET_OBJECT(AFortPlayerController, Z_Param_OptionalOwnerPC);
+    P_GET_UBOOL(Z_Param_bPickupOnlyRelevantToOwner);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    *static_cast<AFortPickup**>(RESULT_PARAM) = SpawnItemVariantPickupInWorld(Z_Param_WorldContextObject, Z_Param_WorldItemDefinition, Z_Param_NumberToSpawn, Z_Param_Position, Z_Param_Direction, Z_Param_OverrideMaxStackCount, Z_Param_bToss,
+        Z_Param_bRandomRotation, Z_Param_bBlockedFromAutoPickup, Z_Param_PickupInstigatorHandle, Z_Param_SourceType, Z_Param_Source, Z_Param_OptionalOwnerPC, Z_Param_bPickupOnlyRelevantToOwner);
+    P_NATIVE_END;
+}
+
 DEFINE_FUNCTION(UFortKismetLibrary::execK2_GiveBuildingResource)
 {
     // 6.21's exec (0x1553060): the controller, the EFortResourceType byte and the amount.
@@ -1257,6 +1560,50 @@ DEFINE_FUNCTION(UFortKismetLibrary::execK2_GiveBuildingResource)
     P_FINISH;
     P_NATIVE_BEGIN;
     K2_GiveBuildingResource(Z_Param_Controller, Z_Param_ResourceType, Z_Param_ResourceAmount);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(UFortKismetLibrary::execUpgradeAllWeaponsVerticalToRarity)
+{
+    // 14.10's exec (0x30B3C50): the controller and the EFortRarity byte. 15.00's (0x31E9190) steps a bThrottle after them,
+    // whose use isn't known (no build has the body).
+    P_GET_OBJECT(AFortPlayerController, Z_Param_PlayerController);
+    P_GET_PROPERTY(UByteProperty, Z_Param_NewRarity);
+    static const bool bHasThrottle = FindStaticFunction_UpgradeAllWeaponsVerticalToRarity()->NumParms == 4;
+    if (bHasThrottle)
+    {
+        P_GET_UBOOL(Z_Param_bThrottle);
+    }
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    *static_cast<bool*>(RESULT_PARAM) = UpgradeAllWeaponsVerticalToRarity(Z_Param_PlayerController, Z_Param_NewRarity);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(UFortKismetLibrary::execSetExtendedSafeZoneInfo)
+{
+    // 14.40's exec (0x3100D50, shared with other functions of an object and a bool).
+    P_GET_OBJECT(AActor, Z_Param_ControllerOrPawn);
+    P_GET_UBOOL(Z_Param_bEnable);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    SetExtendedSafeZoneInfo(Z_Param_ControllerOrPawn, Z_Param_bEnable);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(UFortKismetLibrary::execK2_SpawnPickupInWorldWithLootTier)
+{
+    // 14.00's exec (0x300A0D0) reads these seven.
+    P_GET_OBJECT(UObject, Z_Param_WorldContextObject);
+    P_GET_PROPERTY(UNameProperty, Z_Param_LootTierName);
+    P_GET_STRUCT(FVector, Z_Param_Position);
+    P_GET_PROPERTY(UIntProperty, Z_Param_OverrideMaxStackCount);
+    P_GET_UBOOL(Z_Param_bToss);
+    P_GET_PROPERTY(UByteProperty, Z_Param_SourceType);
+    P_GET_PROPERTY(UByteProperty, Z_Param_Source);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    *static_cast<TArray<AFortPickup*>*>(Z_Param__Result) = K2_SpawnPickupInWorldWithLootTier(Z_Param_WorldContextObject, Z_Param_LootTierName, Z_Param_Position, Z_Param_OverrideMaxStackCount, Z_Param_bToss, Z_Param_SourceType, Z_Param_Source);
     P_NATIVE_END;
 }
 
@@ -1291,15 +1638,6 @@ DEFINE_FUNCTION(UFortKismetLibrary::execDropInstancedLootAtLocation)
     *static_cast<TArray<AFortPickup*>*>(Z_Param__Result) = DropInstancedLootAtLocation(Z_Param_WorldContextObject, Z_Param_LootTierGroup, Z_Param_RelevantPlayers, Z_Param_bAllowCombining, Z_Param_DropLocation, Z_Param_SourceTypeFlag);
     P_NATIVE_END;
 }
-
-#if WITH_SERVER_CODE
-// The stub a stripped native returning a TArray is left with (12.21 0x...5DDDC700, 340 callers): the empty array.
-static bool IsEmptyArrayReturn(uintptr_t Function)
-{
-    static const uint8_t EmptyArrayReturn[] = { 0x33, 0xC0, 0x48, 0x89, 0x01, 0x48, 0x89, 0x41, 0x08, 0x48, 0x8B, 0xC1, 0xC3 };
-    return Function && std::memcmp(reinterpret_cast<const void*>(Function), EmptyArrayReturn, sizeof(EmptyArrayReturn)) == 0;
-}
-#endif
 
 void UFortKismetLibrary::HookNatives()
 {
@@ -1376,9 +1714,12 @@ void UFortKismetLibrary::HookNatives()
 
     // Stripped from 9.21 on at least (9.21, 9.30, 9.40, 9.41, 10.00-10.40, 11.00 CL-9603448 exec 0x1FEBCC0, 11.01 0x1FECE70,
     // through 12.30; 10.40 exec 0x1E5B770): the exec reads its five parameters and calls the shared empty function. Older
-    // builds decide by the stub test; a signature other than the five parameters stepped below is left alone.
+    // builds decide by the stub test: 7.40's exec (0x171CD90) has no bResetRegenCooldown and calls the empty function too.
+    // A signature other than these two is left alone.
     UFunction* const AddRegenItem = FindStaticFunction_AddRegenItemToInventoryOwner();
-    const bool bAddRegenItemSignature = AddRegenItem && AddRegenItem->NumParms == 5 && AddRegenItem->FindPropertyByName(FName(L"bResetRegenCooldown", FNAME_Find)) != nullptr;
+    const bool bHasResetRegenCooldown = AddRegenItem && AddRegenItem->FindPropertyByName(FName(L"bResetRegenCooldown", FNAME_Find)) != nullptr;
+    const bool bAddRegenItemSignature = AddRegenItem && AddRegenItem->NumParms == (bHasResetRegenCooldown ? 5 : 4) && AddRegenItem->FindPropertyByName(FName(L"RegenItemDefinition", FNAME_Find)) != nullptr
+        && AddRegenItem->FindPropertyByName(FName(L"bNotifyPlayer", FNAME_Find)) != nullptr;
     if (uint8_t* const AddRegenItemCall = bAddRegenItemSignature ? Finder::ImplementationCall(AddRegenItem) : nullptr)
     {
         const bool bStripped = Finder::IsStubFunction(Finder::RelativeTarget(reinterpret_cast<uintptr_t>(AddRegenItemCall), 1, 5));
@@ -1451,6 +1792,20 @@ void UFortKismetLibrary::HookNatives()
             UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::K2_GiveBuildingResource is native in this build"));
         }
     }
+
+    // From 14.10, where the exec (0x30B3C50) calls the return-false stub, with the two parameters the exec steps (15.00:
+    // three, with bThrottle).
+    if (UFunction* const UpgradeAllWeapons = FindStaticFunction_UpgradeAllWeaponsVerticalToRarity(); UpgradeAllWeapons
+        && (UpgradeAllWeapons->NumParms == 3 || (UpgradeAllWeapons->NumParms == 4 && UpgradeAllWeapons->FindPropertyByName(FName(L"bThrottle", FNAME_Find))))
+        && UpgradeAllWeapons->FindPropertyByName(FName(L"NewRarity", FNAME_Find)) && FindStaticFunction_GetUpgradedWeaponItemVerticalToRarity())
+    {
+        const bool bStripped = Finder::StrippedBodyCall(UpgradeAllWeapons, &Finder::IsStubFunction) != nullptr;
+        if (bStripped)
+        {
+            UpgradeAllWeapons->SetNativeFunc(&execUpgradeAllWeaponsVerticalToRarity);
+        }
+        UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::UpgradeAllWeaponsVerticalToRarity %s"), bStripped ? L"is stripped, restored" : L"is native in this build");
+    }
 #endif
 
 #if WITH_SERVER_CODE
@@ -1460,7 +1815,7 @@ void UFortKismetLibrary::HookNatives()
              MakeTuple(FindStaticFunction_DropInstancedLoot(), &execDropInstancedLoot, L"UFortKismetLibrary::DropInstancedLoot", L"bAllowCombining"),
              MakeTuple(FindStaticFunction_DropInstancedLootAtLocation(), &execDropInstancedLootAtLocation, L"UFortKismetLibrary::DropInstancedLootAtLocation", L"SourceTypeFlag") })
     {
-        if (Function && Function->FindPropertyByName(FName(LastParameter, FNAME_Find)) && Finder::StrippedBodyCall(Function, &IsEmptyArrayReturn))
+        if (Function && Function->FindPropertyByName(FName(LastParameter, FNAME_Find)) && Finder::StrippedBodyCall(Function, &Finder::IsEmptyArrayReturn))
         {
             Function->SetNativeFunc(Native);
             UE_LOG(LogFort, Log, TEXT("Hook %s: native"), Name);
@@ -1468,7 +1823,51 @@ void UFortKismetLibrary::HookNatives()
     }
 #endif
 
+#if WITH_SERVER_CODE
+    // Only where the exec calls the empty-TArray stub and the UFunction has exactly the seven parameters (and the return
+    // value) the exec steps.
+    if (UFunction* const Function = FindStaticFunction_K2_SpawnPickupInWorldWithLootTier(); Function && Function->NumParms == 8 && Function->FindPropertyByName(FName(L"LootTierName", FNAME_Find))
+        && Function->FindPropertyByName(FName(L"OverrideMaxStackCount", FNAME_Find)) && Function->FindPropertyByName(FName(L"bToss", FNAME_Find)) && Function->FindPropertyByName(FName(L"Source", FNAME_Find)))
+    {
+        const bool bStripped = Finder::StrippedBodyCall(Function, &Finder::IsEmptyArrayReturn) != nullptr;
+        if (bStripped)
+        {
+            Function->SetNativeFunc(&execK2_SpawnPickupInWorldWithLootTier);
+        }
+        UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::K2_SpawnPickupInWorldWithLootTier %s"), bStripped ? L"is stripped, restored" : L"is native in this build");
+    }
+#endif
+
+#if WITH_SERVER_CODE
+    if (UFunction* const Function = FindStaticFunction_SetExtendedSafeZoneInfo(); Function && Function->NumParms == 2 && Function->FindPropertyByName(FName(L"ControllerOrPawn", FNAME_Find))
+        && Function->FindPropertyByName(FName(L"bEnable", FNAME_Find)) && AFortSafeZoneIndicator::HasFutureReplicator() && AFortSafeZoneIndicatorFuture::HasNextNextCircle())
+    {
+        const bool bStripped = Finder::StrippedBodyCall(Function, &Finder::IsStubFunction) != nullptr;
+        const bool bRestored = bStripped && Finder::ResolveSafeZoneWhitelistedPlayersLive(AFortSafeZoneIndicator::FutureReplicatorOffset());
+        if (bRestored)
+        {
+            Function->SetNativeFunc(&execSetExtendedSafeZoneInfo);
+        }
+        UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::SetExtendedSafeZoneInfo %s"), bRestored ? L"is stripped, restored" : bStripped ? L"is stripped, not restored" : L"is native in this build");
+    }
+#endif
+
     HookSpawnPickupNatives();
+}
+
+// Epic's body is in no build Core has; the 21.40 names (AFortSafeZoneIndicatorFuture::SetWhitelistedPlayer) say what it does.
+void UFortKismetLibrary::SetExtendedSafeZoneInfo(const AActor* ControllerOrPawn, bool bEnable)
+{
+#if WITH_SERVER_CODE
+    AActor* const Actor = const_cast<AActor*>(ControllerOrPawn);
+    const APawn* const Pawn = Cast<APawn>(Actor);
+    AController* const Controller = Pawn ? static_cast<AController*>(Pawn->Controller) : Cast<AController>(Actor);
+    if (const APlayerController* const PlayerController = Cast<APlayerController>(Controller))
+    {
+        UE_LOG(LogFort, Log, TEXT("SetExtendedSafeZoneInfo: %s %s"), *PlayerController->GetName(), bEnable ? L"is sent the storm circle after the next" : L"no longer is");
+        AFortSafeZoneIndicatorFuture::SetWhitelistedPlayer(PlayerController, bEnable);
+    }
+#endif
 }
 
 void UFortKismetLibrary::ChangeTeam(AActor* PlayerToSwitch, AActor* Instigator, uint8_t NewTeam, const FGameplayTagContainer& ChangeTeamTags)
@@ -1587,6 +1986,32 @@ void UFortKismetLibrary::HookSpawnPickupNatives()
         else
         {
             UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::K2_SpawnPickupInWorldWithClass is native in this build"));
+        }
+    }
+
+    // 13.00 on, where the exec calls a stub: 13.00's fourteen flat parameters or 13.20's one FSpawnItemVariantParams.
+    if (UFunction* SpawnItemVariant = FindStaticFunction_SpawnItemVariantPickupInWorld())
+    {
+        uint8_t* NativeCall = Finder::ImplementationCall(SpawnItemVariant);
+        const bool bFlatParameters = SpawnItemVariant->FindPropertyByName(FName(L"WorldItemDefinition", FNAME_Find)) != nullptr
+            && SpawnItemVariant->FindPropertyByName(FName(L"bPickupOnlyRelevantToOwner", FNAME_Find)) != nullptr;
+        const bool bParamsStruct = SpawnItemVariant->FindPropertyByName(FName(L"Params", FNAME_Find)) != nullptr && FSpawnItemVariantParams::StaticStruct();
+        if (!bFlatParameters && !bParamsStruct)
+        {
+            UE_LOG(LogFort, Warning, TEXT("Finder: UFortKismetLibrary::SpawnItemVariantPickupInWorld has parameters Core doesn't step, left as the build has it"));
+        }
+        // With FSpawnItemVariantParams the stripped body only frees its RequiredTags and returns null (13.20 CL-13777676
+        // 0x23EB690, 13.30 CL-13884634 0x2457EC0). The exec copies the struct before it calls that, so ImplementationCall
+        // names the copy.
+        else if ((NativeCall && Finder::IsStubFunction(Finder::RelativeTarget(reinterpret_cast<uintptr_t>(NativeCall), 1, 5)))
+            || (bParamsStruct && Finder::StrippedBodyCall(SpawnItemVariant, &Finder::FreesArgumentsOnly)))
+        {
+            SpawnItemVariant->SetNativeFunc(&execSpawnItemVariantPickupInWorld);
+            UE_LOG(LogFort, Log, TEXT("Hook UFortKismetLibrary::SpawnItemVariantPickupInWorld: native"));
+        }
+        else
+        {
+            UE_LOG(LogFort, Log, TEXT("Finder: UFortKismetLibrary::SpawnItemVariantPickupInWorld is native in this build"));
         }
     }
 #endif

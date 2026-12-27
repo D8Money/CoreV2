@@ -37,6 +37,40 @@ namespace EVolumeState
     inline constexpr uint8_t Ready = 3;
 }
 
+// The island limits of the build's DefaultGame.ini (UFortCreativeBudgeterData): how many actors of a class, or from 13.20
+// (CL-13777676) pickups of an item, an island holds at once.
+struct FFortCreativeBudgetClassInstanceLimit
+{
+    DefineUnrealStruct(FFortCreativeBudgetClassInstanceLimit, FortniteGame)
+
+public:
+    DefineUProperty(FSoftObjectPtr, ActorClass)
+    DefineUProperty(int32_t, MaxNumberOfInstances)
+    static bool HasLimit() { return Member_ActorClass.IsAvailable() && Member_MaxNumberOfInstances.IsAvailable(); }
+};
+
+struct FFortCreativeBudgetPickupInstanceLimit
+{
+    DefineUnrealStruct(FFortCreativeBudgetPickupInstanceLimit, FortniteGame)
+
+public:
+    DefineUProperty(FSoftObjectPtr, ItemDefinition)
+    DefineUProperty(int32_t, MaxNumberOfInstances)
+    static bool HasLimit() { return Member_ItemDefinition.IsAvailable() && Member_MaxNumberOfInstances.IsAvailable(); }
+};
+
+class UFortCreativeBudgeterData : public UObject
+{
+    DefineUnrealClass(UFortCreativeBudgeterData, FortniteGame)
+
+public:
+    // TransientClassLimits: actors an island doesn't save. SavedClassLimits (devices, chests) isn't read by Core.
+    DefineUStructArrayProperty(FFortCreativeBudgetClassInstanceLimit, TransientClassLimits)
+    DefineUStructArrayProperty(FFortCreativeBudgetPickupInstanceLimit, TransientPickupLimits)
+    static bool HasTransientClassLimits() { return Member_TransientClassLimits.IsAvailable() && FFortCreativeBudgetClassInstanceLimit::HasLimit(); }
+    static bool HasTransientPickupLimits() { return Member_TransientPickupLimits.IsAvailable() && FFortCreativeBudgetPickupInstanceLimit::HasLimit(); }
+};
+
 struct FFortCreativeClassInstanceTracker
 {
     DefineUnrealStruct(FFortCreativeClassInstanceTracker, FortniteGame)
@@ -93,8 +127,15 @@ public:
     static bool HasBudgets()
     {
         return Member_Budgets.IsAvailable() && Member_AssetInstances.IsAvailable() && Member_UsedAssetDependencies.IsAvailable()
-            && Member_Budgets.GetOffsetChecked() == 0x10 && Member_AssetInstances.GetOffsetChecked() == Member_Budgets.GetOffsetChecked() + 0x60;
+            && Member_Budgets.GetOffsetChecked() == 0x10 && Member_AssetInstances.GetOffsetChecked() == Member_Budgets.GetOffsetChecked() + 0x60
+            && (HasSoftAssetInstances() || HasHashedAssetInstances());
     }
+    // AssetInstances' element: the actors' soft class paths (11.30 to 12.61), or from 13.00 (CL-13649278; 21.40 too) a
+    // uint32 per asset, GetTypeHash of the class path's ToString(), which CostUsedByAssets (13.00 0x2277DF0) looks up.
+    // AssetLastInstances changed with it; Core doesn't write it.
+    static bool HasSoftAssetInstances();
+    static bool HasHashedAssetInstances();
+    TArray<uint32_t>& AssetInstanceHashes() const { return reinterpret_cast<TArray<uint32_t>&>(GetMember_AssetInstances()); }
     TArray<AActor*>& InstanceActors() const { return *reinterpret_cast<TArray<AActor*>*>(reinterpret_cast<uintptr_t>(&GetMember_Budgets()) - 0x10); }
     FFortCreativeAssetCountMap& AssetToInstances() const { return *reinterpret_cast<FFortCreativeAssetCountMap*>(reinterpret_cast<uintptr_t>(&GetMember_Budgets()) + 0x10); }
 
@@ -123,6 +164,9 @@ public:
     DefineUProperty(AFortVolume*, ParentVolume)
     DefineUStructProperty(FFortCreativeBudgetTracker, BudgetTracker)
     DefineUProperty(bool, bRunNewVersion)
+    // Its counts are an unreflected map whose elements 13.20 changed, so Core keeps them beside it (FortVolumeObjectTrackingComponent.cpp).
+    DefineUStructProperty(FFortCreativeClassInstanceTracker, TransientTracker)
+    static bool HasTransientTracker() { return Member_TransientTracker.IsAvailable(); }
 
     // Bound by the volume (12.21 0x1B78010, from AFortVolume::BeginPlay 0x1B5B240 on the authority: its `+0xF0 == 3` is
     // Role, not VolumeState +0x400) to the actor added to it (AFortVolume::AddActor, 0x1B54DC0, which broadcasts on the
@@ -138,6 +182,10 @@ public:
     static void HookNatives();
 
 private:
+    // The TransientTracker's AddInstance and RemoveInstance (12.00 CL-11556442 0x1BFEA40 and 0x1C17F90), for pickups.
+    void AddTransientInstance(AActor* Actor);
+    void RemoveTransientInstance(AActor* Actor);
+
     DECLARE_FUNCTION(execAddActorAtLocation);
     DECLARE_FUNCTION(execRemoveActor);
 };
@@ -151,6 +199,7 @@ class AFortVolume : public ABuildingActor
 
 public:
     DefineUProperty(UFortPlaysetItemDefinition*, CurrentPlayset)
+    static bool HasCurrentPlayset() { return Member_CurrentPlayset.IsAvailable(); }
     DefineUProperty(uint8_t, VolumeState)
     DefineBitfieldUProperty(bNeverAllowSaving)
     static bool HasNeverAllowSaving() { return Member_bNeverAllowSaving.IsAvailable(); }
@@ -183,6 +232,11 @@ public:
 
     // The queue step that sets VolumeState and tells the state's listeners (the game's own, done at once: null).
     FMulticastScriptDelegate* SetVolumeStateAsync(uint8_t NewState);
+
+    // Puts the actor on the volume's list (GetVolumeForActor's first answer) and tells the volume's listeners: the island's
+    // record and budget take it. Nothing for an actor already on it.
+    void AddActor(AActor* Actor);
+    static void FindAddActor();
 
     static int32_t VolumeStateOffset() { return Member_VolumeState.IsAvailable() ? Member_VolumeState.GetOffsetChecked() : -1; }
     // TaskQueue's and OnFinishVolumeClear's offsets (-1 without them), for the finders of the two natives.
@@ -237,6 +291,7 @@ class AFortVolumeManager : public AInfo
     DefineUFunction(IncrementUserIslandLoading)
     DefineUFunction(DecrementUserIslandLoading)
     DefineUFunction(GetVolumeForPlayerState)
+    DefineUFunction(HandleActorEnteredVolume)
 
 public:
     // Broadcast by HandleVolumeStateChanged (8.00 0xEF5E70) with each registered volume's new EVolumeState (the volume's
@@ -251,6 +306,7 @@ public:
     static bool HasClientVolumeEvents() { return Member_OnClientEnterVolume.IsAvailable() && Member_OnClientExitVolume.IsAvailable(); }
 
     AFortVolume* GetVolumeForActor(const AActor* Actor);
+    void HandleActorEnteredVolume(AActor* Actor, AFortVolume* Volume);
     // The controllers of the players in Volume (the manager's VolumeActivePlayers), the game's own UFunction (from 7.00).
     // Empty where the build has none.
     TArray<AController*> GetAllPlayersInVolume(AFortVolume* Volume);
@@ -270,6 +326,7 @@ public:
     // Counts an island load the match waits for (the counter AreIslandsLoading reads; the game's own UFunction, which
     // OnPlotLoadComplete's DecrementUserIslandLoading undoes). Nothing where the build has none.
     void IncrementUserIslandLoading();
+    void DecrementUserIslandLoading();
     // The island the manager has the player on (its VolumeActivePlayers; 10.40 0x142B700). The client's island HUD
     // (GetMinigame, UFortCreativeMiniGameInfo) reads the same list. Null where the build has no such UFunction (pre-7.00).
     AFortVolume* GetVolumeForPlayerState(const APlayerState* PlayerState);
@@ -277,10 +334,6 @@ public:
     // build's queue is first come, first served, and a large island takes 9 s to spawn: at a match's start the hub's
     // featured rifts queue up to six, and the first player walked onto an island without its actors for a minute.
     void PrioritizeLevelRecord(const ULevelSaveRecord* Record);
-    // Core's check for the server log (#866, #857): the records in the manager's spawn queue, the one spawning now first
-    // (each record's outer is its volume). A record that stays first never finished spawning, and every island apply
-    // and prefab after it waits behind it.
-    FString DescribeLevelRecordQueue() const;
 };
 
 // A player start of Creative's (from 7.00): the hub's, by each rift (PortalIndex), and the islands' own, by their tags:

@@ -4,12 +4,19 @@
 #include "Math/UnrealMathUtility.h"
 #include "Misc/Optional.h"
 #include "Templates/Sorting.h"
+#include "Athena/AI/AthenaAIDirector.h"
 #include "Athena/AI/CoreAthenaBotManager.h"
 #include "Athena/CoreGalileoMeshRoot.h"
+#include "Athena/CorePapayaMeshRoot.h"
 #include "Athena/CoreSnowMeshRoot.h"
 #include "Athena/FortGameModeAthena.h"
+#include "Athena/FortPlaylistAthena.h"
+#include "Athena/Mutators/FortAthenaMutator_BasicLimitedLives.h"
 #include "Athena/Mutators/FortAthenaMutator_ExternalEmote.h"
 #include "Athena/Mutators/FortAthenaMutator_PerkSystemMutator.h"
+#include "Athena/Mutators/FortAthenaMutator_RespawnAndSpectateSelect.h"
+#include "Athena/Mutators/FortAthenaMutator_SpecialEvent.h"
+#include "Athena/Mutators/FortAthenaMutator_Titanium.h"
 #include "Athena/FortPoiManager.h"
 #include "Athena/FortPoiVolume.h"
 #include "FortGameModeOutpost.h"
@@ -22,6 +29,7 @@
 #include "AI/Navigation/NavMeshBoundsVolume.h"
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
+#include "HAL/ThreadHeartBeat.h"
 #include "BlueprintGameplayTagLibrary.h"
 #include "EnvironmentQuery/EnvQueryInstanceBlueprintWrapper.h"
 #include "EnvironmentQuery/EnvQueryManager.h"
@@ -36,9 +44,14 @@
 #include "UI/FrontEnd/FortMissionGenerator.h"
 #include "GameFramework/OnlineReplStructs.h"
 #include "Online/FortGameSession.h"
+#include "Online/FortGameSessionDedicated.h"
 #include "Online/FortLobbyBeaconHost.h"
 #include "Player/FortPlayerController.h"
+#include "Player/FortPlayerControllerZone.h"
 #include "Player/FortPlayerState.h"
+#include "FortPlayerStartupController.h"
+#include "Missions/FortNewPlayerHasBegunPlayParams.h"
+#include "Missions/FortPlayerReconnectedParams.h"
 #include "STW/FortGameModeEndless.h"
 #include "FortWorldManager.h"
 #include "GameThread.h"
@@ -59,10 +72,15 @@
 #include "Log.h"
 #include "HAL/PlatformTime.h"
 #include "Natives.h"
+#include "Pawns/FortAIPawn.h"
 #include "ObjectLayout.h"
 #include "UObject/Class.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectIterator.h"
+#if WITH_SERVER_CODE
+#include "FortAthenaMutator_ArsenicCore.h"
+#include "FortAthenaMutator_Nitrogen.h"
+#endif
 
 #include <cfloat>
 
@@ -100,9 +118,11 @@ APawn* AFortGameModeZone::SpawnDefaultPawnFor_Implementation(AController* NewPla
     }
 
     // The client builds strip the zone's override down to its first checks (6.02 0xE5D050: the start spot, the player,
-    // GetDefaultPawnClassForController, the AFortPlayerController cast, GetWorld, then return null). 21.40 names what
-    // it had for the spawn pad, GetLocationAndRotationForSpawnPad and TrySpawnDefaultPawn, but no build keeps their
-    // bodies. Core's reading, for the spawn pad only: the pad's own spot while no other player stands on it, as
+    // GetDefaultPawnClassForController, the AFortPlayerController cast, GetWorld, then return null; the same stub in 7.40
+    // 0xFFFF8009E1440390, 10.40 0xFFFF800893F8F1A0, 11.31 0xFFFF800891AA0780, 12.00 0xFFFF80089082F570, 12.61
+    // 0xFFFF80099AED1F10 and 21.40 itself, 0x149E43DD0), so Core's detour replaces it whole, with no original. 21.40
+    // names what it had for the spawn pad, GetLocationAndRotationForSpawnPad and TrySpawnDefaultPawn, but no build keeps
+    // their bodies. Core's reading, for the spawn pad only: the pad's own spot while no other player stands on it, as
     // AFortGameMode's spawn gives; with someone on it, a free player socket of the same pad, before AFortGameMode's spawn
     // turns the pad down and ChoosePlayerStart falls back to the backup spots (on the Canny Valley outpost those are the
     // husk spawners in the canyon, outside the storm shield: #423).
@@ -142,10 +162,10 @@ bool AFortGameModeZone::GetLocationAndRotationForSpawnPad(AController* Player, F
 
     // Where the other players are, as AFortGameMode's spawn checks them: their controllers' live AFortPawns.
     TArray<FVector> PlayerLocations;
-    for (TObjectIterator<AFortPlayerController> It; It; ++It)
+    for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
     {
-        AFortPlayerController* Other = *It;
-        if (Other == Player || Other->GetWorld() != World || Other->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+        AFortPlayerController* const Other = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(Iterator->Get()));
+        if (!Other || Other == Player)
         {
             continue;
         }
@@ -317,18 +337,29 @@ void AFortGameModeZone::FinishWorldInitialization(AFortWorldManager* WorldManage
 {
 #if WITH_SERVER_CODE
     // Battle Royale has no spawn pad, missions or husks: only AFortGameMode's part (bWorldIsReady, which 1.7.2's
-    // AFortGameSessionDedicated waits for before it creates an Athena session, 0x6C65E5). Its own override (MapInfo, the
-    // warmup starts) runs after this one (SubclassFinishWorldInitializationHK).
+    // AFortGameSessionDedicated waits for before it creates an Athena session, 0x6C65E5). AFortGameModeAthena's own
+    // override is intact (21.40 0x148FBDA80, 12.61 0xFFFF80099A962F50, 12.00 0xFFFF8008903478A0, 10.40
+    // 0xFFFF800893B82570, 7.40 0xFFFF8009E1121A40) and runs right after this (SubclassFinishWorldInitializationHK). Its
+    // Super:: call is this function, stripped (21.40 a 3-byte stub, 10.40 to 12.61 nullsub_2, 7.40 a residue,
+    // 0xFFFF8009E186D000, that never reaches AFortGameMode's), so this is that part's only run. The rest of the
+    // override is the game's: it clears RestartTimerHandle, destroys placed AFortMissions and sets MapInfo
+    // (SetUpGameStateMapInfoIfNeeded; none: no warmup or aircraft, 7.40 to 12.61 no warmup without a
+    // FortPlayerStartWarmup). Don't repeat any of it here. Only 7.40 to 12.61's pre-Super block (a startup analytics
+    // event and the WaitAndFork step, which does nothing without that switch) now runs after this instead of before.
+    AFortPawn::BindEquipMontages(GetWorld());
     if (AFortGameModeAthena* Athena = Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(this)))
     {
         // Before bWorldIsReady, which the session waits for, then builds its matchmaking buckets from them (CoreV2 #809).
         SetPlaylistsToServe();
         AFortGameMode::FinishWorldInitialization(WorldManager);
         Athena->ApplyContainerSpawnPercents();
-        Athena->SpawnVendingMachines();
-        Athena->SpawnBGAConsumables();
+        // Epic applies the playlist's tables, then updates the BGA spawners and vending machines from them
+        // (AFortGameModeAthena::UpdateLootForBuildingContainers, 21.40 0x148FEA890).
+        Athena->ApplyPlaylistDataTablesOnce();
+        Athena->UpdateLootForBuildingContainers();
         // 3.0's POI volumes: their brush is stripped from the client paks (FortPoiVolume.cpp).
         AFortPoiVolume::RestorePoiVolumes(GetWorld());
+        AFortPoiVolume::RestoreLandmarkTags(GetWorld());
         AFortPoiManager::WatchInitialization(GetWorld());
         ABuildingContainer::LogWorldContainers(GetWorld());
         Athena->StartMatchResults();
@@ -339,12 +370,21 @@ void AFortGameModeZone::FinishWorldInitialization(AFortWorldManager* WorldManage
         FCoreSnowMeshRoot::SetUp(Athena);
         // 12.50's Party Royale pool is a mesh Edge from before begin play (CoreV2 #1159); its game state exists now.
         AFortGameMode::SetServerMeshNode(GetWorld());
+        FCorePapayaMeshRoot::SetUp(Athena);
         // Season X's map (10.00+): Athena_POI_Foundations' BP_CalendarDynamicPOISelect actors (Dusty Depot's lab, 10.00's
         // Tilted Town, 10.10's Retail Row) watch the calendar only once UFortAsyncAction_MeshNetworkReady (10.10
         // 0x116FA80) answers, which waits while the node type is Unknown, and their OnReady goes on only for Root or
         // Inner. Without a node type the default foundations stay. Epic's match servers took theirs from MeshNode=;
         // "leaf" is an Inner node.
-        if (FindObject<UClass>(nullptr, L"/Game/Athena/Prototype/Blueprints/CalendarProps/BP_CalendarDynamicPOISelect.BP_CalendarDynamicPOISelect_C"))
+        // Not on 14.60: once the event's content is in, BP_Junior_Loader (The Devourer of Worlds, on every Apollo_Terrain)
+        // loads the event's map as soon as the node is Root or Inner, whatever the playlist, and BP_Junior_Scripting's
+        // BeginPlay then blocks Gameplay.Action.Player.PlaceMapMarkerInWorld for the match (GloballyBlockAbilitiesWithTags),
+        // so no player can mark. Epic's match servers were likely no Root or Inner: an event match loads it from the tag
+        // Athena.Playlist.SpecialEvent too, the loader's other branch. The POI actors need none for a match's start there: they
+        // also read the calendar once the playlist is in (UFortAsyncAction_CurrentPlaylistReady).
+        UFortPlaylistManager* const Playlists = Athena->GetPlaylistManager();
+        const bool bHasJuniorEvent = Playlists && Playlists->GetPlaylist(FName(L"Playlist_Junior_32", FNAME_Find));
+        if (!bHasJuniorEvent && FindObject<UClass>(nullptr, L"/Game/Athena/Prototype/Blueprints/CalendarProps/BP_CalendarDynamicPOISelect.BP_CalendarDynamicPOISelect_C"))
         {
             // 11.30's Star Wars event leaves its match's world an Edge (Athena/CoreGalileoMeshRoot.h).
             FCoreGalileoMeshRoot::ResetMeshNode(Athena);
@@ -360,6 +400,8 @@ void AFortGameModeZone::FinishWorldInitialization(AFortWorldManager* WorldManage
         return;
     }
 
+    // Before the missions, whose scripts arm the defenders and survivors they spawn.
+    AFortAIPawn::BindWeaponEquipped(GetWorld());
     PlacePlayerSpawnPad(WorldManager);
     if (AFortGameModeEndless* Endless = Cast<AFortGameModeEndless>(reinterpret_cast<UObject*>(this)))
     {
@@ -379,7 +421,7 @@ void AFortGameModeZone::FinishWorldInitialization(AFortWorldManager* WorldManage
     if (GameState && AFortLobbyBeaconState::HasWorldRecordLoaded())
     {
         // 12.x: the client's JoinFromLobby waits for this flag, which OnInitWorldRecordComplete sets on the lobby state the
-        // game state has by then (see AFortWorldManager::OnWorldRecordQueryComplete's line).
+        // game state has by then (a lobby state made after the world record never gets it).
         AFortLobbyBeaconState* LobbyGameState = GameState->LobbyGameState;
         UE_LOG(LogGameMode, Log, TEXT("FinishWorldInitialization: LobbyGameState:%s MissionGeneratorDetailsRequirement:%d bWorldRecordLoaded:%d"),
             LobbyGameState ? *LobbyGameState->GetName() : TEXT("none"), LobbyGameState ? static_cast<int32_t>(LobbyGameState->MissionGeneratorDetailsRequirement) : -1,
@@ -387,31 +429,28 @@ void AFortGameModeZone::FinishWorldInitialization(AFortWorldManager* WorldManage
     }
     UBuildingStructuralSupportSystem* SupportSystem = GameState ? static_cast<UBuildingStructuralSupportSystem*>(GameState->StructuralSupportSystem) : nullptr;
 
-    // Epic's world-ready step gives the building grid's bounds to UFortNavSystem::PrepareBoundsAndUnlock (6.31 0xB433E0,
-    // a virtual whose caller is stripped): the grid's GridBounds, for every agent, in the persistent level, which its
-    // GatherNavigationBounds override (6.31 0xB36A20) adds to the system's bounds when that level is valid. It then does
-    // what the steps below restored one by one (the missing navigation data, the octree, the initial building lock, whose
-    // release rebuilds the navmeshes inside those bounds) and gives the main navmesh the AI system's hot spot manager,
-    // which they didn't. Bounds and unlock are its own, so they are used wherever it is there intact. (#469's husks that
-    // never projected onto FortNavMesh-Husk, on 6.31 and 7.00 either way, had a navmesh with no geometry to build on:
-    // the static meshes' missing navigation collision, UNavCollision::CreateOnServer.) 21.40 has
-    // GridNavBounds and ShouldAddGridNavBound; which UniqueID Epic gives the grid's bounds isn't known: the support
-    // system's (one no volume has). It also runs the graph's OnWorldInitialized (12.10 0x15F1BA0), which lays the
-    // graph out itself wherever the build keeps its body: Core then leaves the cells to it (AFortNavigationGraph::
-    // IsOnWorldInitializedIntact), and Core's own copy runs only where it is stripped.
+    // Epic's world-ready step unlocks navigation with UFortNavSystem::ConfigureAndUnlockBuilding (21.40 0x153439C70,
+    // static; its caller is server code no client keeps, this function's 21.40 body is a 3-byte stub): the grid's
+    // GridBounds, for every agent, in the persistent level, UniqueID 42, to the virtual PrepareBoundsAndUnlock (6.31
+    // 0xB433E0, 7.40 slot 0x66, 12.00/12.61 slot 0x7E, 21.40 slot 0x8F), whose GatherNavigationBounds override (6.31
+    // 0xB36A20) adds them to the system's bounds when that level is valid. It then does what the steps below restored
+    // one by one (the missing navigation data, the octree, the initial building lock, whose release rebuilds the
+    // navmeshes inside those bounds) and gives the main navmesh the AI system's hot spot manager, which they didn't.
+    // (#469's husks that never projected onto FortNavMesh-Husk, on 6.31 and 7.00 either way, had a navmesh with no
+    // geometry to build on: the static meshes' missing navigation collision, UNavCollision::CreateOnServer.) It also runs
+    // the graph's OnWorldInitialized (12.10 0x15F1BA0), which lays the graph out itself wherever the build keeps its
+    // body: Core then leaves the cells to it (AFortNavigationGraph::IsOnWorldInitializedIntact), and Core's own copy runs
+    // only where it is stripped. Battle Royale doesn't come here: 21.40's intact AFortGameModeAthena::
+    // FinishWorldInitialization (0x148FBDA80) doesn't call it.
     bool bPreparedBounds = false;
     UFortNavSystem* const FortNavSys = NavSys ? Cast<UFortNavSystem>(reinterpret_cast<UObject*>(NavSys)) : nullptr;
     FBox GridBounds;
     if (FortNavSys && SupportSystem && SupportSystem->GetGridBounds(GridBounds))
     {
-        FNavigationBounds Bounds;
-        Bounds.UniqueID = SupportSystem->GetUniqueID();
-        Bounds.AreaBox = GridBounds;
-        Bounds.Level = FWeakObjectPtr(reinterpret_cast<UObject*>(static_cast<ULevel*>(World->PersistentLevel)));
         const TArray<ANavigationData*>& NavDataSet = NavSys->NavDataSet;
         const int32_t NumNavData = NavDataSet.Num();
         const double Started = NowMs();
-        bPreparedBounds = FortNavSys->PrepareBoundsAndUnlock(Bounds);
+        bPreparedBounds = UFortNavSystem::ConfigureAndUnlockBuilding(*World, false);
         if (bPreparedBounds)
         {
             const double Elapsed = NowMs() - Started;
@@ -700,9 +739,13 @@ void AFortGameModeZone::CreateAIDirector()
         return;
     }
 
+    // The game data's finders and the stand-in's assets take 2 s of the first map's frame on 14.00, many times that on a
+    // busy PC, and no heartbeat is sent meanwhile (see UWorld::OnBeforeBeginPlay in Server/Boot.cpp).
+    const FSlowHeartBeatScope SuspendHeartBeat;
+
     // Every build's DefaultGameData names /Game/AIDirector/AIDirector_Fortnite, so the native class means it didn't load:
     // 1.10's paks don't ship it. The native director then takes the Blueprint's settings before it finishes spawning.
-    UClass* const AIDirectorClass = DetermineAIDirectorClass();
+    UClass* AIDirectorClass = DetermineAIDirectorClass();
     if (AIDirectorClass == AFortAIDirector::StaticClass())
     {
         // Battle Royale's, for a playlist's AI (6.20: AFortGameModeAthena's constructor sets OverrideAIDirectorIndex 2,
@@ -720,12 +763,34 @@ void AFortGameModeZone::CreateAIDirector()
                 : AIDirectors && Index >= 0 && Index < AIDirectors->Num() ? SoftElementAt(*AIDirectors, Index).ToStringReference().ToString() : FString(L"none");
             UE_LOG(LogFort, Warning, TEXT("AIDirector: Battle Royale's AI director %s (AIDirectors[%d]) didn't load, so Core's stand-in with Save the World's settings is used (the build's server assets pak has the real one)"),
                 *Wanted, Index);
+
+            // Epic's Blueprint is an AAthenaAIDirector. From 13.20 a registered pawn waits on a list that AFortAIDirector's own
+            // UpdateAliveAIs (13.30 0x1B1C150) only empties once another pawn is listed, so none ever is and a hooked Loot
+            // Shark stays at the lowest detail level. The Athena class's time sliced update always empties it. A build whose
+            // view cones aren't found keeps the class it has: no pawn registers there (UFortAthenaAILODComponent::HookCallSites).
+            // 13.00 lists a pawn as it registers and 12.x's Athena class finds the bot controllers itself (12.61 0x162E2F0), but
+            // UAthenaAISense_Hearing::Update (13.00 0x1BE2880, 12.61 0x17E38A0) only takes the Athena class: without it no
+            // henchman hears a shot. 11.x and older, without henchmen, keep the class they have.
+            const bool bAthenaDirector = AFortAIDirector::HasPendingAlivePawns() ? AFortAIDirector::CanInitPlayerLODViewConeSettings()
+                : FindObject<UClass>(nullptr, L"/Script/FortniteGame.FortAthenaNpcPatrollingComponent") != nullptr;
+            UClass* const AthenaClass = bAthenaDirector ? AAthenaAIDirector::StaticClass() : nullptr;
+            if (AthenaClass)
+            {
+                AIDirectorClass = AthenaClass;
+            }
         }
         const FTransform SpawnTransform;
         AFortAIDirector* NewAIDirector = Cast<AFortAIDirector>(UGameplayStatics::BeginDeferredActorSpawnFromClass(this, AIDirectorClass, SpawnTransform));
         if (NewAIDirector)
         {
             NewAIDirector->ApplyAIDirectorFortniteDefaults();
+            // AAthenaAIDirector's constructor picks Distance (13.00 0x1A0A3F0): every AFortAIPawn (a creature, not a henchman
+            // or a bot, who are AFortPlayerPawns) with no player within 10000 despawns. Epic's Blueprint leaves it so on
+            // 12.61. The stand-in keeps AFortAIDirector's, so no creature goes who stayed before.
+            if (AIDirectorClass != AFortAIDirector::StaticClass())
+            {
+                NewAIDirector->DespawnAIType = GetDefault<AFortAIDirector>()->DespawnAIType;
+            }
             NewAIDirector = Cast<AFortAIDirector>(UGameplayStatics::FinishSpawningActor(NewAIDirector, SpawnTransform));
         }
         AIDirector = NewAIDirector;
@@ -754,11 +819,22 @@ void AFortGameModeZone::PostInitializeComponents()
 
 APlayerController* AFortGameModeZone::Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal, const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage)
 {
+#if WITH_SERVER_CODE
+    // Battle Royale's late joiners: their reservation before PickTeam, and a look the tick after PostLogin.
+    if (AFortGameModeAthena* Athena = Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(this)))
+    {
+        Athena->UpdateLatePlayersOnLogin();
+    }
+#endif
     APlayerController* NewPlayerController = LoginOG(this, NewPlayer, InRemoteRole, Portal, Options, UniqueId, ErrorMessage);
 
 #if WITH_SERVER_CODE
     AFortPlayerController* FortPlayerController = Cast<AFortPlayerController>(reinterpret_cast<UObject*>(NewPlayerController));
     AFortPlayerState* PlayerState = FortPlayerController ? Cast<AFortPlayerState>(reinterpret_cast<UObject*>(static_cast<APlayerState*>(FortPlayerController->PlayerState))) : nullptr;
+    if (AFortGameSessionDedicated* const DedicatedSession = FortPlayerController ? Cast<AFortGameSessionDedicated>(reinterpret_cast<UObject*>(static_cast<AGameSession*>(GameSession))) : nullptr)
+    {
+        DedicatedSession->ClearReservationAbandonedTimer();
+    }
     UWorld* World = GetWorld();
     AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     AFortWorldManager* WorldManager = GameState ? static_cast<AFortWorldManager*>(GameState->WorldManager) : nullptr;
@@ -808,11 +884,28 @@ APlayerController* AFortGameModeZone::Login(UPlayer* NewPlayer, ENetRole InRemot
     }
     // AFortGameModeAthena::InitNewPlayer's mutator loop (ShouldInitNewPlayer, HandleInitNewPlayer) isn't in the client
     // build; Spy Games' perk mutator makes the joined player's perk component there (12.00+), and an event's emote mutator
-    // its emote component (12.41).
+    // its emote component (12.41); Joy Ride's and Rags to Riches' mutators their own (13.40), Marvel Standoff's their lives (14.10),
+    // Marvel Takeover's respawn choice its component and option (14.20), Midas' Revenge's
+    // its status and pickup components (14.40).
     if (FortPlayerController && Cast<AFortGameModeAthena>(reinterpret_cast<UObject*>(this)))
     {
         AFortAthenaMutator_PerkSystemMutator::HandleInitNewPlayerForAll(FortPlayerController);
         AFortAthenaMutator_ExternalEmote::HandleInitNewPlayerForAll(FortPlayerController);
+        AFortAthenaMutator_Nitrogen::HandleInitNewPlayerForAll(FortPlayerController);
+        AFortAthenaMutator_Titanium::HandleInitNewPlayerForAll(FortPlayerController);
+        AFortAthenaMutator_ArsenicCore::HandleInitNewPlayerForAll(FortPlayerController);
+        AFortAthenaMutator_RespawnAndSpectateSelect::HandleInitNewPlayerForAll(FortPlayerController);
+        if (AFortAthenaMutator_BasicLimitedLives* const LimitedLives = AFortAthenaMutator_BasicLimitedLives::GetCurrent(GetWorld()))
+        {
+            LimitedLives->HandleInitNewPlayer(reinterpret_cast<AController*>(FortPlayerController));
+        }
+        // 14.60: AFortGameStateAthena::OnPostLogin (slot 0x170, 0x20AC980) runs every mutator's OnLoggedIn, and nothing in
+        // the exe calls it (nor in 21.40, 0x14902AB80; AFortGameModeAthena::PostLogin, 0x148FD4A90, is intact and doesn't),
+        // so where Epic's server did is a guess. The special event's is the only override among 14.60's native mutators.
+        if (AFortAthenaMutator_SpecialEvent* const SpecialEvent = AFortAthenaMutator_SpecialEvent::GetCurrent(GetWorld()))
+        {
+            SpecialEvent->FortGameStateAthena_OnLoggedIn(FortPlayerController);
+        }
     }
 
     AFortPlayerStateOutpost* OutpostPlayerState = Cast<AFortPlayerStateOutpost>(reinterpret_cast<UObject*>(PlayerState));
@@ -823,14 +916,166 @@ APlayerController* AFortGameModeZone::Login(UPlayer* NewPlayer, ENetRole InRemot
         {
             bHasOwner = *It != OutpostPlayerState && It->GetWorld() == World && It->IsOutpostOwner();
         }
+        // Not the edit permission: the build's getter (CanEditOutpost, from 9.00 HasPermissionToEditOutpost: 1.7.2 0x847218,
+        // 14.40 0x2D427E0) is true for bIsWorldDataOwner or the permission bit, and only the owner gives that bit
+        // (14.40 0x2D44650). PostLogin sets the owner bit again from the reservation (14.10 0x2564B00) but leaves the
+        // permission, so a friend who loaded in before the owner kept one given here for the whole session.
         if (!bHasOwner)
         {
             OutpostPlayerState->bIsOutpostOwner = true;
-            OutpostPlayerState->SetHasPermissionToEditOutpost(true);
         }
     }
 #endif
     return NewPlayerController;
+}
+
+#if WITH_SERVER_CODE
+// AFortGameModeZone::KnownPlayerUniqueNetIds (21.40 TArray<FUniqueNetIdRepl>), which the builds don't reflect: its
+// offset, -1 until looked for, 0 where not found. The build's intact RemoveKnownPlayer (12.61 0xFFFF80099AEC9070, from
+// ProcessPlayerAbandon, which ServerReturnToMainMenu_Implementation calls) forgets an abandoning player there, so
+// AddKnownPlayer fills the same array. The intact CheckForAllPlayersIn (12.61 0xFFFF80099AEB23B0) reads it only while
+// the PlayerStartupController weak pointer (array + 0x10) is set, which only the stripped registration did: it returns
+// true at once, so Core's controller counting (OnPlayerLoadedIn below) stays the only all-in flow.
+static int32_t KnownPlayerUniqueNetIdsOffset = -1;
+// Where the offset isn't found (or for an invalid id), the ids are kept here, as strings, for the game mode they were
+// filled for; nothing clears them on an abandon.
+static TWeakObjectPtr<AFortGameModeZone> KnownPlayersGameMode;
+static TArray<FString> KnownPlayerUniqueNetIds;
+
+// RemoveKnownPlayer's "(INVALID!)" log is followed by lea rcx, [this+X] for the array's Contains and the same lea for its
+// RemoveAll (11.31, 12.00, 12.61 +0x668; 7.40 +0x708). Elements are the build's FUniqueNetIdRepl (40 bytes from 1.11,
+// compared by FUniqueNetId::operator==: 12.61 Contains 0xFFFF80099ABEC510).
+static int32_t FindKnownPlayerUniqueNetIdsOffset(int32_t ClassSize)
+{
+    for (const uintptr_t Ref : Finder::StringRefs(L"AFortGameModeZone::RemoveKnownPlayer() called (INVALID!)..."))
+    {
+        int32_t Offset = 0;
+        int32_t Leas = 0;
+        Finder::TraceFind(Ref, 24, [&](uintptr_t Instruction)
+        {
+            const uint8_t* Code = reinterpret_cast<const uint8_t*>(Instruction);
+            const bool bLeaRcx = (Code[0] == 0x48 || Code[0] == 0x49) && Code[1] == 0x8D && (Code[2] & 0xF8) == 0x88 && Code[2] != 0x8C;
+            if (!bLeaRcx)
+            {
+                return false;
+            }
+            const int32_t Displacement = *reinterpret_cast<const int32_t*>(Code + 3);
+            if (Leas++ == 0)
+            {
+                Offset = Displacement;
+                return false;
+            }
+            Leas = Displacement == Offset ? 2 : 0;
+            return true;
+        });
+        if (Leas == 2 && Offset > 0 && (Offset & 7) == 0 && Offset + static_cast<int32_t>(sizeof(FScriptArray)) <= ClassSize)
+        {
+            return Offset;
+        }
+    }
+    return 0;
+}
+
+static TStructArray<FUniqueNetIdRepl>* KnownPlayerUniqueNetIdsOf(AFortGameModeZone* GameMode)
+{
+    if (KnownPlayerUniqueNetIdsOffset < 0)
+    {
+        UClass* Class = AFortGameModeZone::StaticClass();
+        UScriptStruct* NetIdStruct = FUniqueNetIdRepl::StaticStruct();
+        const bool bCanCopy = (Natives::UScriptStruct_CopyScriptStruct && Natives::UStruct_InitializeStructIndex >= 0) || Finder::ResolveScriptStructCopy();
+        KnownPlayerUniqueNetIdsOffset = Class && NetIdStruct && bCanCopy ? FindKnownPlayerUniqueNetIdsOffset(Class->GetStructureSize()) : 0;
+        if (KnownPlayerUniqueNetIdsOffset > 0)
+        {
+            UE_LOG(LogGameMode, Log, TEXT("Finder: AFortGameModeZone::KnownPlayerUniqueNetIds +0x%X (%i-byte ids)"), KnownPlayerUniqueNetIdsOffset, NetIdStruct->GetStructureSize());
+        }
+        else
+        {
+            UE_LOG(LogGameMode, Log, TEXT("Finder: AFortGameModeZone::KnownPlayerUniqueNetIds not found: known players kept by Core, not cleared on an abandon"));
+        }
+    }
+    return KnownPlayerUniqueNetIdsOffset > 0 ? reinterpret_cast<TStructArray<FUniqueNetIdRepl>*>(reinterpret_cast<uintptr_t>(GameMode) + KnownPlayerUniqueNetIdsOffset) : nullptr;
+}
+#endif
+
+void AFortGameModeZone::AddKnownPlayer(const FUniqueNetIdRepl& NetId, APlayerController* NewPlayer)
+{
+#if WITH_SERVER_CODE
+    if (!NewPlayer || Role != ROLE_Authority)
+    {
+        return;
+    }
+    // Epic's returns at once for an invalid id ("called, but with an invalid or fake player!"). Core's players have one by
+    // now; one without counts as a new player by its controller, as every player did before this was restored.
+    const bool bValidId = NetId.IsValid();
+    const FString Id = bValidId ? NetId.ToString() : NewPlayer->GetName();
+    AFortPlayerControllerZone* NewPlayerPC = Cast<AFortPlayerControllerZone>(reinterpret_cast<UObject*>(NewPlayer));
+    TStructArray<FUniqueNetIdRepl>* KnownIds = bValidId ? KnownPlayerUniqueNetIdsOf(this) : nullptr;
+    bool bKnown = false;
+    if (KnownIds)
+    {
+        for (int32_t Index = 0; Index < KnownIds->Num() && !bKnown; ++Index)
+        {
+            const FUniqueNetIdRepl& KnownId = (*KnownIds)[Index];
+            bKnown = KnownId.IsValid() && KnownId.ToString() == Id;
+        }
+    }
+    else
+    {
+        if (KnownPlayersGameMode.Get() != this)
+        {
+            KnownPlayersGameMode = this;
+            KnownPlayerUniqueNetIds.Empty();
+        }
+        bKnown = KnownPlayerUniqueNetIds.Contains(Id);
+    }
+    if (bKnown)
+    {
+        UE_LOG(LogGameMode, Log, TEXT("AFortGameModeZone::AddKnownPlayer() %s (%s) is already known: PlayerReconnected"), *Id, *NewPlayer->GetName());
+        UFortPlayerReconnectedParams::SendPlayerReconnected(NewPlayerPC);
+        return;
+    }
+    int32_t NumKnownPlayerUniqueNetIds = 0;
+    if (KnownIds)
+    {
+        FUniqueNetIdRepl::StaticStruct()->CopyScriptStruct(&KnownIds->AddDefaulted(), &NetId);
+        NumKnownPlayerUniqueNetIds = KnownIds->Num();
+    }
+    else
+    {
+        KnownPlayerUniqueNetIds.Add(Id);
+        NumKnownPlayerUniqueNetIds = KnownPlayerUniqueNetIds.Num();
+    }
+
+    // Its handlers: 11.20's Mission_PlayerHoldingArea (starts the dungeons' "Waiting for players" timer, whose end sends
+    // ActivatePrimary, #935), Mission_Starlight and Frostnite's Mission_Endless (starting inventory, #516),
+    // Mission_Outpost and IronCityMission_Tiki.
+    UFortNewPlayerHasBegunPlayParams::SendNewPlayerHasBegunPlay(NewPlayerPC);
+    // Frostnite (7.10's AFortGameModeEndless) starts its primary mission once a player has begun play (Core's).
+    if (AFortGameModeEndless* EndlessGameMode = Cast<AFortGameModeEndless>(reinterpret_cast<UObject*>(this)))
+    {
+        EndlessGameMode->HandleNewPlayerHasBegunPlay(NewPlayerPC);
+    }
+
+    // The holding dome counts the player in (11.20's dungeons): once everyone is, its countdown drops to
+    // AllInCountdownTime instead of waiting out DelayAfterFirstInTime (#935). Epic reads the controller from its
+    // PlayerStartupController weak pointer, set by the stripped registration; Core finds the placed actor.
+    UWorld* World = GetWorld();
+    AFortPlayerStartupController* StartupController = NewPlayerPC && AFortPlayerStartupController::IsRestored() ? AFortPlayerStartupController::Find(World) : nullptr;
+    if (!StartupController)
+    {
+        return;
+    }
+    // Epic skips the controller when more players are known than GetNumParticipatingPlayers (the reservations). Core's
+    // count is the logged-in connections, which drops when someone leaves, so that skip would leave a later joiner out:
+    // only its warning is kept.
+    const int32_t NumParticipatingPlayers = StartupController->GetNumPlayersExpected();
+    if (NumKnownPlayerUniqueNetIds > NumParticipatingPlayers)
+    {
+        UE_LOG(LogGameMode, Warning, TEXT("AFortGameModeZone::AddKnownPlayer() Added a known player (%s, %s) - but KnownPlayerUniqueNetIds now contains %i entries (and NumParticipatingPlayers = %i)!"), *Id, *NewPlayer->GetName(), NumKnownPlayerUniqueNetIds, NumParticipatingPlayers);
+    }
+    StartupController->SetNumPlayersReady(NumKnownPlayerUniqueNetIds);
+    StartupController->OnPlayerLoadedIn(NewPlayerPC);
+#endif
 }
 
 FFortPlayerSpawnPadPlacementData* AFortGameModeZone::GetPlayerSpawnPadPlacementData()
@@ -1166,6 +1411,8 @@ namespace
 }
 
 static TMap<void**, FFinishWorldInitialization> SubclassFinishWorldInitialization;
+// The subclasses' own Login bodies whose Super::Login call reaches LoginHK (LoginReachesCore).
+static TArray<uintptr_t> RedirectedSubclassLogins;
 
 void AFortGameModeZone::HookVTables()
 {
@@ -1220,7 +1467,8 @@ void AFortGameModeZone::HookVTables()
         // A subclass's own Login reaches this one through Super::Login, a direct call: 6.21's AFortGameModeAthena::Login
         // (slot 0xE2, 0xC826D0) adds the split-screen options and calls AFortGameModeZone::Login (0xEED620) at 0xC82A19,
         // so the vtable swap alone left Battle Royale's players without the WorldPlayerId the stripped half gives them
-        // (CoreV2 #443, below). Builds whose subclass Login doesn't call it (1.7.2's Athena Login, 0x3F2450) keep theirs.
+        // (CoreV2 #443, below). 1.7.2's (0x3F2450) calls it at 0x3F27B4, 4.1's at
+        // 0xA2DF25. A subclass Login that doesn't call it is left alone.
         TArray<uintptr_t> SubclassLogins;
         for (TObjectIterator<UClass> It; ZoneLogin && It; ++It)
         {
@@ -1246,9 +1494,10 @@ void AFortGameModeZone::HookVTables()
             }
             for (const auto& [Call, Target] : Finder::DecodedDirectCalls(SubclassLogin))
             {
-                if (Target == reinterpret_cast<uintptr_t>(ZoneLogin))
+                if (Target == reinterpret_cast<uintptr_t>(ZoneLogin)
+                    && Hooks::RedirectCall(L"AFortGameModeZone subclass Login -> Super::Login", reinterpret_cast<uint8_t*>(Call), reinterpret_cast<void*>(&LoginHK)))
                 {
-                    Hooks::RedirectCall(L"AFortGameModeZone subclass Login -> Super::Login", reinterpret_cast<uint8_t*>(Call), reinterpret_cast<void*>(&LoginHK));
+                    RedirectedSubclassLogins.AddUnique(SubclassLogin);
                 }
             }
         }
@@ -1351,6 +1600,17 @@ APlayerController* AFortGameModeZone::LoginHK(AFortGameModeZone* This, UPlayer* 
     return This->Login(NewPlayer, InRemoteRole, Portal, Options, UniqueId, ErrorMessage);
 }
 
+bool AFortGameModeZone::LoginReachesCore(const AFortGameModeZone* GameMode)
+{
+    const int32_t LoginIndex = Natives::AGameModeBase_LoginIndex;
+    if (!GameMode || !LoginOG || LoginIndex < 0)
+    {
+        return false;
+    }
+    void* const Login = (*reinterpret_cast<void* const* const*>(GameMode))[LoginIndex];
+    return Login == reinterpret_cast<void*>(&LoginHK) || RedirectedSubclassLogins.Contains(reinterpret_cast<uintptr_t>(Login));
+}
+
 APawn* AFortGameModeZone::SpawnDefaultPawnFor_ImplementationHK(AFortGameModeZone* This, AController* NewPlayer, AActor* StartSpot)
 {
     return This->SpawnDefaultPawnFor_Implementation(NewPlayer, StartSpot);
@@ -1361,6 +1621,10 @@ void AFortGameModeZone::FinishWorldInitializationHK(AFortGameModeZone* This, AFo
     This->FinishWorldInitialization(WorldManager);
 }
 
+// A subclass's own FinishWorldInitialization calls AFortGameModeZone's (stripped) first, as Super::: Core's restored part
+// runs, then the subclass's own once (the outpost's goes first, below). A redirect of that Super:: call would be Epic's
+// exact place, but it is a call to the shared nullsub (10.40 to 12.61) or a stub (21.40), and only the 7.40 to 12.61
+// Athena pre-Super block (no gameplay effect) would move.
 void AFortGameModeZone::SubclassFinishWorldInitializationHK(AFortGameModeZone* This, AFortWorldManager* WorldManager)
 {
     const FFinishWorldInitialization Original = SubclassFinishWorldInitialization.FindRef(*reinterpret_cast<void***>(This));

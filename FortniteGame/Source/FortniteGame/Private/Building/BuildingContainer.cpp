@@ -2,8 +2,10 @@
 #include "Building/BuildingContainer.h"
 #include "AbilitySystemBlueprintLibrary.h"
 #include "Athena/AI/FortServerBotManagerAthena.h"
+#include "Athena/AI/Systems/AthenaAIServiceLoot.h"
 #include "Athena/FortGameModeAthena.h"
 #include "Athena/FortGameStateAthena.h"
+#include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/FortPlaylistAthena.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/Level.h"
@@ -27,7 +29,7 @@
 #include "Misc/Parse.h"
 #include "Natives.h"
 #include "Pawns/FortPawn.h"
-#include "Perception/AISense_Hearing.h"
+#include "AI/FortAIFunctionLibrary.h"
 #include "Player/FortPlayerController.h"
 #include "Player/FortPlayerState.h"
 #include "STW/FortGameModePvE.h"
@@ -91,9 +93,15 @@ static void ApplyLootedDurability(FFortItemEntry& Entry, UFortWorldItemDefinitio
     Entry.SetStateValue(EFortItemEntryState::GetDurabilityInitialized(), 1);
 }
 
-// The chance the world's containers rolled their random upgrade with, by the container's own tier group: the world is
-// rolled with the default odds, before the match's playlist is known (ABuildingContainer::RollAthenaLootAgain).
+// The chance the world's containers rolled their random upgrade with, by the container's own tier group, for a playlist
+// that comes after another one's roll (ABuildingContainer::RollAthenaLootAgain).
 static TMap<FName, float> RolledRandomUpgradeChances;
+
+// The containers whose random upgrade waits for the match's playlist data (WaitForRandomUpgrade).
+static TArray<FWeakObjectPtr> PlaylistWaitingUpgrades;
+
+// The containers whose tier group changed before the match's playlist data was in (execSetSearchLootTierGroup).
+static TArray<FWeakObjectPtr> PlaylistWaitingTierGroups;
 
 static int32_t FloorLootContainers = 0;
 static int32_t FloorLootPickups = 0;
@@ -164,7 +172,7 @@ static void PickLootDropRounds(UWorld* World, TStructArray<FFortItemEntry>& Loot
 bool ABuildingContainer::ServerOnAttemptInteract(AFortPawn* InteractingPawn)
 {
 #if WITH_SERVER_CODE
-    if (!InteractingPawn || bDestroyed || (Natives::ABuildingContainer_SpawnLootIndex < 0 && !Finder::ResolveBuildingLootLive()) || IsAlreadySearched())
+    if (!InteractingPawn || bDestroyed || (Natives::ABuildingContainer_SpawnLootIndex < 0 && !Finder::ResolveBuildingLootLive()) || IsAlreadySearched(InteractingPawn))
     {
         return false;
     }
@@ -176,10 +184,10 @@ bool ABuildingContainer::ServerOnAttemptInteract(AFortPawn* InteractingPawn)
 #endif
 }
 
-bool ABuildingContainer::IsAlreadySearched()
+bool ABuildingContainer::IsAlreadySearched(AFortPawn* Searcher)
 {
     // Three slots before SpawnLoot up to 3.3, four from 3.5 (Finder::ResolveBuildingLootLive).
-    return ContainerSlot<bool (*)(ABuildingContainer*)>(this, Natives::ABuildingContainer_IsAlreadySearchedIndex - Natives::ABuildingContainer_SpawnLootIndex)(this);
+    return ContainerSlot<bool (*)(ABuildingContainer*, AFortPawn*)>(this, Natives::ABuildingContainer_IsAlreadySearchedIndex - Natives::ABuildingContainer_SpawnLootIndex)(this, Searcher);
 }
 
 float ABuildingContainer::GetSearchTime()
@@ -214,6 +222,31 @@ void ABuildingContainer::HideContainer()
 void ABuildingContainer::SetSearched(AFortPawn* Searcher)
 {
     ContainerSlot<void (*)(ABuildingContainer*, AFortPawn*)>(this, Natives::ABuildingContainer_HideContainerIndex - Natives::ABuildingContainer_SpawnLootIndex + 1)(this, Searcher);
+}
+
+// Whether HookVTables restored OnCeaseRelevant; SpawnLoot leaves the octree removal to it then. Core's hook data.
+static bool bOnCeaseRelevantRestored = false;
+
+void ABuildingContainer::OnCeaseRelevant()
+{
+#if WITH_SERVER_CODE
+    // Epic's body is compiled out; best guess UAthenaAIServiceLoot::UnregisterChestLoot(*this) (see the header). Core's
+    // bots' loot octree is the 11.00+ server bot manager's: Epic's player bots stop looking for a container searched,
+    // killed or gone.
+    if (UAthenaAIServiceLoot* const LootService = UAthenaAIServiceLoot::GetCurrent(GetWorld()))
+    {
+        LootService->UnregisterChestLoot(*this);
+    }
+    else if (UFortServerBotManagerAthena* const BotManager = UFortServerBotManagerAthena::GetServerBotManager(this))
+    {
+        BotManager->RemoveLootActor(this);
+    }
+#endif
+}
+
+void ABuildingContainer::OnCeaseRelevantHK(ABuildingContainer* This)
+{
+    This->OnCeaseRelevant();
 }
 
 void ABuildingContainer::BounceContainer()
@@ -297,9 +330,9 @@ static void ApplyRandomUpgrade(ABuildingContainer* Container)
 
 static void ApplyRandomUpgradeAgain(ABuildingContainer* Container, float RolledChance)
 {
-    // The playlist's odds can be others than the ones rolled with (11.00: 2% and 10%, Playground 40% and 40%, Solid Gold
-    // 100%). A container that missed rolls again only as often as leaves the world at the playlist's odds; an upgraded one
-    // keeps its upgrade, as SelectMeshSet has no way back from a mesh set (no playlist of 11.00 or 11.01 has lower odds).
+    // A second playlist's odds can be others than the ones rolled with (11.00: 2% and 10%, Playground 40% and 40%, Solid
+    // Gold 100%). A container that missed rolls again only as often as leaves the world at the playlist's odds; an upgraded
+    // one keeps its upgrade, as SelectMeshSet has no way back from a mesh set.
     const float Chance = GetRandomUpgradeChance(Container);
     if (Chance <= RolledChance || IsRandomUpgradeApplied(Container))
     {
@@ -571,7 +604,7 @@ static FVector GetAthenaLootSpawnLocation(ABuildingContainer* Container)
     // (AFortPickup::GetCollisionHalfHeight) sits on the container's floor, as its toss can't start inside the floor: the
     // height AFortPickup::CreateFromData itself raises a pickup to over its SpawnOwner's root (80 over the pivot on 1.7.2,
     // 60 on 12.30). Epic's search is compiled out; its pickups likely had the container as SpawnOwner, as the 12.30
-    // Creative containers' do, and Core leaves SpawnOwner unset (it becomes the pickup's Owner too).
+    // Creative containers' do and as SpawnLoot passes it (it becomes the pickup's Owner too).
     const float PickupRadius = AFortPickup::GetCollisionRadius();
     ABuildingContainer* Default = static_cast<ABuildingContainer*>(Container->GetClass()->GetDefaultObject());
     const FVector LocalLocation = ABuildingContainer::HasLootSpawnLocationAthena() ? static_cast<FVector>(Container->LootSpawnLocation_Athena)
@@ -699,6 +732,107 @@ DEFINE_FUNCTION(ABuildingContainer::execOnFloorLootLevelShown)
     P_NATIVE_END;
 }
 
+// True while the match's playlist data is still to come and the game mode will apply it (4.2+, before the bus).
+static bool IsPlaylistDataPending(ABuildingContainer* Container)
+{
+    UWorld* World = Container->GetWorld();
+    AFortGameModeAthena* GameMode = World && AFortGameStateAthena::HasPlaylistDataLoadState() ? AFortGameModeAthena::GetCurrent(Container) : nullptr;
+    AFortGameStateAthena* GameState = GameMode ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    return GameState && GameMode->RollsFromPlaylistDataTables() && !GameState->bPlaylistDataIsLoaded && GameState->GamePhase < EAthenaGamePhase::GetAircraft();
+}
+
+// True when the random upgrade waits for the match's playlist data, as the build's own roll does (11.31's PostUpdate,
+// WaitForPlaylistData): the odds are AthenaGameData's Default.ApolloChest and Default.ApolloAmmo rows, which 13.30's Vamp,
+// Toss and Wild West turn off. The match's playlist comes before its players.
+static bool WaitForRandomUpgrade(ABuildingContainer* Container)
+{
+    if (!CanRollRandomUpgrade(Container) || IsRandomUpgradeApplied(Container) || !IsPlaylistDataPending(Container))
+    {
+        return false;
+    }
+    // PostUpdate can initialize a container twice.
+    PlaylistWaitingUpgrades.Add(FWeakObjectPtr(Container));
+    return true;
+}
+
+// Picks a rolled container's tier, and the mesh set with it, again after its tier group changed.
+static void PickLootTierFromNewGroup(ABuildingContainer* Container)
+{
+    UWorld* World = Container->GetWorld();
+    AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    FName PickedKey;
+    int32_t LootTier = -1;
+    UFortKismetLibrary::PickLootTierKeyAndLootTierFromTierGroup(PickedKey, LootTier, GetSearchLootTierGroup(Container),
+        GameState && GameState->WorldManager ? static_cast<int32_t>(GameState->WorldLevel) : -1, -1, Container->StaticGameplayTags);
+    if (!PickedKey.IsNone())
+    {
+        Container->ContainerLootTierKey = PickedKey;
+        Container->SelectMeshSet(LootTier);
+        UpdateReplicatedLootTier(Container);
+    }
+}
+
+// The random upgrades that waited roll now, from the tables as they are. An upgraded container's tier, and the mesh set
+// with it, is picked again from its new group.
+static void RollWaitingRandomUpgrades(UWorld* World)
+{
+    if (PlaylistWaitingUpgrades.Num() == 0)
+    {
+        return;
+    }
+    TArray<FWeakObjectPtr> Waiting = PlaylistWaitingUpgrades;
+    PlaylistWaitingUpgrades.Empty();
+    TSet<ABuildingContainer*> Rolled;
+    int32_t Upgraded = 0;
+    for (const FWeakObjectPtr& WeakContainer : Waiting)
+    {
+        ABuildingContainer* Container = static_cast<ABuildingContainer*>(WeakContainer.Get());
+        if (!Container || Container->GetWorld() != World || Container->IsPendingKill() || Container->bDestroyed || static_cast<FName>(Container->ContainerLootTierKey).IsNone()
+            || Rolled.Contains(Container))
+        {
+            continue;
+        }
+        Rolled.Add(Container);
+        ApplyRandomUpgrade(Container);
+        if (!IsRandomUpgradeApplied(Container))
+        {
+            continue;
+        }
+        ++Upgraded;
+        PickLootTierFromNewGroup(Container);
+    }
+    UE_LOG(LogFortBuilding, Log, TEXT("Rare containers: %d of the %d that waited for the match's playlist are upgraded"), Upgraded, Rolled.Num());
+}
+
+// Picks a container's tier again after its Blueprint changed its tier group.
+static void RollChangedTierGroup(ABuildingContainer* Container)
+{
+    UWorld* const World = Container->GetWorld();
+    AFortGameState* const GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+    const FName PreviousKey = Container->ContainerLootTierKey;
+    // A group without a live row in the match's tables leaves the container searched and hidden, as RollAthenaLootAgain does.
+    const bool bDropsLoot = Container->RollLootTierAgain(GameState && GameState->WorldManager ? static_cast<int32_t>(GameState->WorldLevel) : -1);
+    UE_LOG(LogFortBuilding, Log, TEXT("%s searches %s now: %s instead of loot tier %s"), *Container->GetName(), *static_cast<FName>(Container->SearchLootTierGroup).ToString(),
+        bDropsLoot ? *FString::Printf(TEXT("loot tier %s"), *static_cast<FName>(Container->ContainerLootTierKey).ToString()) : TEXT("no live row, left empty"),
+        *PreviousKey.ToString());
+}
+
+// The containers whose tier group changed while the match's playlist data was still to come pick their tier now.
+static void RollWaitingTierGroups(UWorld* World)
+{
+    TArray<FWeakObjectPtr> Waiting = PlaylistWaitingTierGroups;
+    PlaylistWaitingTierGroups.Empty();
+    for (const FWeakObjectPtr& WeakContainer : Waiting)
+    {
+        ABuildingContainer* const Container = static_cast<ABuildingContainer*>(WeakContainer.Get());
+        if (Container && Container->GetWorld() == World && !Container->IsPendingKill() && !Container->bDestroyed && !Container->LootTestingData
+            && !static_cast<FName>(Container->ContainerLootTierKey).IsNone() && !Container->IsAlreadySearched(nullptr))
+        {
+            RollChangedTierGroup(Container);
+        }
+    }
+}
+
 // True when the floor loot waits for the match's playlist data (InitializeWaitingFloorLoot).
 static bool WaitForPlaylistData(ABuildingContainer* Container)
 {
@@ -713,13 +847,7 @@ static bool WaitForPlaylistData(ABuildingContainer* Container)
     // (AFortGameModeAthena's ApplyMatchPlaylist / HandleGamePhaseChanged). Before 4.2 (no bPlaylistDataIsLoaded), or
     // where the game mode doesn't apply the match's playlist, it rolls at once, as before.
     UWorld* World = Container->GetWorld();
-    if (!AFortGameStateAthena::HasPlaylistDataLoadState() || !World || PlaylistFloorLootWorld.Get() == World)
-    {
-        return false;
-    }
-    AFortGameModeAthena* GameMode = AFortGameModeAthena::GetCurrent(Container);
-    AFortGameStateAthena* GameState = GameMode ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
-    if (!GameState || !GameMode->RollsFromPlaylistDataTables() || GameState->bPlaylistDataIsLoaded || GameState->GamePhase >= EAthenaGamePhase::GetAircraft())
+    if (!World || PlaylistFloorLootWorld.Get() == World || !IsPlaylistDataPending(Container))
     {
         return false;
     }
@@ -731,6 +859,13 @@ static bool WaitForPlaylistData(ABuildingContainer* Container)
 void ABuildingContainer::InitializeWaitingFloorLoot(UWorld* World, const wchar_t* Why)
 {
 #if WITH_SERVER_CODE
+    if (World)
+    {
+        // An upgrade writes SearchLootTierGroup, so a container in both lists picks from its upgraded group here, as the
+        // build's SetSearchLootTierGroup does: the group, the upgrade, then the tier.
+        RollWaitingRandomUpgrades(World);
+        RollWaitingTierGroups(World);
+    }
     if (!World || PlaylistFloorLootWorld.Get() == World)
     {
         return;
@@ -816,6 +951,53 @@ DEFINE_FUNCTION(ABuildingContainer::execOnFloorLootLevelHidden)
     P_NATIVE_END;
 }
 
+bool ABuildingContainer::IsLootTierGroupZeroed()
+{
+    const FName TierGroup = GetSearchLootTierGroup(this);
+    if (TierGroup.IsNone() || LootTestingData || bAlwaysMaintainLoot)
+    {
+        return false;
+    }
+    TArray<FFortLootTierRow> Rows;
+    float TotalWeight = 0.0f;
+    UFortLootTier::GetLootTierRows(Rows, TotalWeight, TierGroup, GetWorldManager() ? GetWorldLevel() : -1, -1, StaticGameplayTags, ELootQuotaLevel::GetUnlimited());
+    return Rows.Num() > 0 && TotalWeight <= 0.0f;
+}
+
+bool ABuildingContainer::RollLootTierAgain(int32_t WorldLevel)
+{
+    FName PickedKey;
+    int32_t LootTier = -1;
+    UFortKismetLibrary::PickLootTierKeyAndLootTierFromTierGroup(PickedKey, LootTier, GetSearchLootTierGroup(this), WorldLevel, -1, StaticGameplayTags);
+    ContainerLootTierKey = PickedKey;
+    if (!PickedKey.IsNone())
+    {
+        SelectMeshSet(LootTier);
+    }
+    // As InitializeTierGroupData's roll of a new container: a tier that drops nothing (the match's playlist has no
+    // live row in the group: Sniper Shootout's Loot_AthenaAmmoLarge, every weight 0, on 1.11 to 3.2) leaves the
+    // container searched and hidden, so it doesn't stand there opening onto nothing (CoreV2 #216).
+    // SetSearched and HideContainer are slots found with SpawnLoot's (Finder::ResolveBuildingLootLive).
+    static const bool bCanEmpty = Natives::ABuildingContainer_SpawnLootIndex >= 0 || Finder::ResolveBuildingLootLive();
+    const bool bDropsNothing = bCanEmpty && !bAlwaysMaintainLoot && !UFortLootTier::ShouldDropLoot(PickedKey, L"ABuildingContainer::RollLootTierAgain");
+    if (bDropsNothing)
+    {
+        ContainerLootTierKey = FName();
+        SetSearched(nullptr);
+        AFortWorldManager* WorldManager = GetWorldManager();
+        if (bPersistToWorld && WorldManager)
+        {
+            UpdateActorRecord(WorldManager, EFortBuildingPersistentState::GetSearched(), false);
+        }
+        if (!bAlwaysShowContainer)
+        {
+            HideContainer();
+        }
+    }
+    UpdateReplicatedLootTier(this);
+    return !bDropsNothing;
+}
+
 void ABuildingContainer::RollAthenaLootAgain(UWorld* World)
 {
 #if WITH_SERVER_CODE
@@ -826,10 +1008,14 @@ void ABuildingContainer::RollAthenaLootAgain(UWorld* World)
     AFortGameState* GameState = World ? Cast<AFortGameState>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
     const int32_t WorldLevel = GameState && GameState->WorldManager ? static_cast<int32_t>(GameState->WorldLevel) : -1;
 
+    if (World)
+    {
+        RollWaitingRandomUpgrades(World);
+    }
+    // Every container picks its tier again here.
+    PlaylistWaitingTierGroups.Empty();
     int32_t Containers = 0;
     int32_t Emptied = 0;
-    // SetSearched and HideContainer are slots found with SpawnLoot's (Finder::ResolveBuildingLootLive).
-    const bool bCanEmpty = Natives::ABuildingContainer_SpawnLootIndex >= 0 || Finder::ResolveBuildingLootLive();
     for (TObjectIterator<ABuildingContainer> It; It; ++It)
     {
         ABuildingContainer* Container = *It;
@@ -843,33 +1029,10 @@ void ABuildingContainer::RollAthenaLootAgain(UWorld* World)
             const float* RolledChance = RolledRandomUpgradeChances.Find(static_cast<FName>(Container->SearchLootTierGroup));
             ApplyRandomUpgradeAgain(Container, RolledChance ? *RolledChance : 0.0f);
         }
-        FName PickedKey;
-        int32_t LootTier = -1;
-        UFortKismetLibrary::PickLootTierKeyAndLootTierFromTierGroup(PickedKey, LootTier, GetSearchLootTierGroup(Container), WorldLevel, -1, Container->StaticGameplayTags);
-        Container->ContainerLootTierKey = PickedKey;
-        if (!PickedKey.IsNone())
+        if (!Container->RollLootTierAgain(WorldLevel))
         {
-            Container->SelectMeshSet(LootTier);
-        }
-        // As InitializeTierGroupData's roll of a new container: a tier that drops nothing (the match's playlist has no
-        // live row in the group: Sniper Shootout's Loot_AthenaAmmoLarge, every weight 0, on 1.11 to 3.2) leaves the
-        // container searched and hidden, so it doesn't stand there opening onto nothing (CoreV2 #216).
-        if (bCanEmpty && !Container->bAlwaysMaintainLoot && !UFortLootTier::ShouldDropLoot(PickedKey, L"ABuildingContainer::RollAthenaLootAgain"))
-        {
-            Container->ContainerLootTierKey = FName();
-            Container->SetSearched(nullptr);
-            AFortWorldManager* WorldManager = Container->GetWorldManager();
-            if (Container->bPersistToWorld && WorldManager)
-            {
-                Container->UpdateActorRecord(WorldManager, EFortBuildingPersistentState::GetSearched(), false);
-            }
-            if (!Container->bAlwaysShowContainer)
-            {
-                Container->HideContainer();
-            }
             ++Emptied;
         }
-        UpdateReplicatedLootTier(Container);
         ++Containers;
     }
 
@@ -977,7 +1140,8 @@ void ABuildingContainer::InitializeTierGroupData(EFortBuildingPersistentState St
     // loaded, which comes after the world is created; the server code that rolled the waiting containers then and chose
     // their tier again (this function's bInitializeAgain) is stripped. It is rolled here instead, ahead of the tier that
     // picks the mesh set; the clients get that from ReplicatedLootTier and AltMeshIdx (OnRep_LootTier, 11.01 0x14D89F0).
-    if (State == EFortBuildingPersistentState::GetNew())
+    // A world created before its match's playlist is known rolls it as that playlist comes (RollWaitingRandomUpgrades).
+    if (State == EFortBuildingPersistentState::GetNew() && !WaitForRandomUpgrade(this))
     {
         ApplyRandomUpgrade(this);
     }
@@ -1105,12 +1269,16 @@ bool ABuildingContainer::SpawnLoot(AFortPawn* Looter, uint8_t InPickupSourceType
     ForceNetUpdate();
     const FTransform ContainerTransform = GetTransform();
     const bool bAthena = AFortGameModeAthena::GetCurrent(this) != nullptr;
-    if (!IsAlreadySearched())
+    if (!IsAlreadySearched(Looter))
     {
         AFortWorldManager* WorldManager = GetWorldManager();
         // A Battle Royale container whose tier was never rolled (no PostUpdate) rolls its redirected group now; a destroyed
-        // one without a tier is one the match culled (#205).
-        if (bAthena && !bDestroyed && !LootTestingData && static_cast<FName>(ContainerLootTierKey).IsNone())
+        // one without a tier is one the match culled (#205), unless a Blueprint spawned it: InitializeKismetSpawnedBuildingActor
+        // (14.40 slot 0x103) runs no PostUpdate, and 14.40's candy buckets (B_Athena_Spawner_CandyBucket) can only be destroyed.
+        // Best guess: Epic likely rolled the tier as the container was spawned. Creative's are left as they were, and one that
+        // nobody destroyed (no looter: the match or a Blueprint took it away) has nothing to drop.
+        const bool bBrokenByPlayer = bDestroyed && Looter && !IsNetStartupActor() && !AFortPlayerControllerAthena::IsCreativeMatch(this);
+        if (bAthena && (!bDestroyed || bBrokenByPlayer) && !LootTestingData && static_cast<FName>(ContainerLootTierKey).IsNone())
         {
             FName PickedKey;
             int32_t LootTier = -1;
@@ -1202,7 +1370,7 @@ bool ABuildingContainer::SpawnLoot(AFortPawn* Looter, uint8_t InPickupSourceType
                     else if (Looter)
                     {
                         const FVector Direction = UKismetMathLibrary::RandomUnitVectorInCone(FVector(0.0f, 0.0f, 1.0f), 0.2617994f);
-                        const float FlyTime = AFortPickup::CalculateItemFlyTime() + static_cast<float>(Index) * 0.3f;
+                        const float FlyTime = Pickup->GetFlyTime() + static_cast<float>(Index) * 0.3f;
                         Pickup->SetPickupTarget(Looter, FlyTime, Direction, true);
                     }
                     OnPickupSpawn(Pickup, LooterController);
@@ -1225,7 +1393,7 @@ bool ABuildingContainer::SpawnLoot(AFortPawn* Looter, uint8_t InPickupSourceType
         const float NoiseRange = LootNoiseRange;
         if (NoiseRange > 0.0f && Looter)
         {
-            UAISense_Hearing::ReportNoiseEvent(Looter, ContainerTransform.GetLocation(), 1.0f, Looter, NoiseRange, FName());
+            UFortAIFunctionLibrary::MakeNoiseEventAtLocation(Looter, NoiseRange, ContainerTransform.GetLocation(), FName());
         }
 
         if (!bDestroyed)
@@ -1241,8 +1409,13 @@ bool ABuildingContainer::SpawnLoot(AFortPawn* Looter, uint8_t InPickupSourceType
                 HideContainer();
             }
         }
-        // Epic's player bots (11.00+) stop looking for it (UFortServerBotManagerAthena::RemoveLootActor).
-        if (UFortServerBotManagerAthena* const BotManager = bAthena ? UFortServerBotManagerAthena::GetServerBotManager(this) : nullptr)
+        // Epic's player bots (11.00+) stop looking for it (UFortServerBotManagerAthena::RemoveLootActor). Where OnCeaseRelevant
+        // is restored, SetSearched's SetContainerSearched ends on it (a destroyed one had it from HandleDestroyed).
+        if (UAthenaAIServiceLoot* const LootService = bAthena && !bOnCeaseRelevantRestored ? UAthenaAIServiceLoot::GetCurrent(GetWorld()) : nullptr)
+        {
+            LootService->UnregisterChestLoot(*this);
+        }
+        else if (UFortServerBotManagerAthena* const BotManager = bAthena && !bOnCeaseRelevantRestored ? UFortServerBotManagerAthena::GetServerBotManager(this) : nullptr)
         {
             BotManager->RemoveLootActor(this);
         }
@@ -1270,12 +1443,71 @@ bool ABuildingContainer::SpawnLoot(AFortPawn* Looter, uint8_t InPickupSourceType
 #endif
 }
 
+// The faction chests' Blueprint sets their group (Loot_AthenaTreasure_Blue, _Red, _White) once the playlist's data is
+// ready. Epic's goes on to AthenaPostApplyPlaylistDataTables (21.40 0x149543910 -> 0x14951D270, 14.00 0x21935B0 ->
+// 0x21790D0), whose server part that initialized the tier group again (its parameter is bReInitializeTierGroups; most
+// likely InitializeTierGroupData(New, true)) is stripped. The pick below is for a container that has a tier by then.
+// 14.00's faction chests don't: their class has no group, so PostUpdate leaves the tier None, on the map and in the
+// Quinjets (Apollo_3x3_quinjet_a) alike, this returns early and SpawnLoot picks from the new group (all four Quinjets'
+// chests opened on a 14.00 server: Loot_AthenaTreasure_Blue_01). The one other caller known, by reading, is the Ancient
+// Astronaut's ship (13.30 and 13.40, AthenaQuestActor_SW_Main): it spawns its reward chest, then sets
+// Loot_ApolloTreasure_Rare. Where a mode's faction groups weigh 0 (Solid Gold, Close Encounters) the placed ones
+// go with the spawn percents (CullChestsWithoutLoot). One that streams in later, as the Quinjets' do in those modes too
+// (Default.QuinnJet.Enabled 1), is searched and hidden here, once the match's tables are in.
+// The build's own native, with its random upgrade roll, runs first.
+DEFINE_FUNCTION(ABuildingContainer::execSetSearchLootTierGroup)
+{
+    ABuildingContainer* const Container = static_cast<ABuildingContainer*>(Context);
+    const FName PreviousGroup = Container->SearchLootTierGroup;
+    execSetSearchLootTierGroupOG(Context, TheStack, RESULT_PARAM);
+#if WITH_SERVER_CODE
+    if (static_cast<FName>(Container->SearchLootTierGroup) == PreviousGroup || Container->Role < ROLE_Authority || Container->bDestroyed || Container->LootTestingData
+        || !AFortGameModeAthena::GetCurrent(Container) || Container->IsAlreadySearched(nullptr))
+    {
+        return;
+    }
+    // Without a tier yet, PostUpdate or SpawnLoot picks from the new group.
+    if (static_cast<FName>(Container->ContainerLootTierKey).IsNone())
+    {
+        UWorld* const World = Container->GetWorld();
+        if (World && PlaylistFloorLootWorld.Get() == World && Container->IsLootTierGroupZeroed())
+        {
+            RollChangedTierGroup(Container);
+        }
+        return;
+    }
+    // On 12.x the Blueprint's playlist-ready event runs inside the game state's OnCurrentPlaylistLoaded broadcast, before
+    // bPlaylistDataIsLoaded (12.61 0x1993782; 13.00+ sets it first, 14.00 0x1F5C6B1) and Core's ApplyMatchPlaylist: the
+    // pick waits for the match's tables. ApplyMatchPlaylist rolls the world again only where they differ from the
+    // world's (Playlist_Trios has none of its own).
+    if (IsPlaylistDataPending(Container))
+    {
+        PlaylistWaitingTierGroups.AddUnique(FWeakObjectPtr(Container));
+        return;
+    }
+    RollChangedTierGroup(Container);
+#endif
+}
+
+void ABuildingContainer::HookNatives()
+{
+    UFunction* const Function = FindStaticFunction_SetSearchLootTierGroup();
+    if (!Function || !Function->GetNativeFunc() || Function->GetNativeFunc() == &execSetSearchLootTierGroup)
+    {
+        return;
+    }
+    execSetSearchLootTierGroupOG = Function->GetNativeFunc();
+    Function->SetNativeFunc(&execSetSearchLootTierGroup);
+    UE_LOG(LogFortBuilding, Log, TEXT("Hook ABuildingContainer::SetSearchLootTierGroup: native"));
+}
+
 void ABuildingContainer::HookVTables()
 {
     if (Natives::ABuildingContainer_SpawnLootIndex < 0 && !Finder::ResolveBuildingLootLive())
     {
         return;
     }
+    HookNatives();
 
     FloorLootLevelShownHandler = ULevel::HasIsVisible() ? StaticClass()->AddNativeFunction(L"OnFloorLootLevelShown", &execOnFloorLootLevelShown) : nullptr;
     FloorLootLevelHiddenHandler = ULevel::HasIsVisible() && ULevelStreaming::HasOnLevelHidden() ? StaticClass()->AddNativeFunction(L"OnFloorLootLevelHidden", &execOnFloorLootLevelHidden) : nullptr;
@@ -1357,6 +1589,13 @@ void ABuildingContainer::HookVTables()
         {
             PostLoadOG = reinterpret_cast<decltype(PostLoadOG)>(StrippedPostLoad);
             Hooks::SwapVTable(L"ABuildingContainer::PostLoad", VTable, PostLoadIndex, reinterpret_cast<void*>(&PostLoadHK));
+        }
+
+        // The slot is shared with every other stub (nullsub), so each container vtable that still has it is swapped.
+        const int32_t OnCeaseRelevantIndex = Natives::ABuildingContainer_OnCeaseRelevantIndex;
+        if (OnCeaseRelevantIndex >= 0 && Finder::IsStubFunction(reinterpret_cast<uintptr_t>(VTable[OnCeaseRelevantIndex])))
+        {
+            bOnCeaseRelevantRestored |= Hooks::SwapVTable(L"ABuildingContainer::OnCeaseRelevant", VTable, OnCeaseRelevantIndex, reinterpret_cast<void*>(&OnCeaseRelevantHK));
         }
     }
 }

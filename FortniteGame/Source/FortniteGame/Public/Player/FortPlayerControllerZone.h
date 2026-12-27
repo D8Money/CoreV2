@@ -7,7 +7,10 @@
 #include "UObject/WeakObjectPtr.h"
 
 class AFortPlayerState;
+class UFortAbilitySet;
 class UFortGadgetItemDefinition;
+class UFortItem;
+struct FFortAbilitySetHandle;
 struct FMcpQueryResult;
 struct FGameplayAttribute;
 
@@ -60,7 +63,10 @@ class AFortPlayerControllerZone : public AFortPlayerController
     DefineUProperty(FGuid, GadgetTrackedAttributeItemInstanceId)
     static bool HasGadgetTrackedAttributeItemInstanceId() { return Member_GadgetTrackedAttributeItemInstanceId.IsAvailable(); }
     static ptrdiff_t GadgetTrackedAttributeItemInstanceIdOffset() { return Member_GadgetTrackedAttributeItemInstanceId.GetOffsetChecked(); }
-    // TMap<FGuid, FFortAbilitySetHandle> (Transient, reflected 7.40 to 9.10): the gadget items whose ability
+    // TSet<FGuid> (reflected in 13.00 +0x2708, 13.20 +0x2758, 13.30 +0x2768): the applied gadgets' items, which
+    // ApplyGadgetItemAttributeSet (13.30 0x2910290) fills and RemoveGadgetItemAttributeSet (0x292C8A0) empties.
+    DefineUProperty(FScriptMap, GadgetTrackedAttributeItemInstanceIds)
+    // TMap<FGuid, FFortAbilitySetHandle> (Transient, reflected 7.40 to 9.10 and 13.20 to 14.00): the gadget items whose ability
     // set ApplyGadgetItemAbilitySet applied, by item guid (9.00 +0x2350, 8.51 +0x2168). The player pawn's death (9.00
     // 0x1752130) empties it; only RemoveGadgetItemAttributeSet takes an item out of the applied items' set.
     DefineUProperty(FScriptMap, AppliedInGameModifierAbilitySetHandles)
@@ -96,8 +102,8 @@ public:
     // ApplyGadgetItemAttributeSet sets back on the next holder, and an item whose gadget has
     // bDestroyGadgetWhenTrackedAttributesIsZero goes once all of them are used up. The build binds the shared empty
     // function instead (server code); Core's name, 21.40 binds a lambda (IFortInventoryOwnerInterface::
-    // BindGadgetAttributeChangeDelegate).
-    void OnGadgetTrackedAttributeChanged(float NewValue, const void* ModCallbackData);
+    // BindGadgetAttributeChangeDelegate). ChangedAttribute: the binding's payload, null where the build's has none.
+    void OnGadgetTrackedAttributeChanged(float NewValue, const void* ModCallbackData, const FGameplayAttribute* ChangedAttribute);
 
     // Core's name (21.40's ApplyCurrentAttributeValueToPickupItemEntry is the pickup's side): the gadget item's tracked
     // attributes, read from the pawn's ability system into its entry (GenericAttributeValues, GenericAttributeValueSet)
@@ -108,19 +114,46 @@ public:
     // Core's name (21.40 names none): on the controller's new pawn, the gadget data of each world inventory gadget with
     // tracked attributes whose attribute set was never applied (it isn't in the controller's set of applied items), as
     // UFortGadgetItemDefinition::OnItemInstanceAdded applies it when the item comes with a pawn; after a respawn, the
-    // gadget data of each kept one whose ability set the death took (RemoveGadgetData first). Returns how many.
+    // gadget data of each kept gadget, with or without tracked attributes, whose ability set the death took
+    // (RemoveGadgetData first). Returns how many.
     int32_t ApplyInventoryGadgetData();
+    // Whether the build's functions and set of applied items that takes are found.
+    static bool CanApplyInventoryGadgetData();
+    // Where the controller's set of applied items is, -1 where unknown. The native's offset is only set with Core's
+    // OnGadgetTrackedAttributeChanged (KeepGadgetTrackedAttributes reads it so); where the build's own handler is intact
+    // the set is the reflected member.
+    static ptrdiff_t AppliedGadgetItemsOffset();
 
     // Epic's name (21.40's IFortInventoryOwnerInterface virtual): whether the item's ability set is applied.
     bool HasItemInAppliedInGameModifierAbilitySetHandles(const FGuid& ItemGuid) const;
 
+    // Epic's names (AFortPlayerControllerGameplay's virtuals; ApplyGadgetData and RemoveGadgetData call them on the server).
+    // 14.10+: the build's own, and with them the set's AdditionalItemsToAdd.
+    bool ApplyItemAbilitySet(UFortAbilitySet* AbilitySet, UFortItem* Item);
+    bool RemoveItemAbilitySet(UFortAbilitySet* AbilitySet, UFortItem* Item);
+
 private:
+    static void HookItemAbilitySets();
+    static bool ApplyItemAbilitySetHK(uint8_t* This, UFortAbilitySet* AbilitySet, UFortItem* Item);
+    static bool RemoveItemAbilitySetHK(uint8_t* This, UFortAbilitySet* AbilitySet, UFortItem* Item);
+    static inline bool (*ApplyItemAbilitySetOG)(uint8_t* This, UFortAbilitySet* AbilitySet, UFortItem* Item) = nullptr;
+    static inline bool (*RemoveItemAbilitySetOG)(uint8_t* This, UFortAbilitySet* AbilitySet, UFortItem* Item) = nullptr;
+    // How far into the controller the object is that these two and OnGadgetTrackedAttributeChanged are called on: 14.30 makes
+    // them IFortInventoryOwnerInterface's, 0 before.
+    static inline ptrdiff_t GadgetOwnerOffset = 0;
+    // The applied set's handle in AppliedInGameModifierAbilitySetHandles, null without one.
+    FFortAbilitySetHandle* FindAppliedAbilitySetHandle(const FGuid& ItemGuid) const;
+    // Whether an applied set's handle names the item among its additional ones.
+    bool IsAdditionalItemOfAbilitySet(const FGuid& ItemGuid) const;
+    void GiveAdditionalItems(UFortAbilitySet* AbilitySet, const FGuid& ItemGuid);
+    void RemoveAdditionalItems(UFortAbilitySet* AbilitySet);
+
     static inline FWeakObjectPtr SetupTeleportOutCameraGameState;
 
     static void HookGadgetTrackedAttributeDelegate();
     static void OnGadgetTrackedAttributeChangedHK(AFortPlayerControllerZone* This, float NewValue, const void* ModCallbackData);
     // 11.00's binding passes the tracked attribute as a by-value payload, which the handler destroys.
-    static void OnGadgetTrackedAttributeChangedPayloadHK(AFortPlayerControllerZone* This, float NewValue, const void* ModCallbackData, FGameplayAttribute* Attribute);
+    static void OnGadgetTrackedAttributeChangedPayloadHK(uint8_t* This, float NewValue, const void* ModCallbackData, FGameplayAttribute* Attribute);
     // The tracked attributes' item goes (on the next tick, out of the ability system's attribute update), and every
     // client plays the gadget's destroy effects.
     void DestroyGadgetTrackedAttributeItem(const FGuid& ItemGuid, const UFortGadgetItemDefinition* GadgetItemDefinition);

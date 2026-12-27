@@ -57,11 +57,26 @@ AFortMinigameSettingsBuilding* AFortMinigameSettingsBuilding::SpawnForVolume(AFo
     {
         return nullptr;
     }
-    FActorSpawnParameters SpawnInfo;
-    SpawnInfo.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
     FTransform SpawnTransform;
     SpawnTransform.SetLocation(Volume->GetTransform().GetLocation());
-    return static_cast<AFortMinigameSettingsBuilding*>(World->SpawnActor(MachineClass, &SpawnTransform, SpawnInfo));
+    if (!HasSettingsVolume() || !UGameplayStatics::FindStaticFunction_BeginDeferredActorSpawnFromClass() || !UGameplayStatics::FindStaticFunction_FinishSpawningActor())
+    {
+        FActorSpawnParameters SpawnInfo;
+        SpawnInfo.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+        return static_cast<AFortMinigameSettingsBuilding*>(World->SpawnActor(MachineClass, &SpawnTransform, SpawnInfo));
+    }
+    AFortMinigameSettingsBuilding* const Machine = static_cast<AFortMinigameSettingsBuilding*>(
+        UGameplayStatics::BeginDeferredActorSpawnFromClass(World, MachineClass, SpawnTransform, ESpawnActorCollisionHandlingMethod::AlwaysSpawn));
+    if (!Machine)
+    {
+        return nullptr;
+    }
+    // Before BeginPlay, where the machine's link looks for its volume (13.00 0x22B5530): GetVolumeForActor, which for an AInfo in
+    // no volume's list is its SettingsVolume, else the volume nearest to its root component. Without one that is the volume
+    // nearest to the world's origin, the hub: another game got the settings, the island had no machine, and no clear of the
+    // island destroyed it.
+    Machine->SettingsVolume = Volume;
+    return static_cast<AFortMinigameSettingsBuilding*>(UGameplayStatics::FinishSpawningActor(Machine, SpawnTransform));
 #else
     return nullptr;
 #endif
@@ -104,6 +119,7 @@ void AFortMinigameSettingsBuilding::HookVTables()
         return;
     }
 
+    AFortVolume::FindAddActor();
     void* const Original = VTable[BeginPlayIndex];
     BeginPlayOG = reinterpret_cast<decltype(BeginPlayOG)>(Original);
     TSet<void**> Swapped;
@@ -124,6 +140,20 @@ void AFortMinigameSettingsBuilding::HookVTables()
 
 void AFortMinigameSettingsBuilding::BeginPlayHK(AFortMinigameSettingsBuilding* This)
 {
+#if WITH_SERVER_CODE
+    // SpawnForVolume's machine, whose SettingsVolume is already set. Before 12.61 GetVolumeForActor doesn't ask an AInfo for it
+    // (10.40 0x142ACC0, 12.00 0x1A92960): only the volume's list or the actor's bounds, which a machine without a primitive has
+    // at the world's origin, the hub. The record's spawner lists its actors as it spawns them (10.40 0x1747B40, AddActor
+    // before the machine's BeginPlay), so this one is listed here, before its link looks for its volume.
+    if (AFortVolume* const PresetVolume = This->SettingsVolume)
+    {
+        AFortVolumeManager* const Manager = AFortVolumeManager::Get(PresetVolume);
+        if (Manager && Manager->GetVolumeForActor(This) != PresetVolume)
+        {
+            PresetVolume->AddActor(This);
+        }
+    }
+#endif
     BeginPlayOG(This);
 #if WITH_SERVER_CODE
     UFortCreativeVolumeLinkComponent* const Link = This->CreativeLinkComponent;

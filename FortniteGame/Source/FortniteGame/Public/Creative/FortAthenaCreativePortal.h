@@ -33,6 +33,9 @@ class AFortAthenaCreativePortal : public ABuildingActor
     DefineUFunction(OnRep_OwningPlayer)
     DefineUFunction(OnRep_PortalOpen)
     DefineUFunction(OnRep_PublishedPortal)
+    // From 7.40: the rift's end of its island's unload, bound to the island's UFortLevelSaveComponent::OnPlotUnloaded in
+    // the rift's BeginPlay (11.21 CL-10481509 0x13338E0). It clears the owner (0x1347C50).
+    DefineUFunction(OnUnloadPlotComplete)
     // 12.21 on: the Blueprint event a player's interaction reaches (BGA_IslandPortal: StartTeleportByInteractionOnServer,
     // which teleports a pawn standing in the rift when PortalTeleportsByInteraction).
     DefineUFunction(ServerOnInteractWithIslandPortal)
@@ -77,7 +80,15 @@ public:
     // there, once it has checked the rift and has the player's id): the island of the code Mnemonic, a published island,
     // loads into the rift's island space for UserId (UFortLevelSaveComponent::LoadPlotFromMnemonic).
     void LoadPlotFromMnemonicForUser(const FUniqueNetIdRepl& UserId, const FString& Mnemonic);
+    // Core's: whether the rift's owner last picked a published island by its code.
+    bool HasIslandFromMnemonic() const;
     static void LoadPlotFromMnemonicForUserHK(AFortAthenaCreativePortal* This, const FUniqueNetIdRepl& UserId, const FString& Mnemonic);
+
+    // Restored (the call AFortCreativePortalManager::ReleasePortal makes on the rift it gives back; from 7.40 it calls
+    // the shared empty function there, 11.21 0x13B2F09): the rift's island empties and unloads, which frees the rift.
+    void ReleasePortal();
+    // Where Core's redirect of that stripped call lands (the rift in rcx, as the call passes it).
+    static void ReleasePortalHK(AFortAthenaCreativePortal* This);
 
     // The game's rift refresh (Natives::AFortAthenaCreativePortal_RefreshPortal): its island's name, open state and
     // CurrentPopulation counted again.
